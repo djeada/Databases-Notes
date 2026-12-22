@@ -202,6 +202,8 @@ product_key  sku   category    valid_from   valid_to
 
 Facts from April reference key `101`; facts from May onward reference `205`. This preserves the historical classification.
 
+Suppose the source later reports that A12 changed category on April 25, 2026. To report the corrected history, end row `101` on April 24 and start row `205` on April 25. Change the product key on A12 sales from April 25 through April 30 to `205` as well. Otherwise, the query above still counts those sales under `Books` because it joins on `product_key`.
+
 ## Incremental loading
 
 Reloading every source table from scratch is simple but expensive. Production systems usually load incrementally using one of these patterns:
