@@ -1,852 +1,339 @@
-# Querying NoSQL Databases: Query Shape Follows the Data Model
+# Querying NoSQL Databases
 
-There is no universal NoSQL query language. A document database, key-value store, wide-column database, and graph database expose different query shapes because they organize data differently.
+A customer wants to know which orders contain two copies of *SQL Practice*. In SQL that is a join with two conditions. In a document database it is one short filter, and the first one that comes to mind gives a wrong answer without a word of warning. This note is about asking documents: the filters and their traps, the pipeline that takes the place of `GROUP BY`, and joins, which exist here too. Most examples run in MongoDB. At the end you see why you cannot even ask such a question in some other databases.
 
-This note uses four concrete technologies already covered elsewhere in the repository:
+These are the orders of the small bookshop as documents:
 
-- MongoDB for documents,
-- Redis for key/value and data structures,
-- Cassandra for wide-column query-first tables,
-- Neo4j for graphs.
-
-The goal is not to memorize syntax. It is to see how the **same business question changes when the data model changes**.
-
-## One question, four models
-
-Suppose a bookstore needs several operations:
-
-1. load a product and its descriptive fields,
-2. load a shopping cart by user ID,
-3. read one customer's recent events,
-4. traverse from a customer through followed customers to books they like.
-
-Those operations naturally map to different query shapes.
-
+<!-- run: mongo -->
+```javascript
+db.orders.insertMany([
+  {_id: 101, customer: {id: 1, name: "Alice"}, order_date: ISODate("2025-01-10"), status: "completed",
+   items: [{product_id: 10, title: "Database Basics", quantity: 2, unit_price_cents: 1500},
+           {product_id: 20, title: "SQL Practice", quantity: 1, unit_price_cents: 2500}]},
+  {_id: 102, customer: {id: 1, name: "Alice"}, order_date: ISODate("2025-01-12"), status: "open",
+   items: [{product_id: 10, title: "Database Basics", quantity: 1, unit_price_cents: 1500}]},
+  {_id: 103, customer: {id: 2, name: "Bob"}, order_date: ISODate("2025-01-12"), status: "completed",
+   items: [{product_id: 20, title: "SQL Practice", quantity: 2, unit_price_cents: 2500}]}
+]).insertedIds;
+```
 ```text
-document    -> filter documents by fields
-key-value   -> compute key, then fetch/update value
-wide-column -> supply partition key, then range within partition
-graph       -> match/traverse relationship pattern
+{ '0': 101, '1': 102, '2': 103 }
 ```
 
-A relational database may still solve all four well enough. Specialized systems are useful when the workload justifies them.
+## A question is a document
 
-## MongoDB: query documents by fields
+A filter looks like the documents that it shall find. A dot leads into a nested document, and an operator such as `$gte` stands where a value would stand. Several fields are joined by "and".
 
-The MongoDB examples use these `products` documents:
-
-| _id | title | price_cents | tags | publisher.country |
-| --- | --- | ---: | --- | --- |
-| book-101 | Database Systems | 4990 | database, systems | DE |
-| book-205 | SQL Practice | 3500 | database, tutorials | US |
-
-The `orders` collection contains:
-
-| _id | customer_id | status | placed_at | total_cents | items |
-| --- | --- | --- | --- | ---: | --- |
-| order-1001 | customer-42 | paid | 2026-10-02 | 4990 | book-101 × 1 |
-| order-1002 | customer-42 | open | 2026-10-03 | 3500 | book-205 × 1 |
-| order-1003 | customer-77 | paid | 2026-10-01 | 2500 | book-205 × 1 |
-
-Example product document:
-
-```json
-{
-  "_id": "book-101",
-  "title": "Database Systems",
-  "price_cents": 4990,
-  "tags": ["database", "systems"],
-  "publisher": {
-    "name": "Example Press",
-    "country": "DE"
+```javascript
+db.orders.find({"customer.name": "Alice", order_date: {$gte: ISODate("2025-01-11")}}, {status: 1, order_date: 1});
+```
+```text
+[
+  {
+    _id: 102,
+    order_date: ISODate('2025-01-12T00:00:00.000Z'),
+    status: 'open'
   }
-}
+]
 ```
 
-Exact lookup:
+The second argument, the **projection**, chooses the fields. With `.sort({order_date: -1}).limit(20)` you get the newest twenty. For the pages after that do not use `.skip()`. It reads everything that it skips, and the note on [pagination](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/09_pagination_and_large_result_sets.md) shows the better way.
+
+If the field is an array, the filter fits when *one* of the elements fits. So this finds all orders with *SQL Practice*, without a join:
 
 ```javascript
-db.products.findOne({ _id: "book-101" })
+db.orders.find({"items.product_id": 20}, {_id: 1});
+```
+```text
+[ { _id: 101 }, { _id: 103 } ]
 ```
 
-Result:
+## The wrong parcel
 
-| _id | title | price_cents | tags | publisher.country |
-| --- | --- | ---: | --- | --- |
-| book-101 | Database Systems | 4990 | database, systems | DE |
-
-Filter by nested field:
+And now the question from the beginning, two copies of book 20:
 
 ```javascript
-db.products.find({
-  "publisher.country": "DE"
-})
+db.orders.find({"items.product_id": 20, "items.quantity": 2}, {_id: 1});
+```
+```text
+[ { _id: 101 }, { _id: 103 } ]
 ```
 
-Result:
-
-| _id | title |
-| --- | --- |
-| book-101 | Database Systems |
-
-Array membership:
+Order 101 does not belong there. Alice has two copies of *Database Basics* and one of *SQL Practice*. But one of her lines has the product 20, and one of her lines has the quantity 2, and nobody has said that it must be the *same* line. `$elemMatch` says it:
 
 ```javascript
-db.products.find({
-  tags: "database"
-})
+db.orders.find({items: {$elemMatch: {product_id: 20, quantity: 2}}}, {_id: 1});
+```
+```text
+[ { _id: 103 } ]
 ```
 
-Result:
+SQL does not know this trap, because a join puts each line into a row of its own, and `WHERE` looks at one row at a time. Whenever two conditions concern the same array, think of `$elemMatch`. The mistake also likes to hide in ranges. `{"items.unit_price_cents": {$gt: 1600, $lt: 2000}}` finds order 101 as well, which has no line in this range, because one price is above 1600 and another is below 2000.
 
-| _id | title |
-| --- | --- |
-| book-101 | Database Systems |
-| book-205 | SQL Practice |
+## Nothing found, nothing said
 
-MongoDB query syntax expresses predicates over document fields and arrays.
-
-## Projection
-
-Return only required fields:
+What happens if you misspell a field, or search a number as text?
 
 ```javascript
-db.products.find(
-  { tags: "database" },
-  { title: 1, price_cents: 1 }
-)
+db.orders.find({custmer: 1}).toArray().length;
+db.orders.find({"items.product_id": "20"}).toArray().length;
+```
+```text
+0
+0
 ```
 
-Result:
+Both answers are zero, and neither is an error. A field that no document has is a legal question, and the text "20" is never equal to the number 20. SQL would refuse the first and convert the second. If a search returns nothing, look at one complete document with `findOne()` before you believe it.
 
-| title | price_cents |
-| --- | ---: |
-| Database Systems | 4990 |
-| SQL Practice | 3500 |
-
-Projection reduces network transfer and deserialization.
-
-## Comparison operators
+A missing field and a field with the value `null` are different things in the documents, but the filter treats them alike:
 
 ```javascript
-db.products.find({
-  price_cents: { $gte: 3000, $lt: 6000 }
-})
+db.customers.insertMany([
+  {_id: 1, name: "Alice", phone: "555-0101"},
+  {_id: 2, name: "Bob", phone: null},
+  {_id: 3, name: "Carol"}
+]).acknowledged;
+const names = (filter) => db.customers.find(filter).map((customer) => customer.name).toArray().join(", ");
+names({phone: null});
+names({phone: {$type: "null"}});
+names({phone: {$exists: false}});
+names({phone: {$ne: "555-0101"}});
+```
+```text
+true
+
+Bob, Carol
+Bob
+Carol
+Bob, Carol
 ```
 
-Result:
+`{phone: null}` finds Bob, who has told us that he has no telephone, and Carol, whom nobody has asked. `$type` and `$exists` tell them apart. The last line is a surprise in the other direction: `$ne` also returns documents without the field. In SQL `phone <> '555-0101'` leaves out both Bob and Carol, since a comparison with `NULL` is never true.
 
-| _id | title | price_cents |
-| --- | --- | ---: |
-| book-101 | Database Systems | 4990 |
-| book-205 | SQL Practice | 3500 |
+## A pipeline next to SQL
 
-Common operators include equality, range, membership, and logical combinations.
+How much has each book earned? In SQL:
 
-The exact index should follow the real filter/sort pattern.
-
-## Compound filters
-
-```javascript
-db.orders.find({
-  customer_id: "customer-42",
-  status: "open",
-  placed_at: {
-    $gte: ISODate("2026-10-01T00:00:00Z")
-  }
-})
+<!-- run: postgres -->
+```sql
+SELECT p.title, sum(i.quantity) AS copies, sum(i.quantity * i.unit_price_cents) AS cents
+FROM orders AS o
+JOIN order_items AS i USING (order_id)
+JOIN products AS p USING (product_id)
+WHERE o.status = 'completed'
+GROUP BY p.title
+ORDER BY cents DESC;
+```
+```text
+      title      | copies | cents
+-----------------+--------+-------
+ SQL Practice    |      3 |  7500
+ Database Basics |      2 |  3000
+(2 rows)
 ```
 
-Result:
+`find` can only return documents, not calculate across them. For that there is the **aggregation pipeline**, a list of stages. The documents flow from one stage into the next, and each stage changes the stream:
 
-| _id | customer_id | status | placed_at | total_cents |
-| --- | --- | --- | --- | ---: |
-| order-1002 | customer-42 | open | 2026-10-03 | 3500 |
-
-This query suggests an index beginning with fields used for equality and range/sort according to the measured workload.
-
-## Sorting and limiting
-
+<!-- run: mongo -->
 ```javascript
-db.orders.find({
-  customer_id: "customer-42"
-})
-.sort({ placed_at: -1 })
-.limit(20)
+const revenue = [
+  {$match: {status: "completed"}},
+  {$unwind: "$items"},
+  {$group: {
+    _id: "$items.title",
+    copies: {$sum: "$items.quantity"},
+    cents: {$sum: {$multiply: ["$items.quantity", "$items.unit_price_cents"]}}
+  }},
+  {$sort: {cents: -1}}
+];
+db.orders.aggregate(revenue);
+```
+```text
+[
+  { _id: 'SQL Practice', copies: 3, cents: 7500 },
+  { _id: 'Database Basics', copies: 2, cents: 3000 }
+]
 ```
 
-Result, newest first:
-
-| _id | placed_at | status |
-| --- | --- | --- |
-| order-1002 | 2026-10-03 | open |
-| order-1001 | 2026-10-02 | paid |
-
-A compound index such as:
+The same rows. To see what happens inside, cut the pipeline off after each stage and count what comes out:
 
 ```javascript
-{ customer_id: 1, placed_at: -1 }
+[0, 1, 2, 3, 4].map((stages) => db.orders.aggregate(revenue.slice(0, stages)).toArray().length);
+```
+```text
+[ 3, 2, 3, 2, 2 ]
 ```
 
-can support the access pattern.
+![The pipeline with its documents: three orders, two of them completed, unwound into three lines, grouped into two books and sorted by revenue](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/10_nosql_databases/03_querying_nosql_databases_pipeline.svg)
 
-Verify with `explain()`.
+`$match` is the `WHERE` and leaves two of three orders. `$unwind` makes one document per line and so undoes the embedding. It is the join with `order_items`, for which no other collection has to be read. `$group` is `GROUP BY`, and its `_id` is what is grouped by. A second `$match` after `$group` would be `HAVING`. A name with a dollar sign, `"$items.title"`, means the value of this field, and without it the text itself. If you forget the dollar in `_id`, you get a single group with the name "items.title".
 
-## Explain
+The order of the stages is up to you, and it matters. `$match` belongs at the beginning, because only there can it use an index and spare all later stages work. One trap comes from `$unwind`: an order whose array is empty disappears, as in an inner join. The option `preserveNullAndEmptyArrays: true` keeps it.
 
-```javascript
-db.orders.find({
-  customer_id: "customer-42"
-})
-.sort({ placed_at: -1 })
-.explain("executionStats")
-```
+Is the pipeline easier or harder than SQL? One reads it from top to bottom, and it can be tested stage by stage. SQL is shorter, and the planner decides on the order of the joins for you. For reports that nobody has thought of yet most people are faster with SQL.
 
-For the sample orders, the result summary is:
+## Joins
 
-| metric | value |
-| --- | --- |
-| documents returned | 2 |
-| keys examined | depends on indexes and plan |
-| documents examined | depends on plan |
-
-The exact plan stage and examined counts depend on the collection's indexes and server version.
-
-Inspect:
-
-- documents returned,
-- keys examined,
-- documents examined,
-- chosen index/scan stage.
-
-Do not treat an index name alone as proof of efficiency.
-
-## Aggregation pipeline
-
-MongoDB aggregation processes documents through stages.
-
-Example:
+The title in the orders is a copy. How many copies are on the shelf now stands only in `products`. A document database is said to need no joins, but it has one:
 
 ```javascript
+db.products.insertMany([
+  {_id: 10, title: "Database Basics", stock: 5},
+  {_id: 20, title: "SQL Practice", stock: 8},
+  {_id: 30, title: "History of Computing", stock: 0}
+]).acknowledged;
 db.orders.aggregate([
+  {$match: {_id: 101}},
+  {$lookup: {from: "products", localField: "items.product_id", foreignField: "_id", as: "books"}},
+  {$project: {"books.title": 1, "books.stock": 1}}
+]);
+```
+```text
+true
+[
   {
-    $match: {
-      status: "paid"
-    }
-  },
-  {
-    $group: {
-      _id: "$customer_id",
-      orders: { $sum: 1 },
-      revenue_cents: { $sum: "$total_cents" }
-    }
-  },
-  {
-    $sort: {
-      revenue_cents: -1
-    }
+    _id: 101,
+    books: [
+      { title: 'Database Basics', stock: 5 },
+      { title: 'SQL Practice', stock: 8 }
+    ]
   }
-])
+]
 ```
 
-Result:
+`$lookup` is a left join. Each order gets a new array with all products whose `_id` occurs among its lines. If there is none, the array is empty and the order stays.
 
-| _id (customer_id) | orders | revenue_cents |
-| --- | ---: | ---: |
-| customer-42 | 1 | 4990 |
-| customer-77 | 1 | 2500 |
-
-Conceptually:
-
-```text
-documents
-   |
-   v
-$match
-   |
-   v
-$group
-   |
-   v
-$sort
-```
-
-Aggregation pipelines are powerful, but broad analytical scans may belong in an analytical system when volume/workload requires it.
-
-## Embedded arrays
-
-Suppose an order embeds items:
-
-```json
-{
-  "_id": "order-1001",
-  "items": [
-    {"product_id": "book-101", "quantity": 1}
-  ]
-}
-```
-
-Find orders containing a product:
+What does it cost? A naive join goes through all products for each order, which for $n$ orders and $m$ products makes $n\cdot m$ documents. We count for 2,000 orders and 500 books, in three ways. The books are searched by a field `number`, first without an index:
 
 ```javascript
-db.orders.find({
-  "items.product_id": "book-101"
-})
+db.books.insertMany(Array.from({length: 500}, (_, i) => ({_id: i, number: 10 * i, title: "Book " + i}))).acknowledged;
+db.sales.insertMany(Array.from({length: 2000}, (_, i) => ({_id: i, product_id: 10 * (i % 500)}))).acknowledged;
+const join = [{$lookup: {from: "books", localField: "product_id", foreignField: "number", as: "book"}}];
+const cost = (options) => {
+  const plan = db.sales.explain("executionStats").aggregate(join, options);
+  const winner = plan.queryPlanner.winningPlan.queryPlan;
+  return `${winner.strategy}: ${plan.executionStats.totalDocsExamined} documents`;
+};
+cost({});
+cost({allowDiskUse: false});
+db.books.createIndex({number: 1});
+cost({});
+```
+```text
+true
+true
+
+
+HashJoin: 2500 documents
+NestedLoopJoin: 1002000 documents
+number_1
+IndexedLoopJoin: 4000 documents
 ```
 
-Result:
+The first way is better than expected. MongoDB reads both collections once, $2{,}000+500$ documents, and puts the books into a hash table in memory, as PostgreSQL does in a [hash join](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/07_execution_plans_statistics_and_cardinality.md). It may do so only if it is allowed to use the disk in case the memory is too small, and that is the default. Forbid it, and you get the naive join with $2{,}000+2{,}000\cdot500=1{,}002{,}000$ documents. With an index each order leads to one book: 2,000 orders and 2,000 books.
 
-| _id | product_id | quantity |
-| --- | --- | ---: |
-| order-1001 | book-101 | 1 |
+So for all orders at once the join without an index read the least. For a single order the index is better, since then only one book is read instead of 500. The documentation advises to [index the foreign field](https://www.mongodb.com/docs/manual/reference/operator/aggregation/lookup/), and that is right for pages that show a few documents. If you need `$lookup` in every second query, however, your data want to be tables, or the [documents have been cut in the wrong places](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/05_document_modeling.md).
 
-An array index can support the access pattern, with write/index-size cost.
+The method `explain` shows for every query how many documents it has looked at. How to read it, and which index helps which filter, is explained in the note on [MongoDB](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/04_mongodb.md).
 
-## Missing versus null
+## When the customer writes the filter
 
-Document queries may distinguish a missing field from an explicit null.
+A filter is not a text that is put together, and so SQL injection cannot happen. Something similar can. The login page sends JSON, and the program puts the values into the filter as they are. Here is an attacker who does not know the password. (A real program compares a [hash](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/09_encryption_secrets_and_key_management.md) of the password, but the same hole exists in every search field.)
 
-The repository includes:
+```python
+import json, os
+from pymongo import MongoClient
 
-[`scripts/mongo/null_vs_missing_fields.py`](https://github.com/djeada/Databases-Notes/blob/main/scripts/mongo/null_vs_missing_fields.py)
+db = MongoClient(os.environ["MONGODB_URL"]).shop
+db.accounts.insert_one({"_id": "alice", "password": "correct horse"})
 
-Run it against the local MongoDB setup to observe the difference.
+def login(body):
+    request = json.loads(body)
+    return db.accounts.find_one({"_id": request["user"], "password": request["password"]}) is not None
 
-## Replacement versus partial update
-
-MongoDB provides both whole-document replacement and operator-based updates.
-
-Repository demo:
-
-[`scripts/mongo/replace_one_vs_update_one.py`](https://github.com/djeada/Databases-Notes/blob/main/scripts/mongo/replace_one_vs_update_one.py)
-
-A replacement can remove fields not included in the new document. `$set` updates selected paths.
-
-## Document-modeling demo
-
-The NoSQL chapter adds:
-
-[`scripts/mongo/nosql_document_modeling.py`](https://github.com/djeada/Databases-Notes/blob/main/scripts/mongo/nosql_document_modeling.py)
-
-It demonstrates an embedded order aggregate and shows that a historical purchase price remains unchanged after the current product price changes.
-
-Run:
-
-```bash
-cd scripts
-bash setup/start_mongo.sh
-cd ..
-python scripts/mongo/nosql_document_modeling.py
+print(login('{"user": "alice", "password": "guess"}'))
+print(login('{"user": "alice", "password": {"$ne": ""}}'))
+```
+```text
+False
+True
 ```
 
-## Redis: compute the key first
+The attacker has sent not a text but a little document, "not equal to nothing", and that is true for every password. The remedy is to insist on the type before the value reaches the filter:
 
-Example Redis state:
+```python
+def login(body):
+    request = json.loads(body)
+    user, password = request["user"], request["password"]
+    if not (isinstance(user, str) and isinstance(password, str)):
+        return False
+    return db.accounts.find_one({"_id": user, "password": password}) is not None
 
-| key | data |
-| --- | --- |
-| `cart:user:42` | hash: `book-101=1`, `book-205=2` |
-| `session:abc123` | `user=42` |
-| `page:home:views` | integer `99` |
-| `team:7:members` | set: `42`, `73` |
-| `leaderboard:2026` | sorted set: `alice=42`, `bob=27`, `carol=55` |
+print(login('{"user": "alice", "password": {"$ne": ""}}'))
+print(login('{"user": "alice", "password": "correct horse"}'))
+```
+```text
+False
+True
+```
 
-A key-value query often begins in application code:
+The same care is needed if customers choose the field to sort by. Compare it with a list of allowed names. And never pass a whole filter from the browser on to the database.
+
+## Where you cannot ask
+
+All this works because MongoDB can look into the documents. Other databases cannot, and there the question must be known before the data are stored. Here is Alice's cart in Redis, a store that finds values by their keys:
+
+<!-- run: redis -->
+```text
+redis> HSET cart:1 10 2 20 1
+(integer) 2
+redis> HSET cart:2 20 3
+(integer) 1
+redis> HGETALL cart:1
+1) "10"
+2) "2"
+3) "20"
+4) "1"
+```
+
+Whoever knows the key gets the cart at once. "Which carts contain the book 20?" is not a command. You can visit every key and look into each cart in your program, or you can keep a second structure that answers this question, and change it together with the cart:
 
 ```text
-user ID = 42
-key = cart:user:42
+redis> SADD carts_with:20 1 2
+(integer) 2
+redis> SMEMBERS carts_with:20
+1) "1"
+2) "2"
 ```
 
-Then:
+The other families lie between these two. Cassandra finds rows by a partition key and lets you choose a range within the partition; for anything else you store the same data again in another order, see [wide-column modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/07_wide_column_modeling.md). Neo4j begins at a node and follows its relationships, which is the subject of [graph modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/08_graph_modeling.md). The more a database lets you ask, the less you must know beforehand. The less it lets you ask, the more surely each question that it allows is a fast one.
 
-```text
-HGETALL cart:user:42
-```
+## Questions
 
-Result:
+<details>
+<summary>1. How do you find the orders that do <em>not</em> contain the book 20, and what does <code>{"items.product_id": {"&#36;ne": 20}}</code> return?</summary>
 
-| field | value |
-| --- | ---: |
-| book-101 | 1 |
-| book-205 | 2 |
+The filter with `$ne` is right here: it returns the orders in which no line has the product 20, that is 102. Negation turns the rule around. While `=` asks whether *one* element fits, `$ne` asks that *none* does. If you want the orders that contain at least one *other* book than 20, that is a different question, and it needs `{items: {$elemMatch: {product_id: {$ne: 20}}}}`, which finds 101 and 102.
 
-Unlike MongoDB, the normal operation is not:
+</details>
 
-> search every cart document where customer_id = 42.
+<details>
+<summary>2. A colleague puts <code>&#36;unwind</code> before <code>&#36;match</code> in the revenue pipeline. Does the result change? Does the work?</summary>
 
-The key already encodes the lookup.
+The result is the same, because the status is the same for all lines of an order. The work grows: first all orders are taken apart, and then most of the pieces may be thrown away. In simple cases the optimizer of MongoDB moves the `$match` to the front by itself. If the condition concerns the lines, for example the product, two filters are needed: one before `$unwind` to skip the orders without this book, with the help of an index, and one after it to drop the other lines of the same order.
 
-## Direct key lookup
+</details>
 
-```text
-GET session:abc123
-```
+<details>
+<summary>3. The join of 2,000 sales with 500 books read 2,500 documents without an index and 4,000 with one. For how many sales is the index the better way?</summary>
 
-Result:
+With $n$ sales the hash join reads $n+500$ documents, and the index leads to $2n$. The two are equal at $n=500$, the number of the books. For fewer sales the index is better, for more the hash join. In general the hash join reads each collection once, so it wins when nearly everything is needed, and the index wins when only little is. In our example the planner took the index as soon as there was one, although the hash join would have read less.
 
-| key | value |
-| --- | --- |
-| session:abc123 | user=42 |
+</details>
 
-This is the natural key-value access pattern.
+<details>
+<summary>4. Why would the attack with <code>{"&#36;ne": ""}</code> not work against a login form that is sent as an ordinary web form, <code>user=alice&amp;password=guess</code>?</summary>
 
-If an application repeatedly scans values to find matching properties, the model probably needs another maintained index or a different database.
+There all values arrive as text, and a text is never an operator. But do not rely on it. Some web frameworks turn `password[$ne]=` in a form into exactly such a nested value. Only the check of the type in the program is safe, whatever the request looks like.
 
-## Atomic update
-
-```text
-INCR page:home:views
-```
-
-Input value: `99`.
-
-Result:
-
-| command | integer result | stored value after command |
-| --- | ---: | ---: |
-| `INCR page:home:views` | 100 | 100 |
-
-A server-side atomic command avoids application read-modify-write races.
-
-## Set membership
-
-```text
-SISMEMBER team:7:members 42
-```
-
-Result:
-
-| command | result |
-| --- | ---: |
-| `SISMEMBER team:7:members 42` | 1 |
-
-or:
-
-```text
-SMEMBERS team:7:members
-```
-
-Result:
-
-| member |
-| --- |
-| 42 |
-| 73 |
-
-Redis does not promise a particular order for this result.
-
-The data structure is part of the query model.
-
-## Sorted-set ranking
-
-```text
-ZREVRANGE leaderboard:2026 0 9 WITHSCORES
-```
-
-Result, highest score first:
-
-| rank | member | score |
-| ---: | --- | ---: |
-| 1 | carol | 55 |
-| 2 | alice | 42 |
-| 3 | bob | 27 |
-
-The store can answer rank-oriented queries because the value is modeled as a sorted set.
-
-## TTL
-
-```text
-SET session:abc123 "user=42" EX 3600
-```
-
-Expiration is part of the operation.
-
-Query:
-
-```text
-TTL session:abc123
-```
-
-The command results are:
-
-| command | result |
-| --- | --- |
-| `SET` | `OK` |
-| `TTL` | integer from 0 to 3600 |
-
-The `TTL` value depends on elapsed time; `-2` means the key has expired or does not exist.
-
-## Redis NoSQL exercise
-
-Run:
-
-```bash
-cd scripts/redis
-docker compose up -d
-cat nosql_key_design.redis | docker exec -i redis-notes redis-cli
-```
-
-The file demonstrates namespaced keys, TTL, a cart hash, idempotency state, an atomic rate counter, and a sorted-set leaderboard.
-
-## Cassandra: query the partition you designed
-
-Wide-column querying is intentionally constrained by primary-key shape.
-
-Table:
-
-```sql
-CREATE TABLE events_by_customer_month (
-    customer_id text,
-    bucket_month text,
-    event_time timestamp,
-    event_id uuid,
-    event_type text,
-    payload text,
-    PRIMARY KEY (
-        (customer_id, bucket_month),
-        event_time,
-        event_id
-    )
-) WITH CLUSTERING ORDER BY (event_time DESC);
-```
-
-Example rows in the table:
-
-| customer_id | bucket_month | event_time | event_id | event_type | payload |
-| --- | --- | --- | --- | --- | --- |
-| customer-42 | 2026-10 | 2026-10-01T12:00:00Z | e1 | viewed | book-101 |
-| customer-42 | 2026-10 | 2026-10-01T12:05:00Z | e2 | purchased | book-101 |
-
-Natural query:
-
-```sql
-SELECT *
-FROM events_by_customer_month
-WHERE customer_id = 'customer-42'
-  AND bucket_month = '2026-10'
-LIMIT 50;
-```
-
-Result:
-
-| customer_id | bucket_month | event_time | event_id | event_type | payload |
-| --- | --- | --- | --- | --- | --- |
-| customer-42 | 2026-10 | 2026-10-01T12:05:00Z | e2 | purchased | book-101 |
-| customer-42 | 2026-10 | 2026-10-01T12:00:00Z | e1 | viewed | book-101 |
-
-## Clustering range
-
-Because `event_time` is a clustering column:
-
-```sql
-SELECT *
-FROM events_by_customer_month
-WHERE customer_id = 'customer-42'
-  AND bucket_month = '2026-10'
-  AND event_time >= '2026-10-01T00:00:00Z'
-  AND event_time <  '2026-10-02T00:00:00Z';
-```
-
-Result:
-
-| event_time | event_id | event_type | payload |
-| --- | --- | --- | --- |
-| 2026-10-01T12:05:00Z | e2 | purchased | book-101 |
-| 2026-10-01T12:00:00Z | e1 | viewed | book-101 |
-
-## Why arbitrary filtering is different
-
-A request such as:
-
-```text
-find every event in the cluster whose payload contains "database"
-```
-
-does not match the partition model.
-
-A search engine, analytical system, dedicated query table, or supported secondary indexing feature may be more appropriate.
-
-## Cassandra NoSQL exercise
-
-Start Cassandra and load the bucketed table:
-
-```bash
-cd scripts/cassandra
-docker compose up -d
-docker exec -i cassandra-notes cqlsh < nosql_bucketed_events.cql
-```
-
-The demo shows the same customer's September and October events in separate partitions.
-
-## Neo4j: query a relationship pattern
-
-Example graph data:
-
-| start node | relationship | end node |
-| --- | --- | --- |
-| Customer 42 | FOLLOWS | Customer 73 |
-| Customer 73 | LIKES | Book 101, Database Systems |
-| Customer 73 | LIKES | Book 205, SQL Practice |
-
-Graph query:
-
-```cypher
-MATCH (:Customer {customer_id: 42})
-      -[:FOLLOWS]->(:Customer)
-      -[:LIKES]->(book:Book)
-RETURN DISTINCT book.book_id, book.title
-ORDER BY book.book_id;
-```
-
-Result:
-
-| book.book_id | book.title |
-| ---: | --- |
-| 101 | Database Systems |
-| 205 | SQL Practice |
-
-The query expresses a path rather than joins assembled from foreign-key tables.
-
-## Start-node lookup matters
-
-A graph traversal usually begins from a selective node:
-
-```text
-Customer.customer_id = 42
-```
-
-Use an index/uniqueness constraint for stable identifiers where appropriate.
-
-Then the engine follows relationships.
-
-## Variable-depth path
-
-```cypher
-MATCH p =
-  (:Customer {customer_id: 42})
-  -[:FOLLOWS*1..3]->
-  (:Customer)
-RETURN p;
-```
-
-For the sample graph above, the result is:
-
-| path start | relationship | path end |
-| --- | --- | --- |
-| Customer 42 | FOLLOWS | Customer 73 |
-
-The returned path includes its two nodes and the `FOLLOWS` relationship.
-
-Always consider fan-out. A small depth in a high-degree graph can visit many candidates.
-
-## Neo4j NoSQL exercise
-
-Run:
-
-```bash
-cd scripts
-bash setup/start_neo4j.sh
-cd ..
-python scripts/neo4j/nosql_traversal_demo.py
-```
-
-It creates a small recommendation graph and executes the two-hop traversal.
-
-## Same requirement, different query
-
-Requirement:
-
-> Retrieve the state for customer 42.
-
-Possible representations:
-
-### Document
-
-Input document:
-
-| _id | name | status |
-|---|---|---|
-| customer-42 | Alice | premium |
-
-```javascript
-db.customers.findOne({ _id: "customer-42" })
-```
-
-Result:
-
-| _id | name | status |
-|---|---|---|
-| customer-42 | Alice | premium |
-
-### Key-value
-
-Input key-value rows:
-
-| key | field | value |
-|---|---|---|
-| `customer:42` | name | Alice |
-| `customer:42` | status | premium |
-
-```text
-GET customer:42
-```
-
-Result:
-
-| name | status |
-|---|---|
-| Alice | premium |
-
-### Wide-column
-
-Input row:
-
-| customer_id | name | status |
-|---|---|---|
-| customer-42 | Alice | premium |
-
-```sql
-SELECT *
-FROM customer_state
-WHERE customer_id = 'customer-42';
-```
-
-Result:
-
-| customer_id | name | status |
-|---|---|---|
-| customer-42 | Alice | premium |
-
-### Graph
-
-Input graph nodes:
-
-| label | customer_id | name | status |
-|---|---:|---|---|
-| Customer | 42 | Alice | premium |
-
-```cypher
-MATCH (c:Customer {customer_id: 42})
-RETURN c;
-```
-
-Result:
-
-| customer_id | name | status |
-|---:|---|---|
-| 42 | Alice | premium |
-
-The syntax differs, but the deeper difference is how the store expects data to be addressed and what surrounding operations are cheap.
-
-## Cross-entity query
-
-Requirement:
-
-> List every customer who bought product DB-101 last year and currently follows an author of that product.
-
-This combines:
-
-- historical orders,
-- product relationships,
-- current social/author graph.
-
-Trying to make one specialized NoSQL model perfect for every part may be worse than using:
-
-- a transactional source,
-- an analytical projection,
-- a graph projection.
-
-This is where polyglot persistence can emerge from actual requirements.
-
-## Pagination
-
-Every model needs pagination appropriate to its access pattern.
-
-Avoid deep offset pagination when the database has to skip enormous result sets.
-
-Prefer stable cursors/keysets when supported:
-
-```text
-last_seen_time
-last_seen_id
-```
-
-For Cassandra-style partitions, clustering-key continuation is natural.
-
-For graphs, paginate final result sets rather than unbounded path expansion.
-
-## Parameterization and injection
-
-NoSQL query APIs can also be abused if applications build executable query structures directly from untrusted input.
-
-Defenses include:
-
-- use typed driver APIs,
-- do not accept arbitrary operators/query documents,
-- allowlist dynamic field/sort choices,
-- validate IDs and limits,
-- use least-privilege database credentials.
-
-"No SQL text" does not mean "no injection risk."
-
-## Query plans and profiling
-
-Use each engine's tools:
-
-- MongoDB `explain()`,
-- Redis latency/command metrics,
-- Cassandra tracing/metrics cautiously,
-- Neo4j `EXPLAIN` / `PROFILE`.
-
-The goal is always the same:
-
-1. determine how much data/work the operation touches,
-2. compare that to the intended access pattern,
-3. remove unnecessary fan-out/scans.
-
-## Do not compare syntax alone
-
-A short query is not automatically fast.
-
-For example:
-
-```text
-GET key
-```
-
-is cheap because the key is known.
-
-A MongoDB filter can be cheap with the right index.
-
-A Cassandra query can be cheap because it targets one partition.
-
-A Cypher pattern can be cheap when it begins from one indexed node and traverses bounded relationships.
-
-Performance comes from alignment between model, physical layout, and access pattern.
-
-## Query-design checklist
-
-For each query:
-
-1. What identity/partition/start node is known?
-2. How many records/keys/edges can it touch?
-3. What ordering is required?
-4. What index or data structure supports it?
-5. Can the result grow without bound?
-6. What projection/fields are actually needed?
-7. What consistency/freshness is required?
-8. How is pagination handled?
-9. Can untrusted input alter query structure?
-10. What planner/metrics prove the operation is efficient?
-
-## Related notes
-
-- [NoSQL introduction](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/01_nosql_databases_intro.md)
-- [Types of NoSQL databases](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/02_types_of_nosql_databases.md)
-- [CRUD in SQL vs NoSQL](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/04_crud_in_sql_vs_nosql.md)
-- [Document modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/05_document_modeling.md)
-- [Key-value modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/06_key_value_modeling.md)
-- [Wide-column modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/07_wide_column_modeling.md)
-- [Graph modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/08_graph_modeling.md)
-- [Consistency, transactions, and replication](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/09_consistency_transactions_and_replication.md)
+</details>

@@ -1,289 +1,496 @@
-# Stored Procedures and Functions: Name Reusable Database Work
+# Stored Procedures and Functions
 
-A **stored routine** gives database logic a callable interface. Use a function when a query needs a calculated value or set; use a procedure for an explicitly invoked operation. This chapter uses PostgreSQL because routine signatures, privileges, side effects, and transaction behavior are **dialect-specific**. Start with the ordinary query before introducing a reusable wrapper.
+Three programs in the bookshop work out what an order costs: the web page, the program that prints the invoices, and a script for the accounts. All three add up quantity times price. Last month the script had a mistake in it, and for a week the accounts and the invoices did not agree.
 
-Read [joins, subqueries, and views](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/06_joins_subqueries_and_views.md) first. This note uses **PostgreSQL**, because SQLite does not provide SQL `CREATE PROCEDURE` or `CREATE FUNCTION` commands. SQLite applications can register functions through their programming-language API, which is a different mechanism.
+The rule "this is what an order costs" should exist once. One place for it is the database itself. A piece of SQL that is stored there under a name and can be called is a **stored routine**. There are two kinds: a **function** gives an answer and is used inside a query, a **procedure** does something and is called on its own. This note writes one of each and shows where they surprise their authors. The examples run in PostgreSQL. A few are repeated in MySQL, because it behaves differently in one important point.
 
-## Start with the work you want to reuse
+## An answer with a name
 
-The bookstore often needs an order's total: multiply each line's quantity by its purchase price, then add the amounts. A plain query is already sufficient. A function can give that calculation a reusable name and accept the order identifier as an argument.
-
-For this standalone PostgreSQL exercise, create a small practice table in a database where you may create objects:
-
+<!-- run: postgres -->
 ```sql
-CREATE TABLE routine_order_items (
-    order_id INTEGER NOT NULL,
-    line_number INTEGER NOT NULL,
-    quantity INTEGER NOT NULL CHECK (quantity > 0),
-    unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),
-    PRIMARY KEY (order_id, line_number)
-);
+CREATE FUNCTION order_total(p_order_id INTEGER) RETURNS BIGINT
+LANGUAGE sql STABLE
+RETURN (SELECT sum(quantity * unit_price_cents) FROM order_items WHERE order_id = p_order_id);
 
-INSERT INTO routine_order_items VALUES
-    (101, 1, 2, 1500),
-    (101, 2, 1, 2500),
-    (102, 1, 1, 1500);
+SELECT order_id, status, order_total(order_id) AS cents FROM orders ORDER BY order_id;
+```
+```text
+CREATE FUNCTION
+ order_id |  status   | cents
+----------+-----------+-------
+      101 | completed |  5500
+      102 | open      |  1500
+      103 | completed |  5000
+(3 rows)
 ```
 
-These rows reproduce the first two orders from the SQLite tutorial without requiring you to translate its whole setup.
+The function takes one argument, the **parameter** `p_order_id`, and returns a `BIGINT`, a large integer. Its body is an ordinary query in which the parameter stands like a value. (`STABLE` is a promise that we shall come to.) From now on every program can ask for `order_total(101)`, and if the rule changes, it is changed here.
 
-Input (`routine_order_items`):
-
-| order_id | line_number | quantity | unit_price_cents |
-| ---: | ---: | ---: | ---: |
-| 101 | 1 | 2 | 1500 |
-| 101 | 2 | 1 | 2500 |
-| 102 | 1 | 1 | 1500 |
-
-## Define and call a function
+What does it answer for an order that does not exist?
 
 ```sql
-CREATE FUNCTION bookstore_order_total(p_order_id INTEGER)
-RETURNS BIGINT
-LANGUAGE SQL
-AS $$
-    SELECT COALESCE(SUM(quantity * unit_price_cents::BIGINT), 0)
-    FROM routine_order_items
-    WHERE order_id = p_order_id;
-$$;
-
-SELECT bookstore_order_total(101) AS total_cents;
+SELECT order_total(999) AS no_such_order, order_total(999) IS NULL AS missing;
+```
+```text
+ no_such_order | missing
+---------------+---------
+               | t
+(1 row)
 ```
 
-Result:
+`NULL`, because a sum over no rows is `NULL`. That is a good answer here. A `COALESCE(..., 0)` in the function would look tidier, but then a mistyped number would look like an order that costs nothing. Whatever you choose, write it down next to the function, because the callers will not read the code.
 
-| total_cents |
-| ---: |
-| 5500 |
+## Twelve thousand for everybody
 
-Read the definition in order:
-
-- `p_order_id` is the input parameter. The prefix distinguishes it from the table's `order_id` column.
-- `RETURNS BIGINT` declares the result type.
-- `LANGUAGE SQL` says the body is SQL code.
-- `$$ ... $$` quotes the function body without escaping its internal quotes.
-- `::BIGINT` converts the price before multiplication, avoiding the smaller integer type's multiplication range.
-- `COALESCE(..., 0)` chooses zero when `SUM` has no input values.
-
-This function also returns zero for an identifier with no items. For example:
+Why does the parameter have the odd name `p_order_id`? A colleague finds it ugly and writes her own version:
 
 ```sql
-SELECT bookstore_order_total(101) AS existing_order_total,
-       bookstore_order_total(999) AS unknown_id_total;
+CREATE FUNCTION order_total_2(order_id INTEGER) RETURNS BIGINT
+LANGUAGE sql STABLE
+RETURN (SELECT sum(quantity * unit_price_cents) FROM order_items WHERE order_id = order_id);
+
+SELECT order_id, order_total_2(order_id) AS cents FROM orders ORDER BY order_id;
+```
+```text
+CREATE FUNCTION
+ order_id | cents
+----------+-------
+      101 | 12000
+      102 | 12000
+      103 | 12000
+(3 rows)
 ```
 
-| existing_order_total | unknown_id_total |
-|---:|---:|
-| 5500 | 0 |
+Every order costs 120 dollars, which is the sum of all lines in the shop. `order_id` could be the column or the parameter, and in this language the column wins. So the condition compares the column with itself and is true for every line.
 
-**Incorrect assumption:** a zero returned by this function proves order 999 exists and has no purchases. It proves only that no item rows matched.
+![The four order lines and the condition for the call with 101. With the name order_id each line is compared with itself and all four pass. With p_order_id only the two lines of order 101 pass](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/03_sql/07_stored_procedures_and_functions_names.svg)
 
-**Correct contract:** distinguish “known order with zero items” from “order does not exist” *if the caller needs that distinction*. A production design can check an authoritative `orders` table and return `NULL` or raise an explicitly documented error for a missing identifier. The small teaching table has only items, so it cannot make that decision by itself.
+There was no warning. In MySQL the same function gives 12,000 as well, for the opposite reason: there the parameter wins on both sides. So keep the two apart, with a prefix such as `p_`. PostgreSQL's second language, PL/pgSQL, which we use below, refuses the ambiguous name with an error.
 
-PostgreSQL functions can return scalars or sets and can do more than arithmetic. Their allowed effects and declarations matter; do not assume every function is pure or evaluated just once. See the official [function documentation](https://www.postgresql.org/docs/current/sql-createfunction.html).
+## What a call costs
 
-## Return a table when the result contains several rows
-
-Continue with the PostgreSQL `routine_order_items` setup. A table-returning function can expose a report with an input threshold:
+To see what functions do to the speed, the shop gets 100,000 more orders, each with one line:
 
 ```sql
--- PostgreSQL
-CREATE FUNCTION bookstore_large_orders(p_min_cents BIGINT)
-RETURNS TABLE (order_id INTEGER, total_cents BIGINT)
-LANGUAGE SQL
-STABLE
-AS $$
-    SELECT i.order_id,
-           SUM(i.quantity * i.unit_price_cents::BIGINT)::BIGINT
-    FROM routine_order_items AS i
-    GROUP BY i.order_id
-    HAVING SUM(i.quantity * i.unit_price_cents::BIGINT) >= p_min_cents;
-$$;
-
-SELECT order_id, total_cents
-FROM bookstore_large_orders(5000)
-ORDER BY order_id;
+INSERT INTO orders SELECT 1000 + n, 1 + n % 3, DATE '2025-02-01' + n / 1000, 'completed' FROM generate_series(1, 100000) AS n;
+INSERT INTO order_items SELECT 1000 + n, 1, 10, 1, 1500 FROM generate_series(1, 100000) AS n;
+CREATE INDEX orders_by_customer ON orders (customer_id);
+VACUUM ANALYZE orders, order_items;
 ```
 
-Result:
+What did all orders cost together? Once with the function, once with a join. `EXPLAIN ANALYZE` runs the query and shows [how it was done](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/07_execution_plans_statistics_and_cardinality.md):
 
-| order_id | total_cents |
-| ---: | ---: |
-| 101 | 5500 |
-
-The function belongs in `FROM` because it supplies rows. The scalar total function belongs in an expression because it supplies one value. PostgreSQL's sum over `BIGINT` returns `NUMERIC`, so this function explicitly converts its total to the declared output type. A total beyond `BIGINT` range would fail; choose a numeric contract if that range is insufficient.
-
-`STABLE` tells PostgreSQL that the function's result can depend on reads but will not modify the database and has stability within a statement under its documented snapshot rules. It is not a cache that keeps yesterday's report forever. `IMMUTABLE` would be inappropriate for a total that changes when table data changes.
-
-## Define and call a procedure
-
-A procedure is invoked to perform an operation rather than used as an expression in a `SELECT`. This example creates another independent practice table. Before cancellation, it contains:
-
-| order_id | status |
-| ---: | --- |
-| 101 | completed |
-| 102 | open |
-
+<!-- run: postgres varies: /actual time=\S+/ /Time: \S+ ms/ /shared hit=\d\d\b/ -->
 ```sql
-CREATE TABLE routine_orders (
-    order_id INTEGER PRIMARY KEY,
-    status TEXT NOT NULL CHECK (status IN ('open', 'completed', 'cancelled'))
-);
+EXPLAIN (ANALYZE, COSTS OFF)
+SELECT sum(order_total(order_id)) FROM orders;
 
-INSERT INTO routine_orders VALUES (101, 'completed'), (102, 'open');
+EXPLAIN (ANALYZE, COSTS OFF)
+SELECT sum(i.quantity * i.unit_price_cents) FROM orders AS o JOIN order_items AS i ON i.order_id = o.order_id;
+```
+```text
+                                 QUERY PLAN
+-----------------------------------------------------------------------------
+ Aggregate (actual time=2186.441..2186.441 rows=1.00 loops=1)
+   Buffers: shared hit=300664
+   ->  Seq Scan on orders (actual time=0.005..28.576 rows=100003.00 loops=1)
+         Buffers: shared hit=637
+ Planning:
+   Buffers: shared hit=22
+ Planning Time: 0.138 ms
+ Execution Time: 2186.454 ms
+(8 rows)
 
-CREATE PROCEDURE cancel_open_order(p_order_id INTEGER)
-LANGUAGE SQL
-AS $$
-    UPDATE routine_orders
-    SET status = 'cancelled'
-    WHERE order_id = p_order_id AND status = 'open';
-$$;
-
-CALL cancel_open_order(102);
-SELECT order_id, status FROM routine_orders ORDER BY order_id;
+                                        QUERY PLAN
+-------------------------------------------------------------------------------------------
+ Aggregate (actual time=110.155..110.156 rows=1.00 loops=1)
+   Buffers: shared hit=1274
+   ->  Hash Join (actual time=40.761..99.736 rows=100004.00 loops=1)
+         Hash Cond: (i.order_id = o.order_id)
+         Buffers: shared hit=1274
+         ->  Seq Scan on order_items i (actual time=0.005..7.064 rows=100004.00 loops=1)
+               Buffers: shared hit=637
+         ->  Hash (actual time=40.667..40.668 rows=100003.00 loops=1)
+               Buckets: 131072  Batches: 1  Memory Usage: 4540kB
+               Buffers: shared hit=637
+               ->  Seq Scan on orders o (actual time=0.005..13.087 rows=100003.00 loops=1)
+                     Buffers: shared hit=637
+ Planning:
+   Buffers: shared hit=33
+ Planning Time: 0.218 ms
+ Execution Time: 110.186 ms
+(16 rows)
 ```
 
-| order_id | status |
-|---|---|
-| 101 | completed |
-| 102 | cancelled |
+`Buffers` counts the pages of 8 kB that were looked at. The join reads each of the two tables once. The function reads about 300,000 pages, because it is called once for each row and each time looks for the lines of one order, three pages per call. The optimizer cannot help. For it the function is a closed box, and the plan does not even show what happens inside. For a page with one order that does not matter. In a report over all orders, write the join.
 
-Calling it again changes nothing. The procedure also silently does nothing for a missing order or a completed order. That is this example's behavior, not proof that the requested cancellation succeeded. A richer routine can expose an outcome or raise an error.
+Sometimes a function is called far more often than its author thinks. This one tells which customer is logged in; the web program has stored the number in a setting:
 
-This routine changes status only. It is not a complete cancellation workflow: it does not handle refunds or restock items. Keep the operation's name and contract specific enough for callers to understand what it guarantees.
+<!-- run: postgres varies: /actual time=\S+/ /Time: \S+ ms/ -->
+```sql
+CREATE FUNCTION this_customer() RETURNS INTEGER LANGUAGE plpgsql
+AS $$ BEGIN RETURN current_setting('shop.customer'); END $$;
 
-## Make the cancellation contract report a rejected operation
+SET track_functions = 'pl';
+SET shop.customer = '99';
+EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF) SELECT * FROM orders WHERE customer_id = this_customer();
+SELECT pg_stat_force_next_flush();
+SELECT funcname, calls FROM pg_stat_user_functions;
+```
+```text
+CREATE FUNCTION
+SET
+SET
+                             QUERY PLAN
+---------------------------------------------------------------------
+ Seq Scan on orders (actual time=176.639..176.640 rows=0.00 loops=1)
+   Filter: (customer_id = this_customer())
+   Rows Removed by Filter: 100003
+ Planning Time: 0.061 ms
+ Execution Time: 176.663 ms
+(5 rows)
 
-The original procedure silently ignores a completed or missing order. A PL/pgSQL procedure can make that outcome explicit. Order 102 is already cancelled from the earlier exercise, so add an open order for this one. The target row is:
+ pg_stat_force_next_flush
+--------------------------
 
-| order_id | status |
-| ---: | --- |
-| 104 | open |
+(1 row)
+
+   funcname    | calls
+---------------+--------
+ this_customer | 100003
+(1 row)
+```
+
+There is an index on `customer_id`, and it was not used. The function was called 100,003 times, once per order, and returned 99 every time. PostgreSQL has to assume that it might return something else at each call, because the author has not said anything else. A promise changes that:
 
 ```sql
--- PostgreSQL
-INSERT INTO routine_orders VALUES (104, 'open');
+ALTER FUNCTION this_customer STABLE;
+SELECT pg_stat_reset_single_function_counters('this_customer'::regproc);
+EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF) SELECT * FROM orders WHERE customer_id = this_customer();
+SELECT pg_stat_force_next_flush();
+SELECT funcname, calls FROM pg_stat_user_functions;
+```
+```text
+ALTER FUNCTION
+ pg_stat_reset_single_function_counters
+----------------------------------------
 
-CREATE PROCEDURE cancel_open_order_checked(p_order_id INTEGER)
-LANGUAGE plpgsql
-AS $$
+(1 row)
+
+                                         QUERY PLAN
+--------------------------------------------------------------------------------------------
+ Index Scan using orders_by_customer on orders (actual time=0.053..0.054 rows=0.00 loops=1)
+   Index Cond: (customer_id = this_customer())
+   Index Searches: 1
+ Planning Time: 0.129 ms
+ Execution Time: 0.062 ms
+(5 rows)
+
+ pg_stat_force_next_flush
+--------------------------
+
+(1 row)
+
+   funcname    | calls
+---------------+-------
+ this_customer |     2
+(1 row)
+```
+
+Two calls, one by the planner for its estimate and one for the index. There are [three such labels](https://www.postgresql.org/docs/18/xfunc-volatility.html). `VOLATILE` is the default and promises nothing. `STABLE` says that within one statement the same arguments give the same answer, which is true for everything that only reads tables. `IMMUTABLE` says "always and forever", as for a pure calculation. PostgreSQL believes you without checking. A function that reads a table and calls itself `IMMUTABLE` can put old answers into an index, where they stay.
+
+![Pages read for the sum of all orders and number of calls for one search, on logarithmic scales: the function reads over 200 times as many pages as the join, and without the label STABLE it is called 100,003 times instead of 2](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/03_sql/07_stored_procedures_and_functions_calls.svg)
+
+## A function that returns rows
+
+A function can also return a table and then stands in `FROM`. It is like a view with a parameter:
+
+<!-- run: postgres -->
+```sql
+CREATE FUNCTION orders_of(p_customer_id INTEGER) RETURNS TABLE (order_id INTEGER, order_date DATE, cents BIGINT)
+LANGUAGE sql STABLE
+BEGIN ATOMIC
+    SELECT o.order_id, o.order_date, sum(i.quantity * i.unit_price_cents)
+    FROM orders AS o JOIN order_items AS i ON i.order_id = o.order_id
+    WHERE o.customer_id = p_customer_id
+    GROUP BY o.order_id;
+END;
+
+SELECT * FROM orders_of(2) WHERE cents > 1500;
+```
+```text
+CREATE FUNCTION
+ order_id | order_date | cents
+----------+------------+-------
+      103 | 2025-01-12 |  5000
+(1 row)
+```
+
+Such functions, if they are written in plain SQL and `STABLE`, are not closed boxes. PostgreSQL puts their query into yours, as it does with a view, and optimizes both together.
+
+## A purchase in one call
+
+Now a routine that does something. A sale takes three statements and a decision. PL/pgSQL adds variables, `IF`, loops and errors to SQL:
+
+```sql
+CREATE PROCEDURE sell(p_order_id INTEGER, p_customer_id INTEGER, p_product_id INTEGER)
+LANGUAGE plpgsql AS $$
+DECLARE
+    price INTEGER;
 BEGIN
-    UPDATE routine_orders
-    SET status = 'cancelled'
-    WHERE order_id = p_order_id AND status = 'open';
+    UPDATE products SET stock = stock - 1 WHERE product_id = p_product_id AND stock >= 1
+    RETURNING price_cents INTO price;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'Order % is missing or is not open', p_order_id;
+        RAISE EXCEPTION 'book % is sold out or does not exist', p_product_id;
     END IF;
-END;
-$$;
+    INSERT INTO orders VALUES (p_order_id, p_customer_id, '2025-01-13');
+    INSERT INTO order_items VALUES (p_order_id, 1, p_product_id, 1, price);
+END $$;
 
-CALL cancel_open_order_checked(104);
-SELECT order_id, status FROM routine_orders WHERE order_id = 104;
+CALL sell(104, 3, 10);
+CALL sell(105, 3, 30);
+CALL sell(105, 99, 10);
+SELECT product_id, stock FROM products ORDER BY product_id;
+```
+```text
+CREATE PROCEDURE
+CALL
+ERROR:  book 30 is sold out or does not exist
+CONTEXT:  PL/pgSQL function sell(integer,integer,integer) line 8 at RAISE
+ERROR:  insert or update on table "orders" violates foreign key constraint "orders_customer_id_fkey"
+DETAIL:  Key (customer_id)=(99) is not present in table "customers".
+CONTEXT:  SQL statement "INSERT INTO orders VALUES (p_order_id, p_customer_id, '2025-01-13')"
+PL/pgSQL function sell(integer,integer,integer) line 10 at SQL statement
+ product_id | stock
+------------+-------
+         10 |     4
+         20 |     8
+         30 |     0
+(3 rows)
 ```
 
-Result:
+Carol has bought book 10, and the stock went from 5 to 4. Book 30 is sold out: the `UPDATE` found no row, `FOUND` was false, and the procedure has made an error out of it. Without this `IF` it would have written an order for a book that is not there. The third call names a customer 99. The error came at the first `INSERT`, after the stock had already been lowered, and yet the stock is still 4. The whole `CALL` is one statement, and a statement happens [completely or not at all](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/02_atomicity.md#a-single-statement-is-atomic-too).
 
-| order_id | status |
-| ---: | --- |
-| 104 | cancelled |
+In MySQL that is not so. The same procedure, the same call with customer 99:
 
-`FOUND` records whether the preceding update affected a row. Calling this checked procedure again raises an exception. Its contract treats an already cancelled order as an error; another workflow could intentionally report “already cancelled” as a successful idempotent outcome. Decide that policy before naming the interface.
-
-Run the failing call separately. If it occurs inside a transaction, recover with rollback before continuing. PL/pgSQL's `BEGIN ... END` groups procedural statements; it does not commit the update on its own. The caller can still roll back a successful call.
-
-## Keep routine execution separate from transaction ownership
-
-Calling a routine happens within database transaction rules. These examples do not contain an internal `COMMIT`; callers can group their calls with other statements using a transaction.
-
-Procedural languages add variables, branches, loops, and error handling. PostgreSQL's **PL/pgSQL** is one such language. Its `BEGIN ... END` groups code; it is distinct from the SQL `BEGIN` that starts a transaction. PostgreSQL permits transaction control inside procedures only under specified calling conditions. See the official [procedure documentation](https://www.postgresql.org/docs/current/sql-createprocedure.html).
-
-## Decide when server-side code is worth maintaining
-
-A routine can centralize behavior used by several applications and reduce network round trips. It also introduces database code to version, deploy, debug, and test. An ordinary parameterized query or view may already be enough.
-
-Do not assume a routine is faster because it is “precompiled.” Planning and plan reuse depend on the engine, language, and query. A routine still needs suitable indexes and efficient SQL.
-
-Privileges also require an explicit design. PostgreSQL normally runs a routine with the caller's privileges (`SECURITY INVOKER`). `SECURITY DEFINER` uses the owner's privileges and needs careful control of object resolution and access. Merely moving a query into a routine does not automatically bypass table permissions or prevent injection in dynamically assembled SQL.
-
-## See how SQL Server expresses an output parameter
-
-The original idea of a stored routine also appears in SQL Server, but its syntax differs substantially. This **standalone SQL Server** example uses T-SQL; `GO` is a batch separator interpreted by clients such as SSMS and `sqlcmd`, not a SQL statement sent through every driver:
-
+<!-- run: mysql -->
 ```sql
--- SQL Server; run in SSMS or sqlcmd
-CREATE TABLE dbo.RoutineCustomers (
-    CustomerId INT IDENTITY(1, 1) PRIMARY KEY,
-    CustomerName NVARCHAR(100) NOT NULL
-);
-GO
-CREATE PROCEDURE dbo.AddRoutineCustomer
-    @CustomerName NVARCHAR(100),
-    @NewCustomerId INT OUTPUT
-AS
+DELIMITER //
+CREATE PROCEDURE sell(p_order_id INTEGER, p_customer_id INTEGER, p_product_id INTEGER)
 BEGIN
-    SET NOCOUNT ON;
-    INSERT INTO dbo.RoutineCustomers (CustomerName)
-    VALUES (@CustomerName);
-    SET @NewCustomerId = CONVERT(INT, SCOPE_IDENTITY());
-END;
-GO
-DECLARE @CreatedId INT;
-EXEC dbo.AddRoutineCustomer
-    @CustomerName = N'Dana',
-    @NewCustomerId = @CreatedId OUTPUT;
-SELECT CustomerId, CustomerName
-FROM dbo.RoutineCustomers
-WHERE CustomerId = @CreatedId;
-GO
+    UPDATE products SET stock = stock - 1 WHERE product_id = p_product_id AND stock >= 1;
+    IF ROW_COUNT() = 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'sold out or does not exist';
+    END IF;
+    INSERT INTO orders VALUES (p_order_id, p_customer_id, '2025-01-13', 'open');
+    INSERT INTO order_items
+        SELECT p_order_id, 1, product_id, 1, price_cents FROM products WHERE product_id = p_product_id;
+END //
+DELIMITER ;
+
+CALL sell(105, 99, 10);
+SELECT product_id, stock FROM products ORDER BY product_id;
+```
+```text
+Query OK, 0 rows affected
+
+ERROR 1452 (23000): Cannot add or update a child row: a foreign key constraint fails (`shop`.`orders`, CONSTRAINT `orders_ibfk_1` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`customer_id`))
+
++------------+-------+
+| product_id | stock |
++------------+-------+
+|         10 |     4 |
+|         20 |     8 |
+|         30 |     0 |
++------------+-------+
+3 rows in set
 ```
 
-Input: `dbo.RoutineCustomers` is empty before the procedure call.
-
-Result:
-
-| CustomerId | CustomerName |
-| ---: | --- |
-| 1 | Dana |
-
-An output parameter returns a value separately from a result set. Both the definition and the call mark it `OUTPUT`. `SCOPE_IDENTITY()` retrieves the identity generated in the current scope; using a global or session-wide “latest ID” without understanding triggers and other inserts can retrieve the wrong value.
-
-Identity values can have gaps. A failed or rolled-back insert does not make an identity sequence a gapless receipt-number service. Use a dedicated, correctly coordinated numbering process if a business rule requires gapless document numbers.
-
-## Choose the interface by the caller's needs
-
-| Interface | Typical call | Suitable result |
-| --- | --- | --- |
-| View | `SELECT ... FROM view_name` | A reusable query without input parameters. |
-| Scalar function | `SELECT function_name(argument)` | One value used in an expression. |
-| Table-returning function | `SELECT ... FROM function_name(argument)` | A parameterized relation. |
-| Procedure | PostgreSQL `CALL`, SQL Server `EXEC` | An explicitly invoked operation with its engine's output mechanisms. |
-
-SQL Server also has scalar functions and inline or multi-statement table-valued functions. Their optimizer behavior and restrictions differ; a multi-statement function should not be assumed to optimize like a view. PostgreSQL procedures can have output parameters and can sometimes control transactions, but only in documented call contexts. A function that is part of a surrounding SQL statement cannot independently commit the caller's transaction.
-
-## Version routines as part of the schema
-
-PostgreSQL identifies overloaded functions by their name and input argument types. Two functions can share a name while accepting different types. Dropping one requires identifying the intended signature:
+The order was refused, and one copy of book 10 has disappeared from the stock. In MySQL a `CALL` is not one unit. Each statement inside it is committed by itself, if no transaction is open. So the procedure must take care of that, with a transaction and a handler that rolls back and passes the error on:
 
 ```sql
--- PostgreSQL; cleanup after the exercises
-DROP FUNCTION bookstore_large_orders(BIGINT);
-DROP PROCEDURE cancel_open_order_checked(INTEGER);
+DROP PROCEDURE sell;
+DELIMITER //
+CREATE PROCEDURE sell(p_order_id INTEGER, p_customer_id INTEGER, p_product_id INTEGER)
+BEGIN
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+    START TRANSACTION;
+    UPDATE products SET stock = stock - 1 WHERE product_id = p_product_id AND stock >= 1;
+    INSERT INTO orders VALUES (p_order_id, p_customer_id, '2025-01-13', 'open');
+    INSERT INTO order_items
+        SELECT p_order_id, 1, product_id, 1, price_cents FROM products WHERE product_id = p_product_id;
+    COMMIT;
+END //
+DELIMITER ;
+
+CALL sell(105, 99, 10);
+SELECT product_id, stock FROM products WHERE product_id = 10;
+```
+```text
+Query OK, 0 rows affected
+
+Query OK, 0 rows affected
+
+ERROR 1452 (23000): Cannot add or update a child row: a foreign key constraint fails (`shop`.`orders`, CONSTRAINT `orders_ibfk_1` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`customer_id`))
+
++------------+-------+
+| product_id | stock |
++------------+-------+
+|         10 |     4 |
++------------+-------+
+1 row in set
 ```
 
-`CREATE OR REPLACE FUNCTION` can update a compatible body, but it cannot arbitrarily change the existing function's return type. Changing an interface may require a new routine and a migration of its callers. Deployment order matters if a new application expects a routine the database has not received yet.
+Now the stock stays at 4, the value that the first version had left behind. (`DELIMITER` only tells the client that a semicolon does not end the procedure. The check for sold-out books is left out here to keep it short.) The price of this solution is that the procedure can no longer be part of a larger transaction, since its `START TRANSACTION` would [commit what came before](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/05_transaction_control_language_tcl.md#a-transaction-in-a-transaction).
 
-Keep object resolution explicit, especially with `SECURITY DEFINER`. An attacker-controlled object found through an unsafe `search_path` can change privileged behavior. Review execute grants as well as table grants, because PostgreSQL grants routine execution to `PUBLIC` by default unless changed. Parameterization is still necessary for any dynamic SQL; a routine that concatenates input into SQL can be injectable.
+## Who commits?
 
-Choose routines when centralizing the behavior helps multiple clients or gives a clear database interface. Keep test cases for valid inputs, missing rows, permission failures, and rollback. Moving complex business code into a database does not eliminate its maintenance cost.
+The `BEGIN` and `END` in PL/pgSQL only hold the code together, like brackets. They have nothing to do with the `BEGIN` of a transaction. The caller decides whether the sale is committed. In PostgreSQL a procedure may contain a `COMMIT`, a function never. This is useful for long cleaning jobs that should not lock a million rows until the end. Here open orders from before this year are cancelled, a batch at a time:
 
-References: [PostgreSQL function volatility](https://www.postgresql.org/docs/current/xfunc-volatility.html), [SQL Server CREATE PROCEDURE](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-procedure-transact-sql), and [SQL Server SCOPE_IDENTITY](https://learn.microsoft.com/en-us/sql/t-sql/functions/scope-identity-transact-sql).
+<!-- run: postgres -->
+```sql
+INSERT INTO orders VALUES (90, 3, '2024-11-30', 'open');
+CREATE PROCEDURE cancel_old_orders(p_batch INTEGER) LANGUAGE plpgsql AS $$
+BEGIN
+    LOOP
+        UPDATE orders SET status = 'cancelled' WHERE order_id IN
+            (SELECT order_id FROM orders WHERE status = 'open' AND order_date < '2025-01-01' LIMIT p_batch);
+        EXIT WHEN NOT FOUND;
+        COMMIT;
+    END LOOP;
+END $$;
 
-## Check your understanding
+BEGIN;
+CALL cancel_old_orders(100);
+ROLLBACK;
+CALL cancel_old_orders(100);
+```
+```text
+INSERT 0 1
+CREATE PROCEDURE
+BEGIN
+ERROR:  invalid transaction termination
+CONTEXT:  PL/pgSQL function cancel_old_orders(integer) line 7 at COMMIT
+ROLLBACK
+CALL
+```
 
-1. Why is the total function used in `SELECT`, while the cancellation procedure is invoked with `CALL`?
-2. What does the total function return when no items match, and what ambiguity does that create?
-3. Why does the cancellation procedure not guarantee a complete business cancellation?
-4. Why does storing code in the database not guarantee better performance?
+The first call fails, because the procedure must not end a transaction that somebody else has begun. Many drivers open one without being asked, and then such a procedure works in `psql` and not in the program.
 
-Next: [Triggers](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/08_triggers.md) explains code invoked automatically by data changes.
+## A door with a guard
+
+Emil from [accounting](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/04_data_control_language_dcl.md) may not change orders. But he should be able to mark one as completed when the money has arrived. A routine runs with the rights of the person who calls it, unless it is marked `SECURITY DEFINER`. Then it runs with the rights of its owner:
+
+```sql
+CREATE ROLE emil LOGIN;
+CREATE PROCEDURE mark_as_paid(p_order_id INTEGER)
+LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+    UPDATE orders SET status = 'completed' WHERE order_id = p_order_id AND status = 'open';
+$$;
+```
+
+```console
+$ psql -U emil -c "UPDATE orders SET status = 'completed'"
+ERROR:  permission denied for table orders
+$ psql -U emil -c "CALL mark_as_paid(102)"
+CALL
+```
+
+Emil got through the door although nobody has granted him anything. PostgreSQL allows *everybody* to execute a new routine. With `SECURITY DEFINER` that is rarely what you want, so take the right away from `PUBLIC` and give it to a role:
+
+```sql
+REVOKE EXECUTE ON PROCEDURE mark_as_paid FROM PUBLIC;
+GRANT EXECUTE ON PROCEDURE mark_as_paid TO emil;
+```
+
+The fixed `search_path` is the second precaution. The body is looked up at every call, and without the setting Emil could create a temporary table `orders` of his own. The routine would then change that one, with the owner's rights, and report success. And if a routine builds a statement from text with `EXECUTE`, all the dangers of [pasted values](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/05_accessing_database_in_code.md#values-are-not-text) return, now with the owner's rights.
+
+## The new version that nobody calls
+
+Order numbers are getting large, so `order_total` shall accept a `BIGINT` and, while we are at it, return 0 instead of `NULL`. There is `CREATE OR REPLACE`:
+
+```sql
+CREATE OR REPLACE FUNCTION order_total(p_order_id BIGINT) RETURNS BIGINT
+LANGUAGE sql STABLE
+RETURN (SELECT coalesce(sum(quantity * unit_price_cents), 0) FROM order_items WHERE order_id = p_order_id);
+
+SELECT order_total(999) AS no_such_order;
+\df order_total
+```
+```text
+CREATE FUNCTION
+ no_such_order
+---------------
+
+(1 row)
+
+                          List of functions
+ Schema |    Name     | Result data type | Argument data types | Type
+--------+-------------+------------------+---------------------+------
+ public | order_total | bigint           | p_order_id bigint   | func
+ public | order_total | bigint           | p_order_id integer  | func
+(2 rows)
+```
+
+Still nothing in the answer. In PostgreSQL a function is identified by its name *and* the types of its arguments. There are two now, and for the integer 999 the old one fits better. This is called **overloading** and is sometimes useful, but not here. The way to change an interface is to drop the old version explicitly, `DROP FUNCTION order_total(INTEGER)`, in the same transaction.
+
+Routines are part of the program, although they live in the database. Keep their source in version control with the [migrations](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/03_schema_migrations.md), test them, and think of the moment in which the old program meets the new routine.
+
+## In other databases
+
+SQL Server has procedures and functions in its own language, T-SQL, and calls procedures with [`EXEC`](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/execute-transact-sql). SQLite has neither, because it has no server on which they could run. Instead the program can lend it a function of its own:
+
+<!-- run: sqlite -->
+```python
+import sqlite3
+
+db = sqlite3.connect("shop.db")
+db.create_function("dollars", 1, lambda cents: f"{cents // 100}.{cents % 100:02d} dollars", deterministic=True)
+for row in db.execute("SELECT title, dollars(price_cents) FROM products"):
+    print(row)
+```
+```text
+('Database Basics', '15.00 dollars')
+('SQL Practice', '25.00 dollars')
+('History of Computing', '18.00 dollars')
+```
+
+This function exists only in this one connection. Another program that opens the same file does not know it.
+
+## When is it worth it?
+
+A routine is worth it when several programs need the same rule and at least one of them is not under your control, when a door with a guard is needed, or when a job would otherwise send thousands of small statements over a [slow network](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/08_connection_pooling_batching_and_n_plus_one.md). It is not faster merely because it is "stored": the same query takes the same plan. If there is one program, the rule is at home in its code, where the tests and the tools are better. And if the routine only wraps one query without parameters, a [view](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/06_joins_subqueries_and_views.md) does the same and stays open for the optimizer.
+
+## Questions
+
+<details>
+<summary>1. A report calls <code>order_total(order_id)</code> for the 40 orders of one day, another one for all 100,003 orders of the year. For which of them would you replace the function by a join?</summary>
+
+For the second. A call looks at three pages, so 40 calls cost 120 pages, which nobody will notice, and the rule stays in one place. For all orders it is 300,000 pages against 1,300. If the rule is needed there as well, put it into a view with one row per order, and let both the report and the function read the view.
+
+</details>
+
+<details>
+<summary>2. The procedure <code>sell</code> first reads the stock into a variable, then checks it with <code>IF</code>, then writes the new value. Is that as good as the version in this note?</summary>
+
+Not if two customers buy at the same time. Both calls can read a stock of 1 and both go on. That the code runs inside the database does not change this; the two calls are still two transactions. The version here lets one `UPDATE` check and change the row. More about it in the note on [double booking](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/04_double_booking_problem.md).
+
+</details>
+
+<details>
+<summary>3. <code>order_total</code> is marked <code>IMMUTABLE</code>, and somebody creates an index on <code>orders (order_total(order_id))</code> in order to find expensive orders quickly. What happens when a line is added to an order?</summary>
+
+Nothing, and that is the problem. The index on `orders` is updated when the row in `orders` changes, but the new line is in `order_items`. The index goes on saying what the order cost before, and a search for orders over 100 dollars misses it. With the honest label `STABLE`, PostgreSQL refuses to build such an index in the first place.
+
+</details>
+
+<details>
+<summary>4. Why does the MySQL version use <code>RESIGNAL</code> after the <code>ROLLBACK</code>?</summary>
+
+A handler that only rolls back has dealt with the error as far as MySQL is concerned, and the `CALL` reports success. The program would show a confirmation for an order that does not exist. `RESIGNAL` passes the original error on to the caller.
+
+</details>

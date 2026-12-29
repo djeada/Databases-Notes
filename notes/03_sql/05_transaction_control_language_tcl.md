@@ -1,273 +1,330 @@
-# Transactions: Make Related Changes Succeed Together
+# TCL: BEGIN, COMMIT, ROLLBACK, and SAVEPOINT
 
-A checkout combines stock reservation, order creation, and line items. A transaction supplies an atomic commit boundary, **not** a complete checkout algorithm: the caller must still check affected-row counts, handle errors, and coordinate external effects. This lesson distinguishes what `COMMIT`, `ROLLBACK`, and `SAVEPOINT` actually guarantee.
+A parcel arrives with a delivery note of four lines: 3 copies of book 10, 4 copies of book 20, 2 copies of a book with the number 99, and 6 copies of book 30. A script stores the lines one after the other. There is no book 99, so at the third line it stops with an error.
 
-A **transaction** groups database work. `COMMIT` accepts its transactional changes; `ROLLBACK` undoes them. This all-or-nothing property is called **atomicity**. It protects the group, but the application must still decide which statements belong together and when the workflow has failed.
+What now? If you correct the number and start the script again, the first two lines are stored twice. If you do not, the fourth is missing. The trouble is not the wrong number. It is that nobody can say how far the script has come.
 
-Use the SQLite bookstore from the [SQL introduction](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/01_intro_to_sql.md). Keep one connection open for each transaction example.
+The answer is to declare the four lines *one* step, which happens completely or not at all. Such a step is a **transaction**. This note shows the few statements that control it, `BEGIN`, `COMMIT`, `ROLLBACK` and `SAVEPOINT`, together called the **transaction control language**. What a transaction promises, and what it does not, is the subject of the [next chapter](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/01_transactions_intro.md).
 
-## Follow a successful purchase
+## All or nothing
 
-For this single-session exercise, assume product 10 exists with five units in stock and order 104 is unused:
+Between `BEGIN` and `COMMIT` everything is provisional. The connection sees its own changes, and nobody else does. `COMMIT` makes them valid all at once, `ROLLBACK` drops them:
+
+<!-- run: postgres -->
+```sql
+CREATE TABLE parcels (
+    line       INTEGER PRIMARY KEY,
+    product_id INTEGER NOT NULL REFERENCES products (product_id),
+    copies     INTEGER NOT NULL CHECK (copies > 0)
+);
+
+BEGIN;
+INSERT INTO parcels VALUES (1, 10, 3);
+INSERT INTO parcels VALUES (2, 20, 4);
+SELECT count(*) FROM parcels;
+ROLLBACK;
+SELECT count(*) FROM parcels;
+```
+```text
+CREATE TABLE
+BEGIN
+INSERT 0 1
+INSERT 0 1
+ count
+-------
+     2
+(1 row)
+
+ROLLBACK
+ count
+-------
+     0
+(1 row)
+```
+
+`BEGIN` may also be written `START TRANSACTION`; MySQL and PostgreSQL know both. There is no undo after a `COMMIT`, and a `ROLLBACK` takes back only this transaction, not the work that others have committed meanwhile.
+
+Without `BEGIN`, every statement is a small transaction of its own and is committed at once. This mode is called **autocommit**. That is why the script at the beginning left two lines behind. Watch out in programs: many [database drivers](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/01_transactions_intro.md#where-a-transaction-begins) start a transaction by themselves, and then the work is lost if the `COMMIT` is missing.
+
+## When one line fails
+
+With one transaction for the whole parcel the wrong line brings everything down. After an error PostgreSQL even refuses to do anything else until the transaction ends. This is what you want for a purchase. For a delivery note you might prefer to store the good lines, put the bad one aside, and call the supplier. For that there is the **savepoint**, a mark inside the transaction to which you can return:
 
 ```sql
 BEGIN;
+INSERT INTO parcels VALUES (1, 10, 3);
+INSERT INTO parcels VALUES (2, 20, 4);
+SAVEPOINT before_line_3;
+INSERT INTO parcels VALUES (3, 99, 2);
+INSERT INTO parcels VALUES (4, 30, 6);
+ROLLBACK TO SAVEPOINT before_line_3;
+INSERT INTO parcels VALUES (4, 30, 6);
+COMMIT;
+SELECT * FROM parcels;
+```
+```text
+BEGIN
+INSERT 0 1
+INSERT 0 1
+SAVEPOINT
+ERROR:  insert or update on table "parcels" violates foreign key constraint "parcels_product_id_fkey"
+DETAIL:  Key (product_id)=(99) is not present in table "products".
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+INSERT 0 1
+COMMIT
+ line | product_id | copies
+------+------------+--------
+    1 |         10 |      3
+    2 |         20 |      4
+    4 |         30 |      6
+(3 rows)
+```
 
-UPDATE products
-SET stock = stock - 1
-WHERE product_id = 10 AND stock > 0;
+The first attempt at line 4 was refused, although there is nothing wrong with it: the transaction was in the failed state. `ROLLBACK TO` took back everything after the mark, and with it the failure. Lines 1 and 2 were before the mark and stayed. Then line 4 went through.
 
--- In an application, require exactly one affected row before continuing.
-INSERT INTO orders (order_id, customer_id, order_date)
-VALUES (104, 2, '2025-01-13');
+![The rows of the table after each statement. Lines 1 and 2 are stored, line 3 fails and line 4 is refused, the return to the savepoint leaves lines 1 and 2, and line 4 is added before the commit](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/03_sql/05_transaction_control_language_tcl_savepoint.svg)
 
-INSERT INTO order_items
-    (order_id, line_number, product_id, quantity, unit_price_cents)
-VALUES (104, 1, 10, 1, 1500);
+A savepoint is a place to go back to, not a small commit. Nothing is safe until the outer `COMMIT`. If the program ends before it, lines 1 and 2 are gone as well. `RELEASE SAVEPOINT` removes a mark that is no longer needed, and the work after it stays part of the transaction.
 
+MySQL and SQLite have the same statements. There an error undoes only the statement that failed, and the transaction can go on without a savepoint. That is convenient here and [dangerous elsewhere](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/02_atomicity.md#an-error-is-not-a-rollback), because a program that overlooks the error commits a part. A savepoint is still useful in them for taking back *several* statements.
+
+## A transaction in a transaction
+
+A function in your program begins a transaction, calls a helper function, and the helper begins a transaction too. The helper commits, and later something goes wrong outside and the program rolls back. Here is that story, one statement after the other, first in PostgreSQL:
+
+```sql
+BEGIN;
+UPDATE products SET stock = 100 WHERE product_id = 10;
+BEGIN;
+UPDATE products SET stock = 100 WHERE product_id = 20;
+COMMIT;
+UPDATE products SET stock = 100 WHERE product_id = 30;
+ROLLBACK;
+SELECT product_id, stock FROM products ORDER BY product_id;
+```
+```text
+BEGIN
+UPDATE 1
+WARNING:  there is already a transaction in progress
+BEGIN
+UPDATE 1
+COMMIT
+UPDATE 1
+WARNING:  there is no transaction in progress
+ROLLBACK
+ product_id | stock
+------------+-------
+         10 |   100
+         20 |   100
+         30 |   100
+(3 rows)
+```
+
+The program has said `ROLLBACK`, and all three changes are there. Transactions cannot be nested in SQL. The second `BEGIN` did nothing except give a warning, the `COMMIT` of the helper ended the only transaction there was, and the third `UPDATE` ran in autocommit. The final `ROLLBACK` had nothing to do. MySQL answers without a warning, and it even commits earlier:
+
+<!-- run: mysql -->
+```sql
+START TRANSACTION;
+UPDATE products SET stock = 100 WHERE product_id = 10;
+START TRANSACTION;
+UPDATE products SET stock = 100 WHERE product_id = 20;
+ROLLBACK;
+SELECT product_id, stock FROM products ORDER BY product_id;
+```
+```text
+Query OK, 0 rows affected
+
+Query OK, 1 row affected
+Rows matched: 1  Changed: 1  Warnings: 0
+
+Query OK, 0 rows affected
+
+Query OK, 1 row affected
+Rows matched: 1  Changed: 1  Warnings: 0
+
+Query OK, 0 rows affected
+
++------------+-------+
+| product_id | stock |
++------------+-------+
+|         10 |   100 |
+|         20 |     8 |
+|         30 |     0 |
++------------+-------+
+3 rows in set
+```
+
+The second `START TRANSACTION` has [committed the first change](https://dev.mysql.com/doc/refman/9.7/en/implicit-commit.html). Creating or altering a table does the [same](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/02_data_definition_language_ddl.md#can-it-be-taken-back). SQLite is the strictest of the three:
+
+<!-- run: sqlite -->
+```sql
+BEGIN;
+UPDATE products SET stock = 100 WHERE product_id = 10;
+BEGIN;
+ROLLBACK;
+SELECT product_id, stock FROM products ORDER BY product_id;
+```
+```text
+Error: cannot start a transaction within a transaction
+╭────────────┬───────╮
+│ product_id │ stock │
+╞════════════╪═══════╡
+│         10 │     5 │
+│         20 │     8 │
+│         30 │     0 │
+╰────────────┴───────╯
+```
+
+So agree on one place in the program that begins and ends the transaction, usually the function that handles the whole request, and let the helpers only do their work. Some drivers make nesting possible by turning an inner transaction into a savepoint. In psycopg, `with db.transaction()` inside another one does this. Then an error in the helper takes back the helper's work only, and the outer block still decides about everything.
+
+## What a savepoint costs
+
+A real delivery note may have 10,000 lines, 20 of them with a wrong number. The program [`import_lines.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/03_sql/import_lines.py) stores the good ones in three ways: with a transaction for each line, with a single transaction and a savepoint for each line, and by first loading all lines into a temporary table and then copying those whose book exists with a single `INSERT ... SELECT`.
+
+<!-- run: postgres varies: /\d+\.\d\d/ -->
+```console
+$ python -m import_lines
+method                    stored  transaction numbers  seconds
+transaction_per_line       9,980               10,000    10.54
+savepoint_per_line         9,980               10,001     7.19
+check_with_a_query         9,980                    1     0.15
+```
+
+All three store the same 9,980 lines. A transaction per line waits 9,980 times until the disk has everything, and if the program dies in the middle, the parcel is half there. Savepoints avoid both. But they are not free, since the server gets three statements for each line instead of one. It also gives each savepoint a transaction number of its own as soon as something is written after it, and these numbers have to be [cleaned up](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/12_write_performance_vacuum_and_bloat.md) one day.
+
+The third way wins by a wide margin because it does not wait for errors. It asks which lines are good, for all of them at once. The same query with `NOT EXISTS` gives the list for the supplier. So use savepoints where you cannot know beforehand what will fail, and where there are dozens and not thousands.
+
+## A rule that is checked at the end
+
+Usually a rule is checked by each statement. Sometimes a state in the middle has to break it. The shop shows its books in a fixed order, and two of them are to change places:
+
+<!-- run: postgres -->
+```sql
+CREATE TABLE window_places (
+    place      INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED,
+    product_id INTEGER PRIMARY KEY
+);
+INSERT INTO window_places VALUES (1, 10), (2, 20);
+
+BEGIN;
+UPDATE window_places SET place = 2 WHERE product_id = 10;
+UPDATE window_places SET place = 1 WHERE product_id = 20;
+COMMIT;
+SELECT * FROM window_places ORDER BY place;
+```
+```text
+CREATE TABLE
+INSERT 0 2
+BEGIN
+UPDATE 1
+UPDATE 1
+COMMIT
+ place | product_id
+-------+------------
+     1 |         20
+     2 |         10
+(2 rows)
+```
+
+After the first `UPDATE` both books stood in place 2. An ordinary `UNIQUE` would have refused that. This one is `DEFERRED` and waits for the `COMMIT`. The other side of the coin is that now the `COMMIT` can fail:
+
+```sql
+BEGIN;
+UPDATE window_places SET place = 2 WHERE product_id = 20;
+COMMIT;
+SELECT * FROM window_places ORDER BY place;
+```
+```text
+BEGIN
+UPDATE 1
+ERROR:  duplicate key value violates unique constraint "window_places_place_key"
+DETAIL:  Key (place)=(2) already exists.
+ place | product_id
+-------+------------
+     1 |         20
+     2 |         10
+(2 rows)
+```
+
+`UPDATE 1` was a success, and the transaction was lost all the same. A program has done its work only when the `COMMIT` has come back without an error. SQLite can defer foreign keys, and MySQL checks everything at once.
+
+## Settings that belong to one transaction
+
+`BEGIN` can carry instructions. `READ ONLY` makes sure that a report changes nothing:
+
+```sql
+BEGIN READ ONLY;
+UPDATE products SET stock = 0;
+ROLLBACK;
+```
+```text
+BEGIN
+ERROR:  cannot execute UPDATE in a read-only transaction
+ROLLBACK
+```
+
+`BEGIN ISOLATION LEVEL REPEATABLE READ` gives all statements of the transaction the same picture of the data. Which level protects against what is explained under [isolation](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/04_isolation.md).
+
+One thing is the same for the whole transaction without being asked, and that is the time:
+
+```sql
+BEGIN;
+SELECT now() AS at_the_beginning \gset
+SELECT pg_sleep(1);
+SELECT now() = :'at_the_beginning' AS same_time,
+       clock_timestamp() - now() > '1 second' AS clock_went_on;
 COMMIT;
 ```
+```text
+BEGIN
+ pg_sleep
+----------
 
-After commit, product 10 has four units, and Bob has a new order containing one book. The order uses the default `open` status.
+(1 row)
 
-The affected-row check is essential. If no unit was deducted, blindly inserting an order would violate the purchase workflow even though each insert could be valid SQL. A database transaction does not automatically interpret a zero-row update as a failure.
+ same_time | clock_went_on
+-----------+---------------
+ t         | t
+(1 row)
 
-The example uses a known sample purchase price. A real checkout also needs a policy for selecting and validating the price while concurrent changes occur.
-
-## Follow a rollback
-
-This exercise deliberately does not keep its change:
-
-Input (`products`):
-
-| product_id | title | price_cents | stock |
-| ---: | --- | ---: | ---: |
-| 20 | SQL Practice | 2500 | 8 |
-
-```sql
-BEGIN;
-UPDATE products SET stock = stock + 10 WHERE product_id = 20;
-SELECT stock FROM products WHERE product_id = 20;
-ROLLBACK;
-SELECT stock FROM products WHERE product_id = 20;
+COMMIT
 ```
 
-The first query returns:
+(`\gset` keeps the result in a variable of `psql`.) In PostgreSQL `now()` is the moment at which the transaction *began*. So all lines of a parcel carry exactly the same time, which is handy. But in a transaction that runs for an hour, the last row looks an hour older than it is. `clock_timestamp()` gives the real time. In MySQL `NOW()` is the time of the statement.
 
-| stock |
-| ---: |
-| 18 |
+## Keep it short
 
-The query after rollback returns:
+While a transaction is open, the rows that it has changed are locked, and whoever wants to change them has to wait. So do the slow things before the `BEGIN`: read the file, check the numbers, ask the user. Do not send an email in the middle, since no `ROLLBACK` brings it back. After an error send `ROLLBACK`, also when the program is going to give up, because the connection may go back into a pool with the transaction still open.
 
-| stock |
-| ---: |
-| 8 |
+Some errors mean "try again". When two transactions block each other, the database [ends one of them](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/02_deadlocks.md), and that one has to start again from its `BEGIN`, not from the last statement, since what it has read may be out of date. And if the connection breaks during the `COMMIT`, only a second look at the data can tell [whether it went through](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/05_durability.md#did-it-go-through).
 
-A transaction reads its own changes before committing them. Rollback does not undo commits made by unrelated transactions.
+## Questions
 
-## Check business failures as well as SQL exceptions
+<details>
+<summary>1. Another script does not store the lines but raises the stock directly, with <code>UPDATE products SET stock = stock + 4 WHERE product_id = 20</code> for line 2 and the same for the others. Would it stop at line 3, with the book 99?</summary>
 
-An application should start the transaction, perform the steps and required checks, then commit only when all succeed. On a relevant error or invalid result, it should roll back.
+No. The database would answer `UPDATE 0` and go on, and at the end one line would be missing without any message. The error in this note comes from the foreign key of `parcels`. With an `UPDATE` the script has to look at the number of rows itself and roll back if it is not 1.
 
-This Python function demonstrates the affected-row check with the same SQLite schema. `conn` is an existing connection with the sample tables and foreign-key checks enabled. Call it when no other transaction is open; the connection context commits on normal exit and rolls back if an exception leaves the block.
+</details>
 
-```python
-import sqlite3
+<details>
+<summary>2. A transaction changes the price of one book, sets a savepoint, changes the stock of 1,000 books, returns to the savepoint and commits an hour later. Who has to wait in this hour?</summary>
 
-def buy_one(conn, order_id, customer_id, product_id, price_cents):
-    with conn:
-        changed = conn.execute(
-            "UPDATE products SET stock = stock - 1 "
-            "WHERE product_id = ? AND stock > 0",
-            (product_id,),
-        ).rowcount
-        if changed != 1:
-            raise ValueError("Product missing or out of stock")
+Whoever wants to change the first book, in every database. The 1,000 books are a different matter. PostgreSQL gives back the locks that were taken after the savepoint, so others can change these books at once. MySQL [keeps the locks](https://dev.mysql.com/doc/refman/9.7/en/savepoint.html) until the transaction ends, although it has undone the changes, and everybody waits for the hour.
 
-        conn.execute(
-            "INSERT INTO orders (order_id, customer_id, order_date) "
-            "VALUES (?, ?, ?)",
-            (order_id, customer_id, "2025-01-13"),
-        )
-        conn.execute(
-            "INSERT INTO order_items "
-            "(order_id, line_number, product_id, quantity, unit_price_cents) "
-            "VALUES (?, 1, ?, 1, ?)",
-            (order_id, product_id, price_cents),
-        )
-```
+</details>
 
-The `?` markers are **bound parameters**: the driver sends the supplied values separately from SQL structure. They avoid building SQL by inserting arbitrary strings.
+<details>
+<summary>3. You type <code>BEGIN</code>, an <code>UPDATE</code>, see "UPDATE 3" instead of 1, and close the window in shock. What has happened to the rows?</summary>
 
-If a customer ID is invalid or the order ID already exists, an insert raises an error. The context then rolls back the earlier stock decrement too. The function assumes the caller has already established the permitted purchase price; trusting an arbitrary client-supplied amount would be a different correctness problem.
+Nothing. The server notices that the connection is gone and rolls the transaction back. The same happens if your computer crashes. It would be different if you had left the window open and gone home: then the three rows stay locked all night, and the first purchase of one of these books waits for you.
 
-## Savepoints: undo a part of the work
+</details>
 
-A **savepoint** marks a position inside a transaction. Rolling back to it undoes work after that position while retaining earlier work:
+<details>
+<summary>4. An order number may occur only once, and the constraint is deferred. A program inserts an order, gets no error, sends the customer a confirmation, and then commits. What is wrong with that?</summary>
 
-```sql
-BEGIN;
-UPDATE products SET stock = stock + 1 WHERE product_id = 10;
+A number that is already taken is noticed only at the `COMMIT`, and then the confirmation is on its way for an order that does not exist. The same is true without a deferred constraint, only more rarely, because a commit can also fail when the connection breaks or the server stops. The confirmation belongs after the successful `COMMIT`.
 
-SAVEPOINT optional_change;
-UPDATE products SET price_cents = 2000 WHERE product_id = 10;
-ROLLBACK TO optional_change;
-RELEASE optional_change;
-
--- The stock increment remains; the price change was undone.
--- Roll back the exercise so the sample stays unchanged.
-ROLLBACK;
-```
-
-A savepoint is not an independently durable commit. If the outer transaction rolls back, its earlier changes are undone too.
-
-## Autocommit and connection state
-
-**Autocommit** means statements are committed without an explicit multi-statement transaction around them, according to the engine and driver's rules. Drivers can also open transactions implicitly.
-
-Know which behavior your connection uses. Starting a transaction on one connection and doing the next write on another does not create one shared transaction. Returning an unfinished transaction to a connection pool can also surprise the next borrower.
-
-## Isolation and external effects need separate controls
-
-Two buyers can both read “one copy remains.” A transaction does not automatically make every read-and-later-write pattern safe against that race. Use conditional updates, constraints, locking, or suitable isolation to protect the relevant decision.
-
-A transaction also does not undo an email or remote payment already sent. External effects need their own coordination or retry-safe design.
-
-| Checkout attempt | Incorrect assumption | Correct check |
-|---|---|---|
-| Two buyers both previously read stock = 1 | Both may safely write an order because they used transactions | Each must win a guarded stock decrement or another appropriate serialization mechanism |
-| `UPDATE ... WHERE stock > 0` changes zero rows | No exception means the purchase succeeded | Verify the affected-row count; roll back the checkout |
-| An insert fails after decrementing stock | Keep the earlier stock change | Roll back the complete transaction |
-| Payment provider accepted a charge, then the DB transaction failed | SQL `ROLLBACK` reverses the charge | Reconcile the external payment using an idempotent, documented recovery workflow |
-
-Transactions provide atomicity for **database changes in their scope**. They do not automatically give exactly-once behavior across unrelated systems.
-
-## Follow a transfer all the way through failure
-
-Two updates can form one business operation. Use a separate pair of accounts:
-
-Input (`tcl_accounts`):
-
-| account_id | balance_cents |
-| ---: | ---: |
-| 1 | 10000 |
-| 2 | 2000 |
-
-```sql
-CREATE TABLE tcl_accounts (
-    account_id INTEGER PRIMARY KEY,
-    balance_cents INTEGER NOT NULL CHECK (balance_cents >= 0)
-);
-INSERT INTO tcl_accounts VALUES (1, 10000), (2, 2000);
-
-BEGIN;
-UPDATE tcl_accounts SET balance_cents = balance_cents - 3000
-WHERE account_id = 1 AND balance_cents >= 3000;
-UPDATE tcl_accounts SET balance_cents = balance_cents + 3000
-WHERE account_id = 2;
-SELECT account_id, balance_cents FROM tcl_accounts ORDER BY account_id;
-ROLLBACK;
-```
-
-The query inside the transaction returns:
-
-| account_id | balance_cents |
-| ---: | ---: |
-| 1 | 7000 |
-| 2 | 5000 |
-
-After `ROLLBACK`, the input balances are restored. A successful transfer would commit instead. However, the SQL alone has a gap: an update can affect zero rows without raising an error. If the destination were missing, blindly committing would debit money without crediting an account.
-
-The application must verify both outcomes. This helper uses Python's default SQLite transaction mode and assumes the account setup has been committed before the call:
-
-```python
-def transfer(connection, source_id, destination_id, amount_cents):
-    if source_id == destination_id:
-        raise ValueError('choose different accounts')
-    if not isinstance(amount_cents, int) or amount_cents <= 0:
-        raise ValueError('amount must be positive integer cents')
-    with connection:
-        debit = connection.execute(
-            'UPDATE tcl_accounts SET balance_cents = balance_cents - ? '
-            'WHERE account_id = ? AND balance_cents >= ?',
-            (amount_cents, source_id, amount_cents),
-        )
-        if debit.rowcount != 1:
-            raise ValueError('source missing or insufficient funds')
-        credit = connection.execute(
-            'UPDATE tcl_accounts SET balance_cents = balance_cents + ? '
-            'WHERE account_id = ?',
-            (amount_cents, destination_id),
-        )
-        if credit.rowcount != 1:
-            raise ValueError('destination missing')
-```
-
-Calling `transfer(connection, 1, 2, 3000)` commits the two changes. Calling it with destination 999 raises an error and rolls the debit back. The amount and account checks express the operation's rules; the transaction supplies all-or-nothing persistence for the successful statements. Atomicity does not itself decide that the destination is valid.
-
-For multiple concurrent SQL Server or PostgreSQL transfers, conflicting account updates may wait or deadlock. A consistent account-lock ordering can reduce deadlocks, and the application must handle retriable transaction failures. SQLite serializes writers rather than providing the same row-lock model.
-
-## Know whether the connection starts a transaction for you
-
-In a shell, the examples use explicit `BEGIN`, `COMMIT`, and `ROLLBACK`. Drivers also manage transaction state. Python's `sqlite3` default legacy handling implicitly begins a transaction for writing statements; the connection context manager commits or rolls back an existing transaction when it exits. It does not begin a transaction merely because `with connection:` was entered.
-
-Python 3.12 introduced the `autocommit` configuration, while retaining legacy behavior by default. If the connection is in SQLite autocommit mode, the context manager does not group separately committed statements into a transfer. Configure the mode deliberately, or use explicit transaction statements with a compatible driver configuration. Do not copy a helper that assumes one mode into a connection using another.
-
-An application should own the full transaction boundary. Returning a pooled connection with a transaction left open can leave locks, old snapshots, or unrelated changes for the next borrower. On an exception, roll back before reusing or returning it. On normal completion, commit only the work the current operation owns.
-
-## A savepoint is a recovery boundary inside a transaction
-
-A savepoint does not create an independently committed transaction. This SQLite example keeps one accepted adjustment and abandons an optional second adjustment:
-
-Input (`tcl_accounts`):
-
-| account_id | balance_cents |
-| ---: | ---: |
-| 1 | 10000 |
-| 2 | 2000 |
-
-```sql
-BEGIN;
-UPDATE tcl_accounts SET balance_cents = balance_cents + 100 WHERE account_id = 1;
-SAVEPOINT optional_adjustment;
-UPDATE tcl_accounts SET balance_cents = balance_cents + 500 WHERE account_id = 2;
-ROLLBACK TO optional_adjustment;
-RELEASE optional_adjustment;
-SELECT account_id, balance_cents FROM tcl_accounts ORDER BY account_id;
-ROLLBACK;
-```
-
-The query inside the transaction returns:
-
-| account_id | balance_cents |
-| ---: | ---: |
-| 1 | 10100 |
-| 2 | 2000 |
-
-Rolling back to the savepoint preserves the first adjustment and undoes the second. Releasing the savepoint removes that inner boundary; the final outer rollback still undoes the first adjustment. If you ran the successful Python transfer first, begin this exercise with a fresh account setup to obtain these values.
-
-In PostgreSQL, an error normally leaves the transaction unable to execute ordinary statements until rollback, or rollback to an appropriate earlier savepoint. In SQLite, many constraint errors undo just the failed statement and leave the transaction active. The application should not infer one engine's error handling from another's behavior.
-
-## Keep slow external work outside the database transaction
-
-A transaction that waits for a customer to click a button or for an email server to respond can hold locks for seconds or minutes. Collect input and perform work that does not require protected database state before beginning. Inside the transaction, read the necessary state, validate it using an appropriate concurrency strategy, write, and commit promptly.
-
-An email is not undone by `ROLLBACK`. If an order and a notification request must persist together, insert the order and an outbox row in one transaction. A separate worker sends the message after commit and records its progress. That worker still needs duplicate-handling because it might send successfully and fail before marking the row sent.
-
-## Retry with an operation identity to avoid duplicate orders
-
-A deadlock or serialization failure may require rerunning the complete transaction against fresh state. Repeating only the last statement can reuse decisions made from an obsolete read. Use bounded retries for errors the driver identifies as retriable; do not retry a bad email address or an insufficient balance as though it were temporary.
-
-A broken connection during commit is different: the server might have committed even though the client did not receive the reply. Use a unique operation identifier for a checkout or payment instruction, and look up its outcome after reconnecting. Blindly submitting the same operation under a new identifier can create a duplicate. Transaction control and idempotency address related but distinct failures.
-
-References: [Python SQLite transaction control](https://docs.python.org/3/library/sqlite3.html#transaction-control) and [PostgreSQL savepoints](https://www.postgresql.org/docs/current/sql-savepoint.html).
-
-## Check your understanding
-
-1. Which changes belong in the same checkout transaction?
-2. Why does a zero-row decrement need an application check?
-3. What happens to stock if an order insert fails in `buy_one`?
-4. Can a savepoint preserve a change after the outer transaction rolls back?
-
-Continue with [joins and views](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/06_joins_subqueries_and_views.md) for richer reads. The [ACID introduction](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/01_transactions_intro.md) explains the broader transaction guarantees.
+</details>

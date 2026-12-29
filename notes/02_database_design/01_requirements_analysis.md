@@ -1,223 +1,269 @@
-# Requirements Analysis: Decide What the Database Must Remember
+# Requirements Analysis: What Must the Database Remember?
 
-Before choosing tables, find out what the application must do. A requirement is a statement about a needed behavior or rule. “Use PostgreSQL” is a technology choice; “an order must retain the price originally charged” is a requirement that the design must support.
+The owner of the bookshop has an idea. "We want to have reading evenings. An author comes, we put chairs between the shelves, and people sign up on our website. That can't be difficult."
 
-We will use a bookstore so that the requirements connect to the [data-modeling example](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md).
+It is not difficult. An hour later there are two tables, and the first evening has four sign-ups:
 
-## Begin with a real workflow
+<!-- run: sqlite -->
+```sql
+CREATE TABLE first_evenings (evening_id INTEGER PRIMARY KEY, title TEXT, evening_date TEXT);
+CREATE TABLE first_signups (evening_id INTEGER, name TEXT);
 
-Ask the person operating the store to describe a purchase from start to finish:
+INSERT INTO first_evenings VALUES (1, 'An Evening with SQL', '2025-02-07');
+INSERT INTO first_signups VALUES (1, 'Alice'), (1, 'Carol'), (1, 'Bob'), (1, 'Carol');
+SELECT name FROM first_signups WHERE evening_id = 1;
+```
+```text
+╭───────╮
+│ name  │
+╞═══════╡
+│ Alice │
+│ Carol │
+│ Bob   │
+│ Carol │
+╰───────╯
+```
 
-1. A customer chooses products and quantities.
-2. The application checks whether enough stock exists.
-3. It records the order and its items.
-4. It reduces the available stock.
-5. Staff later find the order for packing or cancellation.
+Then the evening comes. Is Carol coming twice, or did she click twice, or are there two people called Carol? There are two chairs, because the room is really very small. Who gets them? Bob telephones in the afternoon and cannot come, so somebody deletes his line, and the next morning the owner asks how many people cancel at the last minute. Nobody knows, the line is gone. And if the author had fallen ill, to which address could the shop have written?
 
-Each step raises questions. Does an unpaid order reserve stock? Can a customer cancel part of an order? What happens if a product's price changes during checkout? Write the answers down rather than letting each programmer make a different assumption.
+Not one of these is a programming error. Every statement ran. The tables have forgotten to remember something, because nobody had asked. This is what **requirements analysis** means: finding out what the database must know, and what it must refuse, before the first table exists.
 
-A **stakeholder** is someone affected by the system: customers, store staff, accountants, support staff, or operators. They often need different views of the same records.
+![The four sign-ups of the first version with the question marks at the places where they are ambiguous: two lines Carol, no number of chairs, a deleted line for Bob, and no address anywhere](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/02_database_design/01_requirements_analysis_first.svg)
 
-## Separate behaviors, rules, and service targets
+## Have the day told to you
 
-| Kind of requirement | Bookstore example | What it influences |
-| --- | --- | --- |
-| Behavior | Show a customer's order history. | Which data and queries are needed. |
-| Data rule | Every order belongs to an existing customer. | A required reference and foreign key. |
-| Historical rule | Keep the price charged on each order line. | A purchase-price attribute rather than only a current price. |
-| Performance target | Order history should meet an agreed latency target at expected traffic. | Workload testing and access paths. |
-| Recovery target | Define acceptable data loss and time to restore service. | Backup, replication, and recovery procedures. |
-| Access rule | A customer can see only their own orders. | Authentication and authorization checks. |
+The best question is not "what do you need?". People then answer with the solution that they imagine, a list with names. Ask instead: "Tell me about such an evening, from the first moment to the last." And at every sentence you ask on.
 
-A performance target should be measurable, including traffic, data size, and which proportion of requests must meet it. “Fast” leaves the design impossible to evaluate.
-
-## Identify facts and their owners
-
-An **entity** is a kind of record, such as a customer or product. An **attribute** describes it. For each fact, ask which record it belongs to:
-
-- A customer's email belongs to the customer.
-- A product's current price belongs to the product.
-- The quantity and price charged belong to an order item.
-- The cancellation time belongs to the order or canceled line, depending on the workflow.
-
-This prevents storing a fact in a convenient but misleading place. If an order has several products, a single `product_id` column on the order cannot represent the whole purchase.
-
-**Incorrect → correct requirement translation:**
-
-| Vague or misleading assumption | Clarified requirement | Modeling consequence |
+| She says | You ask | She answers |
 |---|---|---|
-| “Keep the price of every purchased book.” | Preserve what was **charged at checkout**, even if the catalog price later changes. | Store `unit_price_cents` on each order line, separate from `products.price_cents`. |
-| “One order has a product.” | An order can have several lines, and the same product might appear on different lines. | Give each line its own `(order_id, line_number)` identifier and product reference. |
-| “The customer can cancel.” | Decide whether partial cancellation is allowed and what happens to stock and refunds. | Specify order/line states and transition rules before choosing columns. |
+| "Somebody signs up." | Anybody? Or only customers? | Only customers. We need the address. |
+| "Then she has a chair." | How many chairs are there? | It depends. In the cellar two, upstairs twelve. |
+| "And when it is full, it is full." | And if somebody cancels? | Oh. Then the next one should get the chair. |
+| "Sometimes people cancel." | May they come back? | Of course, if there is room. |
+| "In the evening I tick off the names." | What for? | I want to know who signs up and then stays away. |
+| "And then it is over." | Do you look at old evenings again? | Yes, when I plan the next year. Also the ones that nobody wanted. |
 
-A schema is not correct merely because its SQL executes. It is correct only relative to the agreed business rules.
+Six sentences and six questions, and almost everything that had gone wrong has come up. Three habits help with asking. Ask about the exception ("and if not?"). Ask for the numbers ("how many at most?"). And ask everybody who has to do with it, not only the one who has ordered the work. The person who arranges the chairs knows other things from the one who pays for them. Those people are called **stakeholders**, and they will not always agree.
 
-## State the relationships and optional cases
+## From answers to tables
 
-“One customer can place many orders” is incomplete until you ask whether a customer can have zero orders and whether an order can have no customer.
+Now each answer can be turned into something that the database does by itself:
 
-For our initial model:
-
-- A customer can exist without an order.
-- An order requires one customer.
-- An order can contain several items.
-- Each item identifies one product and a positive quantity.
-
-The requirement that a completed order has at least one item is not enforced merely by adding a foreign key to the item table. It needs appropriate workflow validation and transaction logic. Identify such rules explicitly.
-
-## List the questions the database must answer
-
-Write representative queries in ordinary language before SQL:
-
-- Find customer 1's orders, newest first.
-- List the items in order 101 with their quantities and purchase prices.
-- Find products with fewer than five units in stock.
-- Calculate completed sales by day, including the policy for returns.
-
-These are **access patterns**: the reads and writes the application repeats. They guide index choices and help compare possible data models.
-
-## Test the requirements with awkward examples
-
-Try a duplicate customer name, a product with zero stock, a price change, a repeated checkout request, and two buyers requesting the last unit.
-
-For each case, write the expected outcome. For a repeated request, should the application create another order or return the existing one? A stable request identifier can make the intended “once” behavior enforceable.
-
-A sample record is not a business rule. Seeing that every product currently has one author does not prove that co-authored books are forbidden.
-
-## What to produce before implementation
-
-Produce a small entity-relationship diagram, a list of facts and rules, the important access patterns, and testable acceptance examples. Mark unresolved assumptions so they do not disappear into the schema.
-
-Then convert the agreed model into tables and constraints. Revisit the requirements when workflows change; adding a table is not a substitute for deciding what the new behavior means.
-
-## Make the requirements testable before choosing a product
-
-“Fast,” “scalable,” and “secure” do not specify a design. Replace them with operations and conditions that can be observed. For example, an order-history page might return 20 orders at a time and have a measured latency target under an agreed concurrent load. A stock reservation might require that two requests cannot both claim the final copy. A daily report might allow yesterday's data rather than requiring every sale immediately.
-
-Record the target, the representative data size and distribution, and how it will be measured. **Latency** is time per request; **throughput** is completed requests per unit time. An average can hide a slow tail, so record a percentile when that describes the requirement better. The illustrative targets here are decisions to agree with stakeholders, not universal database benchmarks.
-
-Capacity planning should distinguish storage growth, query CPU, connection count, and write contention. Adding read replicas can help suitable reads, but does not automatically divide one primary's write workload. Choosing a shard key before understanding the queries can make ordinary cross-customer reports expensive. The requirements should explain which bottleneck the chosen architecture is meant to address.
-
-## A second worked domain: university enrollment
-
-A university example shows why a model must follow the rules rather than merely name tables. A registrar manages enrollment, lecturers need rosters, students need schedules, and administrators need historical reports. Those stakeholders can disagree about what should be retained, who can change it, and when it is considered final.
-
-Start with these agreed rules:
-
-| Statement from a stakeholder | Modeling consequence |
+| Answer | Consequence |
 |---|---|
-| A student may attend several courses | Student–course membership is many-to-many |
-| A course may have many students | Introduce an enrollment relationship |
-| A professor teaches several courses | Professor identifier is referenced by courses |
-| An enrolled student may not yet have a grade | Grade is optional rather than replaced with zero |
-| A student cannot enroll twice in the same course in this exercise | Pair of student and course identifiers must be unique |
-| Old enrollments must survive a student name correction | Refer to stable identifiers rather than copy the current name |
+| only customers, with an address | a sign-up refers to `customers`, and the name is not written down a second time |
+| the number of chairs depends on the room | the chairs of an evening are data, not a number in the program |
+| no chair for two people | a chair can occur once per evening |
+| when it is full there is a waiting list | a sign-up may exist without a chair |
+| who has cancelled may come back | a sign-up is not deleted but marked, and only the valid ones must be unique |
+| who came? | three answers are possible: yes, no, and "not known yet" |
 
-This deliberately small model treats a course as one offered class. A real university normally separates the catalog course from an offering in a term, and can have several lecturers per offering. Discover that distinction before enforcing a rule such as “one professor per course.” Otherwise a convenient tutorial assumption becomes a production limitation.
+As a drawing, with the crow's feet from the note on [data models](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md):
 
-### Create the proposed model and ask a stakeholder's question
+![Customer, sign-up, evening and chair. A customer has none or many sign-ups, a sign-up has exactly one customer and one evening. An evening has one or many chairs. A sign-up has one chair or none, and a chair has one sign-up or none](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/02_database_design/01_requirements_analysis_model.svg)
 
-Run this standalone SQLite example in a fresh database. The `uni_` prefix distinguishes these tables from the bookstore:
+And as tables:
 
 ```sql
-PRAGMA foreign_keys = ON;
-CREATE TABLE uni_students (
-    student_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL
+CREATE TABLE evenings (
+    evening_id INTEGER PRIMARY KEY,
+    title      TEXT NOT NULL,
+    starts_at  TEXT NOT NULL
 );
-CREATE TABLE uni_professors (
-    professor_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL
+CREATE TABLE seats (
+    evening_id INTEGER NOT NULL REFERENCES evenings (evening_id),
+    seat       INTEGER NOT NULL,
+    PRIMARY KEY (evening_id, seat)
 );
-CREATE TABLE uni_courses (
-    course_id INTEGER PRIMARY KEY,
-    title TEXT NOT NULL,
-    professor_id INTEGER NOT NULL REFERENCES uni_professors(professor_id)
+CREATE TABLE signups (
+    signup_id    INTEGER PRIMARY KEY,
+    evening_id   INTEGER NOT NULL REFERENCES evenings (evening_id),
+    customer_id  INTEGER NOT NULL REFERENCES customers (customer_id),
+    seat         INTEGER,                          -- NULL: on the waiting list
+    cancelled_at TEXT,                             -- NULL: still valid
+    came         INTEGER CHECK (came IN (0, 1)),   -- NULL: not known yet
+    UNIQUE (evening_id, seat),
+    FOREIGN KEY (evening_id, seat) REFERENCES seats (evening_id, seat),
+    CHECK (cancelled_at IS NULL OR seat IS NULL)
 );
-CREATE TABLE uni_enrollments (
-    student_id INTEGER NOT NULL REFERENCES uni_students(student_id),
-    course_id INTEGER NOT NULL REFERENCES uni_courses(course_id),
-    grade INTEGER CHECK (grade BETWEEN 0 AND 100),
-    PRIMARY KEY (student_id, course_id)
-);
-INSERT INTO uni_students VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Carol');
-INSERT INTO uni_professors VALUES (10, 'Dr Lee'), (20, 'Dr Rao');
-INSERT INTO uni_courses VALUES
-    (101, 'Databases', 10),
-    (102, 'Networks', 20),
-    (103, 'Data Ethics', 10);
-INSERT INTO uni_enrollments VALUES (1, 101, 88), (2, 101, NULL), (1, 102, 91);
+CREATE UNIQUE INDEX one_valid_signup ON signups (evening_id, customer_id) WHERE cancelled_at IS NULL;
 
-SELECT s.name, e.grade
-FROM uni_enrollments AS e
-JOIN uni_students AS s ON s.student_id = e.student_id
-WHERE e.course_id = 101
-ORDER BY s.student_id;
+INSERT INTO evenings VALUES (1, 'An Evening with SQL', '2025-02-07 19:00'),
+                            (2, 'Poems about Indexes', '2025-02-14 19:00');
+INSERT INTO seats VALUES (1, 1), (1, 2), (2, 1), (2, 2);
 ```
 
-| name | grade |
-|---|---|
-| Alice | 88 |
-| Bob | NULL |
+There are more of them than an hour ago, and one may well ask whether a table for chairs is exaggerated. It would do to write `chairs = 2` in the row of the evening and let the program count before each sign-up. But then two people can sign up at the same moment, both programs count one, and three guests sit on two chairs. That is a [famous mistake](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/04_double_booking_problem.md). With a row for each chair the database refuses the third guest by itself.
 
-The roster returns Bob despite his missing grade. Interpreting null as zero would incorrectly turn “not graded yet” into a failing result. The pair key prevents duplicate enrollment under the stated rule, while foreign keys prevent missing students and courses.
+## Try to break it
 
-**Negative acceptance cases** are just as important as the successful roster. With foreign keys enabled, each of these statements should be tested *separately* and rejected:
+A requirement is worth something when one can test it. For each answer of the owner we write down a case and what should happen in it, before we try. These are **acceptance cases**, and the most useful ones are those that must fail.
+
+Alice and Carol take the two chairs. Carol clicks a second time. Bob tries a chair that is taken, then a third one that does not exist, and at last goes on the waiting list:
 
 ```sql
--- Incorrect: Alice is already enrolled in course 101.
-INSERT INTO uni_enrollments VALUES (1, 101, 95);
--- Incorrect: student 99 does not exist.
-INSERT INTO uni_enrollments VALUES (99, 101, NULL);
--- Incorrect: a supplied grade must stay in the allowed range.
-INSERT INTO uni_enrollments VALUES (3, 102, 105);
+INSERT INTO signups (evening_id, customer_id, seat) VALUES (1, 1, 1), (1, 3, 2);
+INSERT INTO signups (evening_id, customer_id) VALUES (1, 3);
+INSERT INTO signups (evening_id, customer_id, seat) VALUES (1, 2, 2);
+INSERT INTO signups (evening_id, customer_id, seat) VALUES (1, 2, 3);
+INSERT INTO signups (evening_id, customer_id) VALUES (1, 2);
+```
+```text
+Error: UNIQUE constraint failed: signups.evening_id, signups.customer_id
+Error: UNIQUE constraint failed: signups.evening_id, signups.seat
+Error: FOREIGN KEY constraint failed
 ```
 
-The first fails the composite primary key, the second fails the foreign key, and the third fails the grade check. Use a fresh setup if you change the data while experimenting; these are examples of expected failures, not a single script that runs uninterrupted.
-
-Ask the professor how they would use this roster. Do they need withdrawn students, a preferred name, or a section number? Each answer can change the required schema or filter. A working query is a way to validate a requirement, not proof that the entire domain has been understood.
-
-### Validate a report that keeps courses with no students
+Three refusals and three sign-ups, as agreed. Now Alice cancels, the first one on the waiting list moves up, and then Alice changes her mind:
 
 ```sql
-SELECT c.title, COUNT(e.student_id) AS enrolled_students
-FROM uni_courses AS c
-LEFT JOIN uni_enrollments AS e ON e.course_id = c.course_id
-GROUP BY c.course_id, c.title
-ORDER BY c.course_id;
+UPDATE signups SET cancelled_at = '2025-02-06 15:10', seat = NULL WHERE evening_id = 1 AND customer_id = 1;
+
+UPDATE signups SET seat = 1
+WHERE signup_id = (SELECT min(signup_id) FROM signups
+                   WHERE evening_id = 1 AND seat IS NULL AND cancelled_at IS NULL);
+
+INSERT INTO signups (evening_id, customer_id) VALUES (1, 1);
+
+SELECT s.signup_id, c.name, c.email, s.seat, s.cancelled_at
+FROM signups AS s JOIN customers AS c ON c.customer_id = s.customer_id
+WHERE s.evening_id = 1 ORDER BY s.signup_id;
+```
+```text
+╭───────────┬───────┬───────────────────┬──────┬──────────────────╮
+│ signup_id │ name  │       email       │ seat │   cancelled_at   │
+╞═══════════╪═══════╪═══════════════════╪══════╪══════════════════╡
+│         1 │ Alice │ alice@example.com │ NULL │ 2025-02-06 15:10 │
+│         2 │ Carol │ carol@example.com │    2 │ NULL             │
+│         3 │ Bob   │ bob@example.com   │    1 │ NULL             │
+│         4 │ Alice │ alice@example.com │ NULL │ NULL             │
+╰───────────┴───────┴───────────────────┴──────┴──────────────────╯
 ```
 
-| title | enrolled_students |
-|---|---|
-| Databases | 2 |
-| Networks | 1 |
-| Data Ethics | 0 |
+Bob has the chair of Alice, and Alice is on the waiting list with a new line. The old one is still there with the time of the cancellation, so the question of the next morning has an answer. And everybody has an address, in case the author falls ill.
 
-**Correct:** `COUNT(e.student_id)` counts only real enrollment rows, so the empty Data Ethics course stays visible with zero students.
+The last case was hidden in half a sentence: "also the ones that nobody wanted". Nobody has signed up for the poems. Two programmers have written the report on how many have signed up for each evening, and the results differ:
 
-**Incorrect:** replacing it with `COUNT(*)` counts the one null-extended row produced by the `LEFT JOIN`, falsely reporting **1** student for Data Ethics. Changing the join to an inner join would omit Data Ethics altogether.
+```sql
+SELECT e.title, count(*) AS signups_a, count(s.signup_id) AS signups_b
+FROM evenings AS e
+LEFT JOIN signups AS s ON s.evening_id = e.evening_id AND s.cancelled_at IS NULL
+GROUP BY e.evening_id;
+```
+```text
+╭─────────────────────┬───────────┬───────────╮
+│        title        │ signups_a │ signups_b │
+╞═════════════════════╪═══════════╪═══════════╡
+│ An Evening with SQL │         3 │         3 │
+│ Poems about Indexes │         1 │         0 │
+╰─────────────────────┴───────────┴───────────╯
+```
 
-This is why testing the empty case is more informative than running the same report only against courses that already have students.
+`count(*)` counts rows, and the [`LEFT JOIN`](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/06_joins_subqueries_and_views.md) has made one for the evening without sign-ups, with nothing in it. Only the second column is right. If you test a report with evenings that were full, you will not notice this. Test with the empty one.
 
-## Resolve priorities and disagreements explicitly
+And `came`? If the column had been "yes or no" with "no" as the default, then on the day before the evening everybody would already have failed to come. *Not yet known* is an answer of its own, and the database has [a mark for it](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/03_consistency.md).
 
-Separate required correctness from optional convenience. A useful initial scope might require a valid roster and duplicate-enrollment protection, while postponing automatic recommendations. Do not postpone a rule that prevents lost money or invalid records simply because it has no visible user-interface element.
+## "It must be fast"
 
-Keep a decision log: the rule, its owner, the selected interpretation, and an example that demonstrates it. Walk through rejected cases as well as successful ones. If one stakeholder wants permanent history and another wants to remove a record, determine what must be deleted, anonymized, archived, or retained under the organization's policy. Do not make that choice silently in `ON DELETE CASCADE`.
+"The page must be fast, and there will be a lot of people." This is not yet a requirement, because nobody can say afterwards whether it has been met. How many are a lot? The shop has data about that. These are the days with the most orders in three years:
 
-## Security and integration produce schema requirements too
+<!-- run: postgres big -->
+```sql
+SELECT order_date, count(*) AS orders FROM orders GROUP BY order_date ORDER BY orders DESC LIMIT 3;
 
-List operations by actor: lecturers might read rosters and enter grades for their classes; a registrar might manage enrollment; students might read their own results. Authentication establishes identity. Authorization determines which records and actions that identity may access. A shared application database account does not by itself implement those per-user rules.
+SELECT round(avg(n)) AS on_an_average_day, max(n) AS on_the_busiest FROM (
+    SELECT count(*) AS n FROM orders GROUP BY order_date);
+```
+```text
+ order_date | orders
+------------+--------
+ 2025-12-16 |   2067
+ 2025-12-17 |   2062
+ 2025-12-14 |   2049
+(3 rows)
 
-Integrations need stable identifiers, ownership, and a conflict policy. If an identity system supplies a student identifier, decide whether it is also the database key and what happens to mergers or corrections. Define import validation, duplicate detection, failure reporting, and whether a partially loaded batch may be accepted. An API response or CSV column is an interface contract, not automatically the database's internal schema.
+ on_an_average_day | on_the_busiest
+-------------------+----------------
+               912 |           2067
+(1 row)
+```
 
-Deliver a conceptual diagram, a logical schema, representative data, a query list, an access matrix, capacity assumptions, and acceptance cases. Then test the assumptions with a small implementation before committing to storage and indexes. The university example's roster is one such acceptance case; the bookstore's stock reservation is another.
+The busiest days lie shortly before Christmas, with 2,067 orders, a little more than twice the average. That sounds like a lot and is one order every 21 seconds, if they come in the course of twelve hours. Let us be careful and assume that half of them come in a single hour, and that every buyer looks at 30 pages before. That makes
 
-## Check your understanding
+$$
+\frac{2{,}067}{2}\cdot\frac{30}{3{,}600\ \text{s}}\approx 9\ \text{pages per second}.
+$$
 
-1. Why must a purchase price be recorded separately from a current product price?
-2. What extra questions follow from “customers place orders”?
-3. Why does “every item references an order” not ensure every order contains an item?
-4. Write an expected outcome for two customers buying the last copy.
+The two assumptions are guesses, but they stand on paper, and somebody can correct them.
 
-Continue with [normalization](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/02_normalization.md), which organizes these facts without unnecessary duplication.
+Now the sentence can be put in a form that one can measure:
+
+> With 50,000 customers and 200 evenings in the database, and with 10 requests per second, 95 of 100 requests for the page of an evening are answered within 200 milliseconds.
+
+It has a size of the data, a load, a limit and a share. The share matters, because an average hides the slow ones. [Such a test](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/11_benchmarking_load_testing_and_capacity.md) can be run before the first evening. The time for one request is called **latency**, the number of requests per second **throughput**, and a system can be good at one and bad at the other.
+
+Beside the speed, collect the questions themselves. *Who sits where on this evening?* is asked at every click, *which evenings is Alice coming to?* now and then, *how many cancel at the last minute?* once a year. This list of **access patterns** decides later which [indexes](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/04_indexing_strategies.md) the tables get, and if the data ever have to be spread over several servers, it decides how. It is much easier to make now than to guess it afterwards.
+
+## What nobody mentions
+
+Some things no owner of a shop says by herself, because they are obvious to her, or because she has never thought of them. So go through them with her:
+
+| Subject | A question to ask | What it leads to |
+|---|---|---|
+| history | If the price of a ticket changes, what do old bookings show? | the price is stored [with the booking](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/05_data_integrity.md) |
+| access | Who may see the list of guests? | roles and [rights](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/08_identity_authentication_and_access_control.md), and a page that shows each customer only her own data |
+| deletion | A customer wants to be forgotten. What happens to her sign-ups? | names that can be [removed](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/10_auditing_compliance_and_data_governance.md) without losing the numbers |
+| loss | How many hours of sign-ups may be lost if the server burns down? | how often a [backup](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/01_backup_and_recovery_strategies.md) is made |
+| other systems | The publisher sends a list of guests. By what do we recognize our customers in it? | a key for the exchange, and a rule for lines that do not fit |
+| repetition | The network fails while somebody signs up, and the browser sends it again. Once or twice? | a rule that makes the second harmless, here the index `one_valid_signup` |
+
+The question about deletion is not a small thing. If the sign-ups disappear together with the customer, the statistics of last year change. If they stay, her name must not. That is a decision for the owner, and perhaps for a lawyer. It must not be made in passing by a programmer who writes `ON DELETE CASCADE`.
+
+## Write down who decided what
+
+People leave, and memories differ. A short list is enough:
+
+| Rule | Decided by | Example that shows it |
+|---|---|---|
+| Waiting list in the order of signing up | owner, 14 January | Alice cancels, Bob moves up |
+| Who cancels and comes back goes to the end | owner, 14 January | Alice, 6 February |
+| Guests are recognized by their e-mail address | staff, 15 January | two customers called Carol |
+| May one sign up a friend? | **open** | Alice wants to bring her sister |
+
+The last line is the most valuable. An open question that stands in the list will be asked again. An open question that nobody has written down is decided by the tables. At present they say no, and somebody will take this for a rule of the shop.
+
+Beware also of rules that come from the data. All evenings so far had one author. This does not mean that two are forbidden, only that it has not happened yet.
+
+When do you stop asking? When you can fill the tables with a normal evening, an empty one, a full one and a cancelled one, and the owner looks at the result and says "yes, that's how it is". Then build it, small, and show it to her. She will say something new at once, because now she sees it. Not everything has to be in the first version. Reminders by e-mail can wait. Rules that keep wrong data out cannot, because wrong data stay when the program has long been corrected.
+
+What happens if a table mixes facts about different things is the subject of the [next note](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/02_normalization.md).
+
+## Questions
+
+<details>
+<summary>1. The owner now says: "Members of our book club may sign up a day earlier." Which questions do you ask before you change a table?</summary>
+
+At least these. How does one become a member, and can one stop being one? Then the membership has a beginning and an end, and is not just a mark at the customer. Earlier than what: does each evening have a day on which signing up begins? What happens on that day if the members have already taken all the chairs? And who has to check it, the website or also the staff at the counter? The first answer will probably add a table, the second a column of `evenings`.
+
+</details>
+
+<details>
+<summary>2. In the table <code>signups</code> the seat is set to <code>NULL</code> when somebody cancels. What would happen if the program forgot that?</summary>
+
+The statement would fail. `CHECK (cancelled_at IS NULL OR seat IS NULL)` does not allow a cancelled sign-up with a chair. Without this rule the chair would stay occupied by somebody who does not come. `UNIQUE (evening_id, seat)` would then refuse to give it to Bob, and the shop would have an empty chair and a waiting list on the same evening.
+
+</details>
+
+<details>
+<summary>3. "The system must be secure." Turn this into two sentences that can be tested.</summary>
+
+For example: "A customer who is signed in and changes the number in the address of the page to that of another customer gets an error and not the data." And: "The account that the website uses for the database cannot delete tables and cannot read the table with the salaries." Both name somebody, an action and a result. One can try them out and write the attempt down as an acceptance case.
+
+</details>
+
+<details>
+<summary>4. A colleague wants to begin with the choice of the product: "Let us first decide whether we take MongoDB or PostgreSQL." What is wrong with that order?</summary>
+
+The choice should follow from the questions and rules, and these are not known yet. In our case the list has turned out to be full of rules between things: one chair for one guest, one valid sign-up for each customer and evening, no guest without an address. A relational database checks all of these. If the analysis had shown millions of loose notes with different fields, the answer might be different. Whoever starts with the product will find requirements that suit it.
+
+</details>

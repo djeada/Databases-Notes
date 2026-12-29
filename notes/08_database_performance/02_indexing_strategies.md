@@ -1,306 +1,221 @@
 # Indexing Strategies
 
-Index access methods suit different operations. This note compares B-tree, bitmap, hash, and full-text indexes using named engines. For composite index design, covering queries, and maintenance, see [Database Indexing](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/05_indexing.md).
+Advice on indexes usually looks at one query at a time. This query is slow, here is the index that makes it fast. After thirty such pieces of advice the table has thirty indexes, half of them do the same work, and every new row has to be entered into all of them.
 
-## B-tree Indexing Strategy
+A bookshop does not run one query, though. It runs the same dozen questions all day, some of them 20,000 times and some of them once. This note takes such a day and asks which indexes the shop as a whole should have, and at which point the next one costs more than it brings.
 
-B-tree-family indexes are one of the most widely used indexing methods in databases. They maintain sorted data in a tree-like structure, which allows for efficient insertion, deletion, and lookup operations.
+## A day in the shop
 
-### Understanding B-tree Indexes
+First we need the list of questions and how often each is asked. In a running system you do not have to guess, since the extension `pg_stat_statements` [counts them](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/01_query_optimization_techniques.md). For our large bookshop with its million orders we assume this day:
 
-Imagine a library where books are organized alphabetically by title. Finding a book doesn't require scanning every single one; instead, you can quickly navigate to the section with the first letter, then to the specific book. B-tree indexes work similarly by keeping data sorted and balanced, ensuring that operations can be performed in logarithmic time.
+| Question | Times a day | Condition and order |
+| --- | ---: | --- |
+| account page: the newest 20 orders of a customer | 20,000 | `customer_id = ?`, by `order_date` |
+| one order with its lines | 30,000 | `order_id = ?` |
+| copies sold of a book | 3,000 | `product_id = ?` |
+| packing list: the 50 oldest open orders | 2,000 | `status = 'open'`, by `order_date` |
+| orders of one day by status | 200 | `order_date = ?` |
+| cancellations of this month | 10 | `status = 'cancelled'`, `order_date >= ?` |
+| sales of the year by month | 1 | `order_date >= ?`, 40% of all orders |
 
-Here's a simplified ASCII representation of a B-tree:
+And about 1,800 new orders come in, each with two lines, and are marked as completed later.
 
-```
-Tree:
-           [M]
-         /    \
-      [G]      [T]
-     /   \     /   \
-  [A-F] [H-L] [N-S] [U-Z]
-```
+On the other side we put down the indexes that somebody might propose for these questions. There are eight:
 
-In this diagram:
-
-- Each node represents a range of values.
-- The tree is balanced, meaning all leaf nodes are at the same level.
-- Searching for a value involves traversing from the root to a leaf node, making decisions at each node.
-
-### When to Use B-tree Indexes
-
-B-tree indexes are ideal for columns where you frequently perform range queries, sorting, or need fast access to individual records based on a key. They are the default index type in many databases because of their versatility.
-
-### Example in PostgreSQL
-
-Suppose you have a `customers` table with a `last_name` column, and you often search for customers by their last name or need to list them in alphabetical order.
-
-Creating a B-tree index on the `last_name` column:
-
-```sql
-CREATE INDEX idx_customers_last_name ON customers(last_name);
-```
-
-Example input (`customers`):
-
-| customer_id | first_name | last_name |
-| ---: | --- | --- |
-| 1 | Alice | Smith |
-| 2 | Bob | Jones |
-| 3 | Carol | Smith |
-
-The optimizer can use this index for queries such as the following; it may still choose a scan when many rows match:
-
-```sql
-SELECT * FROM customers WHERE last_name = 'Smith';
-```
-
-Result:
-
-| customer_id | first_name | last_name |
-| ---: | --- | --- |
-| 1 | Alice | Smith |
-| 3 | Carol | Smith |
-
-### How B-tree Indexes Improve Performance
-
-Without an index, the database would perform a full table scan to find all customers with the last name 'Smith'. With the B-tree index, it can quickly locate the matching entries without scanning unnecessary rows.
-
-## Bitmap Indexing Strategy
-
-Bitmap indexes are designed for columns with a limited number of distinct values, known as low cardinality. They use bit arrays (bitmaps) to represent the presence or absence of a value, allowing for fast logical operations.
-
-### Understanding Bitmap Indexes
-
-Consider a table that records survey responses, with a `gender` column that can be 'Male', 'Female', or 'Other'. A bitmap index creates a separate bitmap for each distinct value:
-
-```
-Gender Column:
-Row IDs: 1 2 3 4 5 6 7 8 9
-
-'Male' Bitmap:    1 0 1 0 1 0 1 0 1
-'Female' Bitmap:  0 1 0 1 0 1 0 1 0
-'Other' Bitmap:   0 0 0 0 0 0 0 0 0
-```
-
-- Each bitmap is a sequence of bits where each bit represents a row.
-- A '1' indicates the presence of the value in that row; a '0' indicates absence.
-- Logical operations (AND, OR) can be performed quickly across bitmaps.
-
-### When to Use Bitmap Indexes
-
-Bitmap indexes are particularly effective in data warehousing environments where queries often involve multiple conditions on low-cardinality columns. They excel at combining conditions using logical operations.
-
-### Example in Oracle Database
-
-Suppose you have a `sales` table with a `region` column that has a small set of possible values ('North', 'South', 'East', 'West').
-
-Creating a bitmap index:
-
-```sql
-CREATE BITMAP INDEX idx_sales_region ON sales(region);
-```
-
-This index speeds up queries like:
-
-```sql
-SELECT COUNT(*) FROM sales WHERE region = 'North' AND product_category = 'Electronics';
-```
-
-Example input (`sales`):
-
-| sale_id | region | product_category |
-| ---: | --- | --- |
-| 1 | North | Electronics |
-| 2 | North | Books |
-| 3 | South | Electronics |
-| 4 | North | Electronics |
-
-Result:
-
-| COUNT(*) |
-| ---: |
-| 2 |
-
-### Advantages and Considerations
-
-- **Advantages**: Efficient for complex queries involving multiple low-cardinality columns; reduced storage space due to bitmap compression.
-- **Considerations**: Not suitable for columns with high cardinality; bitmap indexes can cause contention issues in environments with frequent updates.
-
-## Hash Indexing Strategy
-
-Hash indexes use a hash function to map values to a location in a hash table, enabling fast retrieval for equality comparisons.
-
-### Understanding Hash Indexes
-
-Imagine a library where each book is assigned a unique code generated by a hash function based on the book's title. When you want to find a book, you input the title into the hash function and go directly to the location where it's stored.
-
-Here's a conceptual diagram:
-
-```
-Hash Function: H(value) -> Location
-
-Values:
-- 'Apple'    -> H('Apple')    -> Location 5
-- 'Banana'   -> H('Banana')   -> Location 2
-- 'Cherry'   -> H('Cherry')   -> Location 8
-```
-
-- The hash function computes a location for each value.
-- Lookup is performed by computing the hash of the search value and accessing the corresponding location.
-
-### When to Use Hash Indexes
-
-Hash indexes support equality searches. PostgreSQL hash indexes cannot enforce uniqueness; primary-key and unique constraints normally use B-tree indexes. They are not suitable for range queries or sorting because the hash function does not preserve order.
-
-### Example in PostgreSQL
-
-Suppose you have a `users` table with a `username` column that you want to index for fast lookup.
-
-Creating a hash index:
-
-```sql
-CREATE INDEX idx_users_username ON users USING HASH (username);
-```
-
-Querying with the index:
-
-```sql
-SELECT * FROM users WHERE username = 'johndoe';
-```
-
-Example input (`users`):
-
-| user_id | username |
-| ---: | --- |
-| 1 | johndoe |
-| 2 | janedoe |
-
-Result:
-
-| user_id | username |
-| ---: | --- |
-| 1 | johndoe |
-
-### Limitations
-
-- **No Range Queries**: Cannot efficiently handle queries like `username > 'j'`.
-- **Collision Handling**: Hash functions can produce the same hash for different inputs, requiring collision resolution.
-
-## Full-Text Indexing Strategy
-
-Full-text indexes are designed to handle complex searches within large text fields, such as searching for specific words or phrases in documents.
-
-### Understanding Full-Text Indexes
-
-Consider a search engine that indexes the content of web pages to allow users to search for specific terms. Full-text indexing involves creating an inverted index that maps words to the documents they appear in.
-
-Simplified diagram:
-
-```
-Word-to-Document Mapping:
-
-'Database' -> Doc1, Doc3
-'Index'    -> Doc2, Doc3
-'Query'    -> Doc1, Doc2
-```
-
-- Each word is linked to the documents containing it.
-- Searching for documents containing 'Database' and 'Index' involves finding the intersection of their lists.
-
-### When to Use Full-Text Indexes
-
-Full-text indexes are ideal for columns containing large amounts of text where you need to perform searches based on words or phrases, such as product descriptions, articles, or comments.
-
-### Example in PostgreSQL
-
-Suppose you have an `articles` table with a `content` column containing the text of each article.
-
-Creating a full-text index:
-
-```sql
-CREATE INDEX idx_articles_content ON articles USING GIN (to_tsvector('english', content));
-```
-
-Searching using the index:
-
-```sql
-SELECT title FROM articles WHERE to_tsvector('english', content) @@ to_tsquery('database & indexing');
-```
-
-Example input (`articles`):
-
-| title | content |
+| Name | Index |
 | --- | --- |
-| Index Design | Database indexing helps select rows efficiently. |
-| Query Basics | Learn database queries and joins. |
-| Storage Notes | Index structures organize stored pages. |
+| `customer` | `orders (customer_id)` |
+| `customer_date` | `orders (customer_id, order_date)` |
+| `day` | `orders (order_date)` |
+| `status` | `orders (status)` |
+| `status_date` | `orders (status, order_date)` |
+| `open_date` | `orders (order_date) WHERE status = 'open'` |
+| `product` | `order_items (product_id)` |
+| `product_quantity` | `order_items (product_id, quantity)` |
 
-Result:
+How to arrive at such a list, and in which order the columns should stand, is the subject of other notes: [column order](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/07_composite_indexes_and_column_order.md), and [covering and partial indexes](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/08_covering_partial_and_expression_indexes.md). Here we only choose.
 
-| title |
-| --- |
-| Index Design |
+## The best one first
 
-This query finds articles that contain both 'database' and 'indexing'.
+The method is simple. Measure how many pages the whole day reads without any of the candidates. Then try each candidate, keep the one that saves the most, and with this one in place try the rest again. The second round matters, because an index that looked excellent alone may be worthless beside the first.
 
-### Features and Benefits
+The program [`choose_indexes.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/08_database_performance/choose_indexes.py) does this. It runs each question with up to ten different values and `EXPLAIN (ANALYZE, BUFFERS)`, takes the average of the pages, and multiplies by the times a day. All eight indexes exist, and to try a combination it drops the others in a transaction that is rolled back afterwards.
 
-- **Advanced Search Capabilities**: Supports stemming, ranking, and phrase searching.
-- **Performance**: Significantly improves the speed of text searches compared to scanning entire text fields.
+<!-- run: postgres big -->
+```console
+$ python -m choose_indexes reads
+pages for one       a day           no index    + customer_date + product_quantity      + status_date        + open_date
+account page       20,000              6,370                 17                 17                 17                 17
+one order          30,000                  8                  8                  8                  8                  8
+sold copies         3,000             11,596             11,596                  8                  8                  8
+packing list        2,000              6,370              6,370              6,370                 53                 52
+one day               200              6,370              6,370              6,370                 22                 22
+cancellations          10              6,370              6,370              6,370                  5                  5
+year report             1             17,966             17,966             17,966             14,532             14,532
+pages in a day                   176,523,666         49,469,666         14,706,866            736,202            734,202
+```
 
-## Best Practices for Indexing
+Let us walk through the columns from left to right.
 
-Effective indexing improves query performance while managing resource costs.
+Without any index a day costs 177 million pages, or 1.3 TB. (Most of them come from memory, but somebody has to look at them all the same.) Three quarters of that is the account page, which reads the whole table for twenty orders. The question for a single order is asked even more often and costs next to nothing, since the primary keys already serve it.
 
-### Analyze Query Patterns
+![Pages read on a day after each further index, divided by question. The first index removes most of the work, the second and third nearly all of the rest, and the fourth changes nothing that can be seen](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/08_database_performance/02_indexing_strategies_day.svg)
 
-- Applications performing equality searches benefit from hash indexes, which provide fast lookups for exact matches.
-- Queries involving range conditions or sorting operations are well-suited to B-tree indexes, which support ordered data access.
-- Columns with low cardinality may perform better with bitmap indexes, especially in cases involving multiple conditions.
-- Text fields requiring search functionality can use full-text indexes for optimized searching.
+The index on customer and date takes away 72% of the day at once. The one on the product takes most of what remains, and a third one on status and date brings the day to 736,000 pages, a 240th of the beginning.
 
-### Monitor and Maintain Indexes
+After that hardly anything happens. `open_date` is the perfect index for the packing list, very small and in the right order. But the packing list has already been answered with 53 pages, and now it takes 52. The other four save fewer than 1,000 pages a day, and there the program stops. `customer`, `status` and `product` are the beginnings of indexes that were chosen before them, and can do nothing that those do not do as well. Even `day` never comes up, although two questions of the list ask for nothing but the date.
 
-- Index maintenance is engine- and workload-specific. Rebuild or reorganize an index only when measured bloat, corruption, page-layout behavior, or vendor guidance justifies it; routine rebuilds can create substantial I/O and locking without improving the workload.
-- Keeping database statistics updated is important for the query optimizer to make informed decisions.
-- Excessive indexing should be avoided, as it can degrade performance of write-intensive operations such as INSERT, UPDATE, and DELETE.
+## One index for four questions
 
-### Balance Performance and Resources
+That is the work of the third index. It serves four different questions, and for two of them it does not seem to fit, because the date stands second:
 
-- Indexing should focus on columns that are frequently queried to avoid unnecessary overhead.
-- Queries filtering on multiple columns simultaneously can benefit from composite indexes.
-- Storage costs should be evaluated, particularly for large datasets, to balance performance benefits against space requirements.
+```sql
+CREATE INDEX IF NOT EXISTS status_date ON orders (status, order_date);
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT status, count(*) FROM orders WHERE order_date = DATE '2025-12-01' GROUP BY status;
+```
+```text
+CREATE INDEX
+                                   QUERY PLAN
+---------------------------------------------------------------------------------
+ GroupAggregate (actual rows=3.00 loops=1)
+   Group Key: status
+   Buffers: shared hit=14 read=12
+   ->  Index Only Scan using status_date on orders (actual rows=2026.00 loops=1)
+         Index Cond: (order_date = '2025-12-01'::date)
+         Heap Fetches: 0
+         Index Searches: 7
+         Buffers: shared hit=14 read=12
+...
+```
 
-### Testing and Iteration
+There are only three statuses, so the server jumps to the day in the section of each of them, and seven short searches replace a reading of the whole table. PostgreSQL has been able to do so since version 18, and the details are in the note on [column order](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/07_composite_indexes_and_column_order.md). (The dots stand for the pages that the planning took.) On version 17 there is no such search, and `day` would probably have been worth its place. This is a reason to repeat such a calculation after a major upgrade.
 
-- Developing indexes in a controlled environment allows for testing their impact on query performance without affecting production systems.
-- Query execution can be analyzed using EXPLAIN plans to ensure indexes are being utilized effectively.
-- Continuous monitoring after deployment helps identify any unexpected impacts, enabling further adjustments as needed.
+## What an index costs
 
-## Performance cost of an index
+Every index has to be kept up to date. Let the same program write some orders, one by one, with their two lines, and mark them as completed. Before each statement it forces a checkpoint. That is the normal case for a shop in which an order arrives every minute: hardly any two of them change the same page shortly after each other, so each changed page is written once to the log as a whole and once to its place in the file.
 
-An index moves work rather than making it disappear.
+```console
+$ python -m choose_indexes writes customer_date product_quantity status_date open_date
+indexes besides the primary keys   pages visited   pages changed
+none                                        17.6             5.0
++ customer_date                             20.1             6.0
++ product_quantity                          26.6             8.0
++ status_date                               38.1            12.0
++ open_date                                 40.1            12.9
+```
 
-~~~text
-faster matching reads
-        vs
-more storage + more write maintenance
-~~~
+An order without additional indexes changes five pages: the table and the primary key of the orders, the same two for the lines, and the table once more when the order is completed. The index on the customer adds one page for its new entry, the one on the product two, because the two lines contain two different books.
 
-Every INSERT may need new index entries. Updating an indexed column may require index maintenance, and extra indexes consume cache space. Measure both read savings and write cost.
+The third index adds four. It gets its first entry with the order. It contains the status, which changes when the order is completed, so then it gets a second. And that is not all. As long as no indexed column changes, PostgreSQL can put the new version of a row beside the old one and [leave all indexes alone](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/12_write_performance_vacuum_and_bloat.md). With the status in an index this is over, and the primary key and the index on the customer get second entries too. The price of an index can therefore depend on which others are there.
 
-The repository includes a runnable local demonstration:
+If a thousand orders are loaded in one go, many entries share a page, at least in the indexes in which they are neighbors. That case is measured in the note on [write performance](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/12_write_performance_vacuum_and_bloat.md).
 
-~~~bash
-python scripts/performance/sqlite_index_write_cost_demo.py
-~~~
+## When does an index pay?
 
-It inserts the same synthetic workload into a minimally indexed SQLite database and one with several secondary indexes, then compares local elapsed time and file size. The exact numbers are machine-specific; the lesson is that each index has ongoing cost.
+Now both sides are counted in the same unit. If question $q$ is asked $f_q$ times a day and an index lowers its cost from $a_q$ to $b_q$ pages, the index saves
 
-## Related notes
+$$
+S=\sum_q f_q (a_q-b_q)
+$$
 
-- [Execution plans, statistics, and cardinality](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/07_execution_plans_statistics_and_cardinality.md)
-- [Write performance, vacuum, and bloat](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/12_write_performance_vacuum_and_bloat.md)
-- [Query optimization](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/01_query_optimization_techniques.md)
-- [Database indexing internals](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/05_indexing.md)
+pages a day. If $w$ orders are written a day, and the index adds $v$ visited and $c$ changed pages to each, it costs
+
+$$
+C=w (v+2c)
+$$
+
+pages, where each changed page counts for two more, because it is written twice. For the third index, $f_q$ and the pages stand in the first table. The packing list alone saves $2{,}000\cdot(6{,}370-53)=12.6$ million pages. On the other side
+
+$$
+C=1{,}800\cdot(11.5+2\cdot 4.0)=35{,}100 .
+$$
+
+The result for all four:
+
+| Index | Saves a day | Costs a day | Saved for each page spent |
+| --- | ---: | ---: | ---: |
+| `customer_date` | 127,054,000 | 8,100 | 16,000 |
+| `product_quantity` | 34,762,800 | 18,900 | 1,800 |
+| `status_date` | 13,970,664 | 35,100 | 400 |
+| `open_date` | 2,000 | 6,840 | 0.3 |
+
+![Pages saved and pages spent on a day for each further index, on a logarithmic scale. For the first three the savings are hundreds or thousands of times larger, for the fourth the cost is larger](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/08_database_performance/02_indexing_strategies_balance.svg)
+
+The first three are not close calls. The frequencies in our list may be wrong by a factor of ten, and the decision stays the same. This is typical, and it is good news: a rough list is enough. The fourth costs more than it brings. The method therefore says three indexes and stop.
+
+The same formula tells when this will change. An index pays as long as $C<S$, so the number of orders a day must stay below $S/(v+2c)$. For the index on customer and date this limit is
+
+$$
+\frac{127{,}054{,}000}{2.5+2\cdot 1.0}\approx 28\ \text{million orders a day.}
+$$
+
+For the one on the product it is 3.3 million, for the one on the status 720,000, and for the last one 530. A table that takes in a million measurements a day is a different world from a shop. If the same questions were asked of it, the third index would already be a loss.
+
+## What the count leaves out
+
+The pages are a good measure for the whole of the work, but they do not know who is waiting. A question that is asked once a day may deserve its index if a person sits in front of the screen, and the report of the night does not, even if it reads more. Also, a page read in passing from memory, a page fetched from the disk and a page written to the log are not equally expensive. With margins of a factor of 400 this does not matter. With a factor of two it does, and then you have to [measure the times](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/11_benchmarking_load_testing_and_capacity.md) on your own machine.
+
+Taking the best one first is not guaranteed to find the best set either. What if we take the two specialists, `open_date` and `day`, instead of the versatile `status_date`?
+
+```console
+$ python -m choose_indexes reads customer_date product_quantity open_date day
+pages for one       a day           no index    + customer_date + product_quantity        + open_date              + day
+account page       20,000              6,372                 17                 17                 17                 17
+one order          30,000                  8                  8                  8                  8                  8
+sold copies         3,000             11,598             11,598                  9                  9                  9
+packing list        2,000              6,372              6,372              6,372                 52                 52
+one day               200              6,372              6,372              6,372              6,372                 17
+cancellations          10              6,372              6,372              6,372              6,372                401
+year report             1             17,970             17,970             17,970             17,970             14,519
+pages in a day                   176,574,090         49,480,090         14,711,890          2,071,890            737,709
+```
+
+It comes out nearly the same, with four indexes instead of three. The cancellations of the month cost more and the orders of a day a little less. In such a case the smaller number wins.
+
+And one question has resisted everything. The sales of the year need 40% of all orders and their lines, and for that [no index is of much use](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/05_indexing.md). Its remedy is not an index but a stored result, for example a [materialized view](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/04_materialized_views.md).
+
+## Which kind of index?
+
+All eight candidates were B-trees, and for the questions of a shop that is normal. A B-tree finds single values, ranges and beginnings of texts, and it delivers its rows in order. The other kinds are for questions that it cannot answer, or for tables on which it would be too large:
+
+| Question | Index |
+| --- | --- |
+| equal, less than, between, sorted, newest first | B-tree |
+| only equal, and the values are long | B-tree, or a hash index if it is measurably smaller |
+| a word in a text, a value in a list or in JSON | GIN in PostgreSQL, `FULLTEXT` in MySQL, FTS5 in SQLite |
+| overlapping times, nearest places | GiST |
+| a range of time in a huge table that grows in this order | BRIN |
+| several conditions with few values each, in a data warehouse | bitmap index in Oracle; PostgreSQL combines B-trees while the query runs |
+
+Each of them is shown at work, with its size and its pages, in the note on [specialized index structures](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/10_specialized_index_structures.md). How to build the chosen ones without stopping the shop, and how to get rid of the others, is described under [index maintenance](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/11_index_maintenance_bloat_and_online_operations.md).
+
+## Questions
+
+<details>
+<summary>1. A colleague suggests an index on <code>orders (order_date, status)</code> instead of <code>(status, order_date)</code>. Which of the questions would suffer most?</summary>
+
+The packing list. With the status first, the open orders stand together and are already sorted by date, so the first fifty entries are the answer. With the date first, the server starts at the oldest day and has to pass over all the completed orders between the open ones. Measured on the big shop this takes 269 pages instead of 53. The orders of one day get cheaper, with 6 pages instead of 22. For our day this is a bad exchange: $2{,}000\cdot 216=432{,}000$ pages more against $200\cdot 16=3{,}200$ fewer.
+
+</details>
+
+<details>
+<summary>2. The accountant needs one large evaluation a year. It reads the whole table a hundred times and takes an hour. Should the index for it exist all year?</summary>
+
+By the count, hardly. A hundred times 6,384 pages is 640,000 pages in a year. Even the cheapest index in our list costs 6,840 pages a day, about 2.5 million in a year. Build it on the morning before the evaluation and drop it afterwards. Building reads the table once or twice and writes the thousand pages of the index.
+
+</details>
+
+<details>
+<summary>3. Why does the program try the candidates again in every round, instead of measuring each one once and taking the best three?</summary>
+
+Because the savings overlap. Measured alone, `customer_date` saves 127 million pages, `customer` 117 million and `day` 36 million, slightly more than `product_quantity`. These would be the best three. But the second does nothing that the first has not done already, `day` got a large part of its points from the account page as well, and the question for the copies sold of a book would go on reading the whole table 3,000 times a day. What counts is what an index adds to those that are already there.
+
+</details>
+
+<details>
+<summary>4. The shop puts the account page into a cache that answers 95% of the requests. What changes in the calculation?</summary>
+
+Only 1,000 of the 20,000 requests reach the database. The saving of `customer_date` falls from 127 to about 6.4 million pages a day, still hundreds of times its cost, so the index stays. The order of choice changes, though: now the index on the product comes first with 35 million pages, then `status_date`. A cache does not replace the index, because the first request for each page still has to be answered.
+
+</details>

@@ -1,407 +1,251 @@
-# Database Types: Compare the Operations, Not Just the Names
+# Types of Databases
 
-The first note connected customers and orders through relational keys. Other systems organize access around nested documents, exact keys, partitions, graph edges, or analytical columns. These are **model and workload choices**, not a ranking of modernity or scalability. Compare a concrete read and its update/failure behavior before choosing a product.
+The bookshop has grown. It has had a million orders in three years, and now its website asks the database three things at almost the same time. Show order number 769903. Put one more copy into the basket of this visitor. And how many copies of each book have we sold so far?
 
-This note compares database families through named technologies and concrete operations. Each executable example has its own setup. The SQL examples use SQLite unless another engine is named; MongoDB, Redis, Cassandra, and Neo4j examples require their respective services and clients. You can understand the comparisons without installing every product.
+The program [`three_questions.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/01_introduction_to_databases/three_questions.py) puts these questions to three databases on the same computer, with the same orders in them, and measures how long each answer takes. First PostgreSQL:
 
-## Relational model: shared facts and flexible joins
+<!-- run: postgres big varies: number -->
+```console
+$ python -m three_questions
+PostgreSQL  one order         0.08 ms
+PostgreSQL  all orders      566.31 ms
+PostgreSQL  one change        0.34 ms
+```
 
-**SQLite, PostgreSQL, MySQL, SQL Server, and Oracle Database** are relational DBMSs. They expose tables, keys, constraints, and SQL. Their deployment and storage details differ, but they can express relationships and calculations without forcing the application to fetch every record and combine it itself.
+Then DuckDB:
 
-A bookstore account page needs customer names and orders. A finance report needs amounts by date. Relational tables let those requests combine the same base facts in different ways.
+<!-- run: python big varies: number -->
+```console
+$ python -m three_questions
+DuckDB      one order         0.84 ms
+DuckDB      all orders       23.93 ms
+DuckDB      one change        2.36 ms
+```
 
-### Create and query a relational example
+And Redis:
 
-Run this independent SQLite setup in a fresh database:
+<!-- run: redis varies: number -->
+```console
+$ python -m three_questions
+Redis       one order         0.07 ms
+Redis       all orders    6,171.23 ms
+Redis       one change        0.07 ms
+```
+
+![The nine times on a logarithmic axis. For one order and for one change Redis is first, then PostgreSQL, then DuckDB. For the question about all orders the sequence is reversed](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/01_introduction_to_databases/02_types_of_databases_times.svg)
+
+Which one is the fastest database? The question has no answer. Redis finds an order in less than a tenth of a millisecond, and then needs many seconds for the sum. DuckDB is some twenty times as fast as PostgreSQL with the sum, and about ten times as slow with the single order. None of the three is badly written. They have put the same data in a different arrangement, and an arrangement is good for some questions and bad for others.
+
+You know this from the kitchen. If the plates stand with the plates and the cups with the cups, it is easy to count the cups. If each shelf holds the breakfast things of one person, breakfast is quickly on the table, and counting cups means opening every door. What lies together can be fetched together. The kinds of databases differ in what they put together, and most of their other properties follow from it.
+
+## One order in five shapes
+
+Order 101 from the small shop: Alice has bought two copies of *Database Basics* and one of *SQL Practice*. Here are five ways to store that.
+
+![Order 101 as rows in four tables, as one document, as a key with a value, as columns that are stored one after the other, and as a graph with arrows from Alice to the order and from the order to two books](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/01_introduction_to_databases/02_types_of_databases_shapes.svg)
+
+The rest of this note goes through them. It gives an overview and one small example each. Every kind has notes of its own later on.
+
+## Tables
+
+**Relational databases** store tables, and tie them together with numbers. PostgreSQL, MySQL, SQLite, SQL Server and Oracle belong here. Each fact stands in one place, and an order is put together when somebody asks for it:
+
+<!-- run: sqlite -->
+```sql
+SELECT o.order_id, c.name, i.quantity, p.title
+FROM orders AS o
+JOIN customers AS c ON c.customer_id = o.customer_id
+JOIN order_items AS i ON i.order_id = o.order_id
+JOIN products AS p ON p.product_id = i.product_id
+WHERE o.order_id = 101;
+```
+```text
+╭──────────┬───────┬──────────┬─────────────────╮
+│ order_id │ name  │ quantity │      title      │
+╞══════════╪═══════╪══════════╪═════════════════╡
+│      101 │ Alice │        2 │ Database Basics │
+│      101 │ Alice │        1 │ SQL Practice    │
+╰──────────┴───────┴──────────┴─────────────────╯
+```
+
+The strength of this arrangement is that no question has been preferred. The same four tables answer "what is in order 101", "who has bought *SQL Practice*" and "how much did we sell in January", and also the question that somebody will invent next year. In addition the database watches over the rules, for example that every order belongs to an existing customer.
+
+The price is that the pieces of an order lie in different places and have to be collected. With an [index](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/05_indexing.md) that is quick, as we have seen, about a tenth of a millisecond for one order out of a million. How to make tables is the subject of the [next chapter](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/01_requirements_analysis.md), and the language SQL has [its own](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/01_intro_to_sql.md).
+
+## Documents
+
+A **document database** such as MongoDB stores the order in one piece, as it would stand on a delivery note. Lists and smaller parts may be nested inside:
+
+<!-- run: mongo -->
+```javascript
+db.orders.insertOne({
+  _id: 101,
+  date: "2025-01-10",
+  customer: {id: 1, name: "Alice"},
+  items: [
+    {product_id: 10, title: "Database Basics", quantity: 2},
+    {product_id: 20, title: "SQL Practice", quantity: 1}
+  ]
+});
+db.orders.findOne({"items.title": "SQL Practice"});
+```
+```text
+{ acknowledged: true, insertedId: 101 }
+{
+  _id: 101,
+  date: '2025-01-10',
+  customer: { id: 1, name: 'Alice' },
+  items: [
+    { product_id: 10, title: 'Database Basics', quantity: 2 },
+    { product_id: 20, title: 'SQL Practice', quantity: 1 }
+  ]
+}
+```
+
+The query looks inside the list, so the database understands what it stores. No collecting is needed, since everything about the order lies together. And no two documents need to have the same fields. A printed book can have a number of pages and an audio book a speaker, without anybody changing a table first.
+
+But the title stands in every order that contains the book, and the name "Alice" in each of her orders. If a title is corrected, all these copies have to be found, which is the problem from the [first note](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/01_databases_intro.md) again. So the arrangement is good for things that are read as a whole and belong to nobody else. Where a document should end is the question of the note on [document modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/05_document_modeling.md).
+
+## A key and a value
+
+A **key-value store** is the simplest of all. It is a cloakroom: you hand in a number and get what belongs to it. Redis keeps everything in memory, and its values can be texts, but also lists or small tables:
+
+<!-- run: redis -->
+```text
+redis> SET session:7f3a1c '{"customer_id": 1}' EX 900
+OK
+redis> GET session:7f3a1c
+"{\"customer_id\": 1}"
+redis> TTL session:7f3a1c
+(integer) 900
+redis> HSET basket:7f3a1c 10 2 20 1
+(integer) 2
+redis> HINCRBY basket:7f3a1c 20 1
+(integer) 2
+redis> HGETALL basket:7f3a1c
+1) "10"
+2) "2"
+3) "20"
+4) "2"
+```
+
+The visitor with the code `7f3a1c` is Alice, and after 900 seconds the database forgets this by itself. In her basket are two copies of book 10, and after one more click also two of book 20. This is what such a store is made for: small things with a name, read and changed very often, and no disaster if one is lost.
+
+"Which visitors have book 20 in their basket?" is a question that the cloakroom attendant cannot answer without looking at every coat. That is what took so long in the experiment. The program had to fetch all orders and do the sum itself. (For the single change the comparison flatters Redis a little. PostgreSQL reports it as done when it is safe on the disk, and Redis usually earlier.)
+
+DynamoDB, a service of Amazon, belongs to this family as well, although it can do more than look up a key. More about it in the notes on [keys and values](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/06_key_value_modeling.md) and on [Redis](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/10_redis.md).
+
+## Column by column
+
+DuckDB and ClickHouse look like PostgreSQL from the outside. They have tables, and one asks them in SQL. The difference is in the files. An ordinary table is stored row by row, and a **column store** writes first all numbers of the first column, then all of the second, and so on. To add up the quantities it reads two columns and leaves the others alone. In a column the neighbors also resemble each other, so they can be compressed well.
+
+To show a single order, or to change one, it has to look into every column, and so it is slow with the small tasks of a website. Such databases are used for reports over many rows, beside a relational one that runs the shop. The note on [row and column storage](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/02_row_based_vs_column_based_databases.md) measures the difference in detail.
+
+## Wide rows
+
+**Wide-column stores** such as [Cassandra](https://cassandra.apache.org/doc/5.0/cassandra/architecture/overview.html) and [HBase](https://hbase.apache.org/docs/datamodel) have a confusing name, because they have nothing to do with the column stores above. They store rows, and the row is cut to fit one page of the website. For "the activity of a customer in a month, newest first" there is a table in which exactly these entries lie side by side, already sorted, on one of many servers. The program names the customer and the month, and the answer comes from a single place, no matter how many servers there are.
+
+Another page, such as "all activity around one book", needs a second table with the same data in another order, and the program has to fill both. That is worth it if there is too much to write for one server. The [note on wide columns](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/07_wide_column_modeling.md) builds such tables, and the one on [Cassandra](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/11_cassandra.md) looks inside the servers.
+
+## Arrows
+
+A **graph database** such as Neo4j stores things and the arrows between them, and its questions are walks. Which customers have bought a book that Alice has bought too? From Alice to her orders, to the books in them, back to other orders and to their customers. In SQL each step along an arrow is a join:
+
+<!-- run: sqlite -->
+```sql
+SELECT DISTINCT other.name, book.title
+FROM orders AS hers
+JOIN order_items AS bought ON bought.order_id = hers.order_id
+JOIN products AS book      ON book.product_id = bought.product_id
+JOIN order_items AS also   ON also.product_id = book.product_id
+JOIN orders AS theirs      ON theirs.order_id = also.order_id
+JOIN customers AS other    ON other.customer_id = theirs.customer_id
+WHERE hers.customer_id = 1 AND other.customer_id <> 1;
+```
+```text
+╭──────┬──────────────╮
+│ name │    title     │
+╞══════╪══════════════╡
+│ Bob  │ SQL Practice │
+╰──────┴──────────────╯
+```
+
+That still works well. If you go on to the books of these customers and *their* readers, the list of joins grows with every step, and if the number of steps is not known beforehand, it becomes awkward. For such questions a graph database has a language that describes a path, and it stores the arrows so that following one needs no search. Typical uses are recommendations, networks of friends, and the search for circles in payments. The [note on graphs](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/08_graph_modeling.md) shows when this pays and when the joins are good enough.
+
+## Some more
+
+A **search engine** such as Elasticsearch or OpenSearch turns texts around. For each word it keeps the list of texts in which the word occurs, and it sorts the hits by how well they fit. It is filled from another database and answers the search box of the shop ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/12_elasticsearch_and_opensearch.md)).
+
+A **vector database** looks for things that are similar in meaning. A program from the field of machine learning turns each description into a long list of numbers, and texts with a similar meaning get lists that lie close to each other. The database finds the nearest ones. There are products for this alone, and there are extensions for the ones that you have, for example [pgvector](https://github.com/pgvector/pgvector) for PostgreSQL.
+
+Before the relational databases there were others, with records in trees or in chains. Some of them are still in use. What was wrong with them is worth knowing, because the same difficulty comes back with documents. It is told in the note on [data models](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md).
+
+## Three questions that are easily mixed up
+
+"In-memory", "distributed" and "document" are often listed side by side as types of databases. They are answers to different questions.
+
+| Question | Possible answers |
+|---|---|
+| What does the data look like to the program? | tables, documents, keys, wide rows, a graph |
+| How does it lie in the files? | row by row, column by column, only in memory |
+| Where does the program run? | inside your own program, on a server, on many servers, at a cloud provider |
+
+Every combination occurs. SQLite and DuckDB both have tables and both run inside your program, but one stores rows and the other columns. PostgreSQL can be a process on your laptop or a service that you rent. And the borders between the families are not walls. Here is SQLite, a relational database, with a document in a column:
 
 ```sql
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE customers (
-    customer_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL
-);
-CREATE TABLE orders (
-    order_id INTEGER PRIMARY KEY,
-    customer_id INTEGER NOT NULL REFERENCES customers(customer_id),
-    total_cents INTEGER NOT NULL CHECK (total_cents >= 0)
-);
-
-INSERT INTO customers VALUES (1, 'Alice'), (2, 'Bob');
-INSERT INTO orders VALUES (101, 1, 5500), (102, 1, 1500), (103, 2, 5000);
-
-SELECT c.name, SUM(o.total_cents) AS spent_cents
-FROM customers AS c
-JOIN orders AS o ON o.customer_id = c.customer_id
-GROUP BY c.customer_id, c.name
-ORDER BY c.customer_id;
+ALTER TABLE products ADD COLUMN details TEXT;
+UPDATE products SET details = '{"pages": 240, "language": "en"}' WHERE product_id = 10;
+UPDATE products SET details = '{"minutes": 180, "speaker": "Sam"}' WHERE product_id = 20;
+SELECT title, details ->> 'pages' AS pages, details ->> 'speaker' AS speaker FROM products;
 ```
-
-Input (`customers`):
-
-| customer_id | name |
-| ---: | --- |
-| 1 | Alice |
-| 2 | Bob |
-
-Input (`orders`):
-
-| order_id | customer_id | total_cents |
-| ---: | ---: | ---: |
-| 101 | 1 | 5500 |
-| 102 | 1 | 1500 |
-| 103 | 2 | 5000 |
-
-| name | spent_cents |
-|---|---|
-| Alice | 7000 |
-| Bob | 5000 |
-
-`GROUP BY` forms one group per customer; `SUM` adds the amounts in each group. The stored amounts use integer cents, so 7000 means 70.00 in the chosen currency. This miniature example stores an order total directly; a line-item design can calculate it from quantities and purchase prices instead.
-
-### Why this mechanism fits, and where it costs
-
-Keys and constraints make cross-table references explicit. Transactions can group related writes. Joins and aggregation allow new questions to be asked without creating a separately maintained dataset for every report.
-
-That flexibility does not make every query efficient. Large joins can read and sort substantial data; useful indexes, accurate statistics, and suitable SQL matter. A schema change also needs a migration. Relational does not mean “small,” “one machine,” or “incapable of nested data.” PostgreSQL, for example, supports `jsonb` alongside relational columns; see its [JSON type documentation](https://www.postgresql.org/docs/current/datatype-json.html).
-
-Use the relational model when operational facts have important relationships and integrity rules, or when several queries need to combine them in different ways. Choose an engine by its actual concurrency, operations, extension, and deployment requirements.
-
-## Document databases: retrieve a record with nested detail
-
-**MongoDB** stores BSON documents, a binary format supporting JSON-like structures and additional types. **CouchDB** is another document-oriented system, with a different API and replication design. **Couchbase** and **Amazon DocumentDB** are additional implementations with their own APIs and feature compatibility. A document can contain fields, nested objects, and arrays.
-
-For a catalog, a printed book has page count and language, while an audiobook has duration and narrator. Grouping those attributes inside each product can make the product page straightforward to load.
-
-### Create and query documents in MongoDB
-
-Run this in `mongosh` connected to a MongoDB server. Use the `chapter1_catalog` practice database with an initially empty `products` collection:
-
-```javascript
-use chapter1_catalog
-
-db.products.insertMany([
-  {
-    _id: 10,
-    title: "Database Basics",
-    format: "print",
-    price_cents: 1500,
-    attributes: { pages: 240, language: "en" },
-    categories: ["Computing", "Databases"]
-  },
-  {
-    _id: 20,
-    title: "SQL on the Move",
-    format: "audio",
-    price_cents: 2500,
-    attributes: { duration_minutes: 180, narrator: "Sam" },
-    categories: ["Computing", "Databases"]
-  }
-]);
-
-db.products.find(
-  { "attributes.language": "en" },
-  { _id: 1, title: 1 }
-).sort({ _id: 1 });
-```
-
-Input (`products`):
-
-| _id | title | format | price_cents | attributes.language |
-| ---: | --- | --- | ---: | --- |
-| 10 | Database Basics | print | 1500 | en |
-| 20 | SQL on the Move | audio | 2500 | *(field absent)* |
-
-Result:
-
-| _id | title |
-| ---: | --- |
-| 10 | Database Basics |
-
-The matching result document is:
-
-```json
-{ "_id": 10, "title": "Database Basics" }
-```
-
-The audiobook's `attributes` has no `language` property; the input table displays **field absent**, not SQL `NULL`. A missing BSON field and a field explicitly set to BSON `null` are different representations, even though some MongoDB queries match both. The shown equality filter selects only the book whose nested language is `"en"`.
-
-`use` is a `mongosh` command selecting the database, rather than ordinary JavaScript. The insertion creates the collection if necessary. `_id` identifies each document. Dot notation accesses the nested language field, and the second argument selects returned fields.
-
-Add an index for a recurring language lookup:
-
-```javascript
-db.products.createIndex({ "attributes.language": 1 });
-```
-
-The `1` specifies ascending index order. This makes a language-field access path available; whether the planner chooses it depends on the data and query. MongoDB's [insertion documentation](https://www.mongodb.com/docs/manual/reference/method/db.collection.insertone/) describes collection creation and identifiers, and its [embedded-field indexing guide](https://www.mongodb.com/docs/manual/core/indexes/index-types/index-single/create-embedded-object-index/) distinguishes whole-object indexes from indexes on specific nested fields.
-
-### Embedding is a modeling decision
-
-An order document can embed its bounded list of purchased lines because they are often read together. Embedding a customer's entire lifelong order history is different: that array can grow without bound, and independent order queries become awkward.
-
-| Workload | Better starting boundary | Less suitable starting boundary |
-|---|---|---|
-| Fetch one order and its few purchased lines | Order document with its bounded lines | Separate lookups for each line without a demonstrated need |
-| Search or update a customer's growing order history | Independently identified orders with `customer_id` | One customer document containing every past order forever |
-| Change a product's current catalog price | Update the authoritative product record | Copy the current price into every customer's stored profile |
-
-These are modeling starting points, not universal rules: actual document size limits, query patterns, consistency needs, and indexing decide the final design.
-
-**Embedding** places related values inside a document; **referencing** stores another record's identifier. Repeating a current price in many documents creates an update obligation. A price charged in a historical order is intentionally a separate fact and should not follow later catalog edits.
-
-A flexible document structure still needs a schema contract. The application must understand missing fields and expected types, and the DBMS may enforce document validation. MongoDB also supports multi-document transactions in suitable deployments. “Document” does not automatically mean “no rules” or “no transactions.”
-
-## Key-value databases: address a value directly
-
-**Redis** provides commands over named keys and supports values such as strings, hashes, lists, and sets. A minimal key-value interaction starts with a key the application already knows. **DynamoDB** also offers key-based access, using table keys, attributes, and optional secondary indexes rather than Redis's command model. **Riak KV** is another key-value implementation with a different architecture and API.
-
-A login session is a good example: the browser supplies a token, and the application needs to find that token's associated user and expiry.
-
-### Create an expiring session in Redis
-
-Run these commands in `redis-cli` connected to a Redis server. `chapter1:session:abc123` is a practice key:
-
 ```text
-SET chapter1:session:abc123 '{"customer_id":1}' EX 900
-GET chapter1:session:abc123
-TTL chapter1:session:abc123
+╭──────────────────────┬───────┬─────────╮
+│        title         │ pages │ speaker │
+╞══════════════════════╪═══════╪═════════╡
+│ Database Basics      │   240 │ NULL    │
+│ SQL Practice         │ NULL  │ Sam     │
+│ History of Computing │ NULL  │ NULL    │
+╰──────────────────────┴───────┴─────────╯
 ```
 
-Input: `chapter1:session:abc123` is absent before `SET`.
+So a few fields that differ from book to book are no reason to change the database. PostgreSQL and MySQL can do this too, and MongoDB has something like a join and transactions over several documents.
 
-Command results:
+**NoSQL** is the collective name for all the families without tables. It says what they are not, and nothing about what they have in common, because that is little. Sentences like "NoSQL is faster" or "SQL cannot grow" are therefore neither right nor wrong but empty. Ask which product and which question is meant. **NewSQL** or **distributed SQL** is the name for relational databases that spread their tables over many servers by themselves, such as CockroachDB and Google Spanner. They have a [note](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/14_distributed_sql.md) of their own.
 
-| command | result |
-| --- | --- |
-| `SET` | `OK` |
-| `GET` | `{"customer_id":1}` |
-| `TTL` | 0 to 900 seconds |
+## What should the shop take?
 
-`EX 900` sets a 15-minute expiration. After expiration, `GET` returns a nil reply rather than the old session.
+One relational database, and for a long time nothing else. Look at the first table of times again. PostgreSQL was not the first in any line, but it was never bad: about a tenth of a millisecond, a third of a millisecond, half a second. A shop can live with that, and it needs only one system for everything.
 
-Redis treats this value as a string; it does not automatically interpret the JSON's fields. The application parses it. The official [SET documentation](https://redis.io/docs/latest/commands/set/) describes the value and expiration options.
+Each further database costs more than its price. It needs somebody who knows it, its own backup, its own passwords and its own alarm at night. Above all, the same order is then in two places, and [something has to keep them equal](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/10_operating_nosql_and_polyglot_persistence.md). A second database is right when a certain question is asked often, has been measured and found too slow, and cannot be helped with an index or a stored result. For our shop this would probably be the baskets first and the reports second. The note on [choosing a database](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/07_choosing_database.md) goes through this decision step by step.
 
-For a cart, a hash exposes separate fields:
+There are exceptions. If you store measurements from a million sensors, or the pages of a search engine, you know from the first day that one server will not do. But then you also know the question, and this is where the choice should start.
 
-```text
-HSET chapter1:cart:abc123 product:10 2 product:20 1
-HGETALL chapter1:cart:abc123
-```
+## Questions
 
-The command result is:
+<details>
+<summary>1. In the experiment Redis keeps each order as a text such as <code>10x2 20x1</code>. How could you store the sales so that Redis answers the question about all orders in a millisecond, and what do you pay for it?</summary>
 
-| field | value |
-| --- | ---: |
-| product:10 | 2 |
-| product:20 | 1 |
+Keep a second entry that already is the answer: a hash `sold` with one field for each book, to which every purchase adds its copies. Reading 500 numbers under one key is quick. The price is that every purchase, every cancellation and every correction now has to change two entries, and that the next question, for example the sales of last month, was not foreseen and needs a third. This is typical of the family. The questions have to be known before the data are stored.
 
-The result's display order is not the cart's business ordering. A stored cart is an intention to buy, not a stock reservation. See the [HSET documentation](https://redis.io/docs/latest/commands/hset/) for field updates.
+</details>
 
-### Direct access is useful but does not answer every query
+<details>
+<summary>2. An online newspaper stores its articles. Each has a headline, a text, some pictures with captions, and a list of authors. Which kind of database fits, and what would you do with the authors?</summary>
 
-Loading this one cart needs its key. Finding every cart containing product 10 is a different access pattern and requires another supported structure, search feature, or maintained representation. Do not assume a direct lookup API can efficiently answer arbitrary cross-record questions.
+An article is read as a whole, its pictures belong to it alone, and it looks different from the next one. That is a good document. The authors are different. They write many articles, they have a page of their own, and one day one of them changes her name. So the document should hold their numbers, and the authors a collection of their own. Tables would do as well. A newspaper with a few thousand articles would notice no difference in speed.
 
-Redis commonly keeps working data in memory. Persistence options such as snapshots and an append-only file address recovery separately; expiration and eviction address entry lifetime and memory pressure. An entry can be unavailable for more than one reason. See [Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/) for the recovery mechanisms.
+</details>
 
-## Wide-column databases: design partitions around known queries
+<details>
+<summary>3. A colleague says: "We take a document database, then we need no schema." What do you answer?</summary>
 
-**Apache Cassandra, HBase, and Google Cloud Bigtable** belong to the wide-column family, though their APIs and storage models differ. In Cassandra, a table has a declared schema, a partition key that places related records together, and clustering columns that order records inside a partition.
+Then the schema is in the programs. The code that prints an invoice expects a field `items` with a `quantity` in each entry, whether the database checks this or not. If one version of the website has written `qty`, the invoice comes out wrong, and nobody gets an error message when the document is stored. What one gains is that a new field needs no change of a table. MongoDB can also be told to check the documents, and that is a good idea once their form has settled.
 
-Suppose the bookstore records customer activity. Its usual request is “show customer 1's events this month, newest first.” Partitioning by customer and month groups that request's data while bounding the growth of each time bucket.
+</details>
 
-### Create and query a Cassandra example
+<details>
+<summary>4. The times for "one order" were measured on one computer with the database and the program side by side. What changes if the database stands in another building?</summary>
 
-Run this CQL in `cqlsh` against a one-node **local practice cluster**. CQL resembles SQL but has different query restrictions:
+Every question then travels through the network, perhaps half a millisecond there and back. PostgreSQL takes 0.6 ms instead of 0.1, and Redis 0.57 instead of 0.07, so the visible difference between them almost vanishes. How often the program asks becomes more important than which database it asks. The question about all orders hardly changes in PostgreSQL and DuckDB, because only 500 numbers travel. With Redis all orders have to travel.
 
-```cql
-CREATE KEYSPACE chapter1
-WITH replication = {
-    'class': 'SimpleStrategy',
-    'replication_factor': 1
-};
-
-CREATE TABLE chapter1.events_by_customer_month (
-    customer_id int,
-    month text,
-    occurred_at timestamp,
-    event_id int,
-    action text,
-    PRIMARY KEY ((customer_id, month), occurred_at, event_id)
-) WITH CLUSTERING ORDER BY (occurred_at DESC, event_id ASC);
-
-INSERT INTO chapter1.events_by_customer_month
-    (customer_id, month, occurred_at, event_id, action)
-VALUES (1, '2025-01', '2025-01-10T10:00:00Z', 1, 'viewed product 10');
-
-INSERT INTO chapter1.events_by_customer_month
-    (customer_id, month, occurred_at, event_id, action)
-VALUES (1, '2025-01', '2025-01-12T11:00:00Z', 2, 'placed order 102');
-
-SELECT occurred_at, action
-FROM chapter1.events_by_customer_month
-WHERE customer_id = 1 AND month = '2025-01';
-```
-
-Input (`chapter1.events_by_customer_month`):
-
-| customer_id | month | occurred_at | event_id | action |
-| ---: | --- | --- | ---: | --- |
-| 1 | 2025-01 | 2025-01-10 10:00:00Z | 1 | viewed product 10 |
-| 1 | 2025-01 | 2025-01-12 11:00:00Z | 2 | placed order 102 |
-
-Result, newest first:
-
-| occurred_at | action |
-| --- | --- |
-| 2025-01-12 11:00:00Z | placed order 102 |
-| 2025-01-10 10:00:00Z | viewed product 10 |
-
-The nested parentheses in the primary key make `(customer_id, month)` the partition key. The remaining columns identify and order records within it, with `event_id` distinguishing events at the same timestamp.
-
-A **keyspace** is Cassandra's namespace and replication configuration. The single-copy `SimpleStrategy` setting keeps the local exercise small; it provides no replica redundancy. Production deployments generally use `NetworkTopologyStrategy` with appropriate datacenter settings. See Cassandra's [data-definition documentation](https://cassandra.apache.org/doc/latest/cassandra/developing/cql/ddl.html).
-
-### Why the query shapes the table
-
-Cassandra uses the partition key to target data placement and retrieval. Filtering only by `action`, without this partition key, is not the same efficient lookup. Another recurring query may need another table, a suitable supported index, or an analytical pipeline. Keeping multiple query-oriented representations introduces maintenance work.
-
-This is why Cassandra's [logical-modeling guide](https://cassandra.apache.org/doc/latest/cassandra/developing/data-modeling/data-modeling_logical.html) starts from queries. Large or popular partitions can still create hotspots; choosing a key does not guarantee an evenly distributed workload.
-
-A wide-column database is not a columnar analytical database. The latter groups values by column for scans and compression, as the next section explains.
-
-## Columnar analytical databases: scan the fields a report needs
-
-**ClickHouse** and **DuckDB** are examples of systems with columnar storage suited to analytical work. Instead of keeping only the logical row shape in mind, consider a report that sums one numeric column across millions of sales. A columnar layout can read the relevant column without reading every unrelated field of each record.
-
-The following standalone SQL works in DuckDB:
-
-```sql
-CREATE TABLE sales (
-    sale_id INTEGER,
-    product_id INTEGER,
-    quantity INTEGER,
-    amount_cents BIGINT
-);
-
-INSERT INTO sales VALUES
-    (101, 10, 2, 3000),
-    (102, 20, 1, 2500),
-    (103, 20, 2, 5000);
-
-SELECT product_id, SUM(amount_cents) AS revenue_cents
-FROM sales
-GROUP BY product_id
-ORDER BY product_id;
-```
-
-Input (`sales`):
-
-| sale_id | product_id | quantity | amount_cents |
-| ---: | ---: | ---: | ---: |
-| 101 | 10 | 2 | 3000 |
-| 102 | 20 | 1 | 2500 |
-| 103 | 20 | 2 | 5000 |
-
-| product_id | revenue_cents |
-|---|---|
-| 10 | 3000 |
-| 20 | 7500 |
-
-The analytical benefit comes from the storage and execution design, not from the SQL spelling: a row-oriented engine can run this query too. Similar column values can compress well, and engines can process batches efficiently. A tiny three-row example shows the result but cannot prove a performance advantage.
-
-A transactional store with frequent small updates and an analytical store scanning broad history have different workloads. DuckDB is commonly embedded for analytics; ClickHouse offers a different operational architecture. DuckDB's [architecture overview](https://www.duckdb.org/why_duckdb) and [FAQ](https://duckdb.org/faq) explain its in-process operation and columnar representation; ClickHouse describes its own [columnar design](https://clickhouse.com/resources/engineering/what-is-columnar-database). The [row-versus-column note](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/02_row_based_vs_column_based_databases.md) explains the layout tradeoff.
-
-## Graph databases: make traversal a first-class operation
-
-**Neo4j** represents data as nodes, directed relationships, and properties. **Amazon Neptune** and **OrientDB** offer other graph capabilities; their interfaces and model combinations differ, so this example uses Neo4j explicitly. It uses **Cypher**, a language in which a pattern describes the relationships to match.
-
-The bookstore wants “books liked by people Alice follows.” That is a two-step path: Alice follows someone, and that person likes a book.
-
-### Create and query a Neo4j graph
-
-Run this in an empty Neo4j practice database:
-
-```cypher
-CREATE (alice:Customer {customer_id: 1, name: 'Alice'}),
-       (bob:Customer {customer_id: 2, name: 'Bob'}),
-       (book:Book {product_id: 10, title: 'Database Basics'}),
-       (alice)-[:FOLLOWS]->(bob),
-       (bob)-[:LIKES]->(book);
-```
-
-Now find the path:
-
-Input graph:
-
-| start node | relationship | end node |
-| --- | --- | --- |
-| Customer 1, Alice | FOLLOWS | Customer 2, Bob |
-| Customer 2, Bob | LIKES | Book 10, Database Basics |
-
-```cypher
-MATCH (:Customer {customer_id: 1})-[:FOLLOWS]->(friend)-[:LIKES]->(book:Book)
-RETURN DISTINCT book.title AS recommended_title
-ORDER BY recommended_title;
-```
-
-| recommended_title |
-|---|
-| Database Basics |
-
-Parentheses describe nodes, `:Customer` and `:Book` are labels, and square brackets describe relationships. `friend` and `book` bind matched nodes so later clauses can use them. `DISTINCT` avoids returning the same title several times when several friends like it; a production query should normally identify recommendations by product identifier rather than title alone.
-
-`CREATE` always creates the requested pattern, so rerunning the setup creates additional nodes unless the design prevents that. `MATCH` searches the graph without creating it. The official [CREATE](https://neo4j.com/docs/cypher-manual/current/clauses/create/) and [MATCH](https://neo4j.com/docs/cypher-manual/current/clauses/match/) guides describe these operations.
-
-### Why traversal can fit, and what to check
-
-A graph model makes variable paths, neighborhoods, and relationship-specific properties natural to express. It can suit recommendations, dependency analysis, or fraud-relationship investigation. It is not automatically better whenever two entities are related: a relational join may already answer a fixed one-hop request well.
-
-High-degree nodes and broad path expansion can still produce expensive work. Identity constraints, starting-node indexes, path limits, and transaction behavior remain important. A graph model does not eliminate schema or integrity decisions.
-
-## Historical and object-oriented families
-
-The main operational examples above are not an exhaustive taxonomy. **IBM IMS** uses a hierarchical segment model, and **IDMS** is associated with the network model. **ObjectDB** persists Java objects through object-oriented APIs. These families matter when maintaining an existing system or evaluating a workload organized around their structures.
-
-The [data-models note](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md) explains hierarchical, network, entity-relationship, and object-oriented structures with examples and distinguishes them from modern documents and graphs. Do not interpret “NoSQL” as a synonym for every non-relational historical system.
-
-## Separate logical model, storage layout, and deployment
-
-A product can fit several descriptions at once:
-
-| Dimension | Question | Examples |
-|---|---|---|
-| Data model | How are facts represented and addressed? | Tables, documents, keys, graphs |
-| Storage layout | Which bytes are stored together? | Row-oriented or column-oriented |
-| Deployment | Where does the engine run? | Embedded library, server, managed service |
-| Distribution | How many nodes hold or process data? | Single node, replicas, shards |
-| Workload | What operations dominate? | Checkout transactions, reports, time-stamped events |
-| Persistence | What survives restart and which failures? | Memory-only operation, configured logs or snapshots, durable storage |
-
-“In-memory,” “distributed,” and “time-series” are not mutually exclusive alternatives to “relational.” PostgreSQL can use JSON fields, a graph can run on a server, and an analytical engine can be embedded. **NoSQL** groups several model families; it does not establish one universal transaction, scaling, or consistency guarantee.
-
-## Choose by tracing a complete workflow
-
-For checkout, identify the reads, stock reservation, order writes, immediate confirmation, and failure cases together. Ask what must be atomic and what a retry can duplicate. For reporting, identify scan volume, required freshness, joins, and the cost of loading analytical data.
-
-Compare candidates against those requirements:
-
-- Can the actual queries target the stored structure efficiently?
-- Which keys, validation rules, and uniqueness constraints are enforced?
-- What transaction scope is available, and what can concurrent writers do?
-- What does an acknowledged write mean after failover?
-- How much maintenance is needed when facts are repeated?
-- Can the team secure, back up, restore, monitor, and migrate the system?
-
-A small bookstore may use one relational database for nearly everything. Add another system when its concrete benefits justify the extra data movement and operational work.
-
-## Practice and check your understanding
-
-1. Explain why the relational result has one row per customer despite Alice having two orders.
-2. Change the MongoDB filter to select audio products. Which document should match?
-3. Why is an expired Redis session different from a durable customer record?
-4. Which fields identify the Cassandra partition, and which fields order its events?
-5. Why is “find events with this action across all customers” a new access-pattern problem?
-6. What path does the Neo4j query match, and why might it need duplicate handling?
-7. Why can a relational engine and a columnar engine both execute an aggregate query?
-
-Continue with [DBMS responsibilities](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/03_database_management_systems_dbms_.md) to follow how requests are executed, secured, and recovered.
+</details>

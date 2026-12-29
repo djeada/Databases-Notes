@@ -1,191 +1,303 @@
-# Isolation in Database Transactions
+# Isolation
 
-**Isolation** describes what overlapping transactions can observe and how their effects interact. At **Serializable**, committed transactions have an outcome equivalent to some serial order (not necessarily the order they started). Lower levels permit additional interaction to reduce coordination costs. `BEGIN` and `COMMIT` alone do not make an unsafe read–then–write sequence safe.
+*SQL Practice* costs 15 dollars. While Alice has its page open, a clerk of the bookshop opens a transaction, types 15 into the price field, which counts in cents, notices the mistake and rolls back. Did Alice see a book for 15 cents?
 
-## Picture two checkouts running together
+It depends on a setting. Here is MySQL at its lowest **isolation level**. Alice is session `A`, the clerk is session `B`:
 
-**Concurrent** transactions overlap in time. Suppose the bookstore has one copy left. Alice and Bob each read that value before either finishes buying. Their earlier reads do not reserve the book. The system needs a write that checks and reserves stock together, or another coordination mechanism that preserves the rule.
-
-An **anomaly** is an interaction that breaks the workflow's expected behavior. A **snapshot** is the set of row versions a read is allowed to see. Depending on the engine and isolation level, a new statement can get a new snapshot or reuse one established for the transaction. Reading a snapshot is not the same thing as locking every row against changes.
-
-Read [Transactions](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/01_transactions_intro.md) first. The table below names common anomalies; the isolation levels then describe protections against them.
-
-## Recognize anomalies by their transaction schedule
-
-| Anomaly | Example |
-| --- | --- |
-| Dirty read | Read a new balance before the writer commits; the writer later rolls back. |
-| Non-repeatable read | Read a balance twice and see a concurrent committed update on the second read. |
-| Phantom read | Repeat a query for open orders and see a changed matching set after another transaction commits. |
-| Lost update | Two clients read 10, each writes 11, and one increment is lost. |
-| Write skew | Two doctors each see another doctor on call, update different rows, and both go off call. |
-
-An anomaly is a property of the whole read-and-write workflow. An individual `UPDATE` taking a row lock does not protect a decision made by an earlier unprotected read.
-
-## Isolation levels
-
-The SQL standard specifies minimum protections. Actual engines can be stronger.
-
-| Level | Required protection | Remaining concerns |
-| --- | --- | --- |
-| Read Uncommitted | Does not require protection from dirty reads. | Dirty reads and other anomalies; some engines implement it as Read Committed. |
-| Read Committed | Prevents dirty reads. | Separate statements can see different committed states. |
-| Repeatable Read | Also prevents non-repeatable reads. | The standard permits phantoms and serialization anomalies; implementations differ. |
-| Serializable | Committed transactions must be equivalent to a serial order. | Blocking or transaction aborts can require retries. |
-
-PostgreSQL Repeatable Read uses a transaction snapshot and prevents phantoms, but can permit write skew. InnoDB ordinary Repeatable Read reads also use a stable snapshot; locking reads and writes have additional rules. SQL Server Repeatable Read uses locks on existing read rows and can permit phantoms. See [Serializable and Repeatable Read](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/05_serializable_vs_repeatable_read.md) for the detailed comparison.
-
-## How engines enforce isolation
-
-**Locking** coordinates conflicting accesses. Shared and exclusive locks have compatibility rules; range locks can protect predicates against inserts. Locks can cause waits and deadlocks.
-
-**MVCC** keeps row versions so an ordinary read can use a committed snapshot while a writer changes the current version. The snapshot can be per statement or per transaction. Readers and writers can still conflict through explicit locks, schema changes, or competing updates. MVCC alone does not establish serializability.
-
-**Optimistic checks** detect conflicting changes using versions or dependency validation. An application can condition an update on a previously read version and check the affected-row count. The update still uses the engine's normal write coordination; “optimistic” does not mean that no locks exist anywhere.
-
-## Example: reserve the last unit safely
-
-This PostgreSQL conditional update performs the test and decrement in one statement:
-
-```sql
-BEGIN;
-UPDATE inventory
-SET stock = stock - 1
-WHERE product_id = 101 AND stock > 0
-RETURNING product_id, stock;
--- Application: create the reservation only if exactly one row was returned.
--- If no row was returned, report unavailable; do not create a reservation.
-COMMIT;
+<!-- run: mysql -->
+```text
+A> SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+Query OK, 0 rows affected
+B> START TRANSACTION;
+Query OK, 0 rows affected
+B> UPDATE products SET price_cents = 15 WHERE product_id = 10;
+Query OK, 1 row affected
+Rows matched: 1  Changed: 1  Warnings: 0
+A> SELECT price_cents FROM products WHERE product_id = 10;
++-------------+
+| price_cents |
++-------------+
+|          15 |
++-------------+
+1 row in set
+B> ROLLBACK;
+Query OK, 0 rows affected
+A> SELECT price_cents FROM products WHERE product_id = 10;
++-------------+
+| price_cents |
++-------------+
+|        1500 |
++-------------+
+1 row in set
 ```
 
-Place the reservation insert in the same transaction as the successful decrement. Add `CHECK (stock >= 0)` and use an idempotency key if the request can be retried. For individually assigned seats, a unique constraint on the relevant flight and seat provides an additional rule.
+She read a price that has never been valid. If her program had put it into the basket, the shop would have a real order with an imaginary price.
 
-This is safer than reading stock, calculating a value in application code, and later writing that stale value. At stronger isolation levels, conflicts can abort the transaction; retry the complete operation when appropriate.
+The promise of isolation is that transactions which run at the same time do not get in each other's way. In its full form it says: the result is the same as if they had run one after the other. The full form has a price, so databases offer it in several strengths. What you get without asking is seldom the strongest one, and this note shows what it leaves open.
 
-## Choosing and validating isolation
+## Three looks at one price
 
-Choose a level against the invariants the workflow must preserve. Test concurrent operations with separate sessions, rather than assuming a successful single-session run proves correctness. Track blocking, deadlocks, serialization failures, and end-to-end latency.
+Let the clerk now make a proper change, from 15 to 16 dollars, and let Alice look three times: before the change, while it is not yet committed, and after the commit. This is PostgreSQL at its usual level, READ COMMITTED:
 
-For PostgreSQL:
-
-```sql
-BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
--- Read rule-related data and perform related writes.
-COMMIT;
+<!-- run: postgres -->
+```text
+A> BEGIN ISOLATION LEVEL READ COMMITTED;
+BEGIN
+A> SELECT price_cents FROM products WHERE product_id = 10;
+ price_cents
+-------------
+        1500
+(1 row)
+B> BEGIN;
+BEGIN
+B> UPDATE products SET price_cents = 1600 WHERE product_id = 10;
+UPDATE 1
+A> SELECT price_cents FROM products WHERE product_id = 10;
+ price_cents
+-------------
+        1500
+(1 row)
+B> COMMIT;
+COMMIT
+A> SELECT price_cents FROM products WHERE product_id = 10;
+ price_cents
+-------------
+        1600
+(1 row)
+A> COMMIT;
+COMMIT
 ```
 
-Other engines use different transaction-start and isolation-setting syntax. Use the dialect's documented order of operations.
-
-## Reproduce a changed read with two PostgreSQL sessions
-
-Use two terminals connected to the **same PostgreSQL database**. Run setup once, outside the scheduled transactions:
+The unfinished change stays invisible, the finished one appears in the middle of her transaction. One level higher, at REPEATABLE READ, it does not:
 
 ```sql
--- PostgreSQL; setup once
-CREATE TABLE isolation_inventory (
-    product_id INTEGER PRIMARY KEY,
-    stock INTEGER NOT NULL CHECK (stock >= 0)
-);
-INSERT INTO isolation_inventory VALUES (10, 5);
+UPDATE products SET price_cents = 1500 WHERE product_id = 10;
 ```
 
-Run these steps in the listed order, alternating terminals. Each table cell is one command sequence for the named session:
+```text
+A> BEGIN ISOLATION LEVEL REPEATABLE READ;
+BEGIN
+A> SELECT price_cents FROM products WHERE product_id = 10;
+ price_cents
+-------------
+        1500
+(1 row)
+B> UPDATE products SET price_cents = 1600 WHERE product_id = 10;
+UPDATE 1
+A> SELECT price_cents FROM products WHERE product_id = 10;
+ price_cents
+-------------
+        1500
+(1 row)
+A> COMMIT;
+COMMIT
+A> SELECT price_cents FROM products WHERE product_id = 10;
+ price_cents
+-------------
+        1600
+(1 row)
+```
 
-| Step | Session A | Session B |
-| --- | --- | --- |
-| 1 | `BEGIN ISOLATION LEVEL READ COMMITTED;` | |
-| 2 | `SELECT stock FROM isolation_inventory WHERE product_id = 10;` → 5 | |
-| 3 | | `BEGIN; UPDATE isolation_inventory SET stock = 4 WHERE product_id = 10; COMMIT;` |
-| 4 | `SELECT stock FROM isolation_inventory WHERE product_id = 10;` → 4 | |
-| 5 | `COMMIT;` | |
+Alice keeps the old price until she commits, and the clerk did not have to wait for her. That is possible because an `UPDATE` in PostgreSQL does not overwrite the row. It writes a second version next to the first, and each version carries the number of the transaction that has made it. A reader has a **snapshot**, a note of which transactions were finished at a certain moment, and takes the version that belongs to it. MySQL does overwrite the row, but it [keeps notes](https://dev.mysql.com/doc/refman/9.7/en/innodb-multi-versioning.html) from which it can rebuild the old one for whoever still needs it.
 
-The second read sees B's committed update. This is a non-repeatable read, permitted at Read Committed. If A reads while B's update is still uncommitted, A's ordinary select sees the older committed version instead; PostgreSQL does not expose a dirty read.
+The two levels differ only in when this note is made. At READ COMMITTED it is made anew for every statement, at REPEATABLE READ once, for the first statement of the transaction.
 
-Reset stock to 5 in a session with no active transaction. Repeat the schedule with A starting `BEGIN ISOLATION LEVEL REPEATABLE READ;`. Its reads return 5 and 5 even though B commits 4. After A commits, a fresh query sees 4. A's old snapshot does not roll back B or prevent B from changing that row.
+![Two versions of the price over time, and below them what Alice reads in three looks: 1500, 1600, 1600 at READ UNCOMMITTED, 1500, 1500, 1600 at READ COMMITTED, and 1500 three times at REPEATABLE READ](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/04_acid_properties_and_transactions/04_isolation_snapshots.svg)
 
-## A phantom concerns a matching set
+## How likely is a wrong report?
 
-Use another independent PostgreSQL setup:
+At READ COMMITTED a single query always gets a consistent picture, but two queries get two pictures. The [introduction](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/01_transactions_intro.md) has a daily report that first counts the orders and then adds up their value. If an order comes in between, the numbers do not fit together.
 
+How often does this happen? Say that orders arrive at random, $\lambda=40$ per second, and that $T=25$ ms lie between the two queries. Cut this time into $n$ tiny pieces. In each of them an order arrives with probability $\lambda T/n$, so none arrives in any of them with probability
+
+$$
+\left(1-\frac{\lambda T}{n}\right)^{n}\to e^{-\lambda T}=e^{-40\cdot0.025}=e^{-1}\approx0.37 .
+$$
+
+The report is wrong in the other $1-0.37=63$ percent of cases. The program [`torn_report.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/04_acid_properties_and_transactions/torn_report.py) tries it with 200 reports for each pause:
+
+<!-- run: postgres varies: number -->
+```console
+$ python -m torn_report
+pause (ms)   expected (%)   READ COMMITTED (%)   REPEATABLE READ (%)
+         5             18                   20                     0
+        10             33                   36                     0
+        25             63                   58                     0
+        50             86                   90                     0
+       100             98                   98                     0
+```
+
+![Share of wrong reports against the pause between the two queries: the measured points at READ COMMITTED follow the curve, those at REPEATABLE READ lie at zero](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/04_acid_properties_and_transactions/04_isolation_report.svg)
+
+The formula also explains why such errors survive every test. On the developer's machine, with one order per minute, the same report goes wrong once in 2,400 runs. On the evening of a sale it goes wrong almost every time.
+
+## What a snapshot does not do
+
+A snapshot is a picture, and a picture does not stop the world. Two accidents remain, and both begin with a decision based on it.
+
+In the first, Alice and Bob both read a stock of 5. Each program calculates $5-1=4$ and writes the 4 back. Two books are sold and one is counted. This **lost update** happens at READ COMMITTED, and in MySQL also at REPEATABLE READ. The note on [double booking](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/04_double_booking_problem.md) compares four ways to prevent it. The simplest is to let the database do the arithmetic, `SET stock = stock - 1`.
+
+In the second, the two do not even change the same row. Take a hospital with the rule that at least one doctor must be on call. Two are. Both look, each sees the other, and both sign off. Neither has touched the row of the other, and now nobody is on call. This is **write skew**, and in PostgreSQL and MySQL only SERIALIZABLE prevents it, the full form of the promise.
+
+## The levels and their names
+
+The SQL standard has four levels, ordered by what may still go wrong. Each row of this table also allows what the rows below it allow:
+
+| Level | What can still happen |
+|---|---|
+| READ UNCOMMITTED | You read what is never committed (dirty read) |
+| READ COMMITTED | A row changes between two reads (non-repeatable read) |
+| REPEATABLE READ | A search finds new rows when repeated (phantom) |
+| SERIALIZABLE | Nothing that could not happen one after the other |
+
+This is a minimum, and most databases do better at some level. PostgreSQL has no dirty reads even if you ask for them, and no phantoms at REPEATABLE READ. The names therefore promise different things in different databases. The note on [isolation levels](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/05_serializable_vs_repeatable_read.md) tries out every accident at every level, and shows how SERIALIZABLE works and what it costs.
+
+If you say nothing, you get READ COMMITTED in [PostgreSQL](https://www.postgresql.org/docs/18/transaction-iso.html), [Oracle](https://docs.oracle.com/en/database/oracle/oracle-database/23/cncpt/data-concurrency-and-consistency.html) and [SQL Server](https://learn.microsoft.com/en-us/sql/relational-databases/sql-server-transaction-locking-and-row-versioning-guide), and REPEATABLE READ in [MySQL](https://dev.mysql.com/doc/refman/9.7/en/innodb-transaction-isolation-levels.html). It is worth asking the database, since somebody may have changed it:
+
+<!-- run: postgres -->
 ```sql
--- PostgreSQL; setup once
-CREATE TABLE isolation_open_orders (
-    order_id INTEGER PRIMARY KEY,
-    status TEXT NOT NULL
-);
-INSERT INTO isolation_open_orders VALUES (101, 'open');
+SHOW transaction_isolation;
 ```
 
-At Read Committed, A begins and queries `SELECT order_id FROM isolation_open_orders WHERE status = 'open' ORDER BY order_id;`, obtaining 101. B inserts `(102, 'open')` and commits. A repeats the same query and obtains 101 and 102. The changed matching set is a phantom.
-
-In PostgreSQL Repeatable Read, A's stable snapshot prevents this particular phantom. The SQL standard's minimum Repeatable Read definition is weaker, so this observation must not be generalized to every database's implementation. SQL Server Repeatable Read and Serializable differ in their protection of ranges where new rows could appear.
-
-## Watch a stale calculation lose a decrement
-
-Reset `isolation_inventory.stock` to 5. At Read Committed, both clients can read 5 and independently calculate 4. A writes the literal value 4 and commits; B subsequently writes its already calculated literal value 4 and commits. The final stock is 4 even though the clients intended two sales. The writes can be individually locked while the overall workflow still loses one change.
-
-For this single-row rule, keep arithmetic and availability inside the write:
-
-```sql
--- PostgreSQL; each checkout uses its own connection
-BEGIN;
-UPDATE isolation_inventory
-SET stock = stock - 1
-WHERE product_id = 10 AND stock > 0
-RETURNING stock;
--- Application checks that one row was returned before inserting its order.
-COMMIT;
+```text
+ transaction_isolation
+-----------------------
+ read committed
+(1 row)
 ```
 
-At PostgreSQL Read Committed, a competing updater waits when necessary and rechecks the condition on the updated row. Two successful decrements from 5 produce 3, rather than both storing a stale 4. From stock 1, one checkout can obtain the unit and the other gets no qualifying row after the first commits. At stronger isolation levels, the competing operation can instead fail and need a complete retry.
+In MySQL the question is `SELECT @@transaction_isolation`. In PostgreSQL you choose the level with `BEGIN ISOLATION LEVEL ...`, as above. MySQL wants `SET TRANSACTION ISOLATION LEVEL ...` before `START TRANSACTION`, and it then counts for this one transaction.
 
-The statement protects this stock rule. It does not reserve a credit-card charge or validate a separate predicate over several products. Use a rule-specific test rather than assuming one conditional update proves the whole checkout correct.
+MySQL also makes its snapshot at a moment that can surprise you. `START TRANSACTION` alone does not make one; the first `SELECT` does.
 
-## Write skew changes different rows and breaks one shared rule
-
-Two doctors provide a useful cross-row example. The invariant is “at least one doctor remains on call.” Run this PostgreSQL setup once:
-
-```sql
--- PostgreSQL
-CREATE TABLE isolation_on_call (
-    doctor_id INTEGER PRIMARY KEY,
-    on_call BOOLEAN NOT NULL
-);
-INSERT INTO isolation_on_call VALUES (1, TRUE), (2, TRUE);
+<!-- run: mysql -->
+```text
+C> START TRANSACTION;
+Query OK, 0 rows affected
+B> UPDATE products SET price_cents = 1600 WHERE product_id = 10;
+Query OK, 1 row affected
+Rows matched: 1  Changed: 1  Warnings: 0
+C> SELECT price_cents FROM products WHERE product_id = 10;
++-------------+
+| price_cents |
++-------------+
+|        1600 |
++-------------+
+1 row in set
+C> COMMIT;
+Query OK, 0 rows affected
+C> START TRANSACTION WITH CONSISTENT SNAPSHOT;
+Query OK, 0 rows affected
+B> UPDATE products SET price_cents = 1700 WHERE product_id = 10;
+Query OK, 1 row affected
+Rows matched: 1  Changed: 1  Warnings: 0
+C> SELECT price_cents FROM products WHERE product_id = 10;
++-------------+
+| price_cents |
++-------------+
+|        1600 |
++-------------+
+1 row in set
+C> COMMIT;
+Query OK, 0 rows affected
 ```
 
-At Repeatable Read, follow this schedule:
+SQLite has no levels to choose from. One connection writes at a time, and a transaction that has begun to read keeps its picture. With a write-ahead log (`PRAGMA journal_mode = WAL`), others may even commit in the meantime. A program that wants to write on the basis of such an old picture is [refused](https://www.sqlite.org/isolation.html) and has to begin again. The only way to see uncommitted data is to let several connections share one cache and to switch on `read_uncommitted`, which hardly any program does.
 
-| Step | Session A | Session B |
-| --- | --- | --- |
-| 1 | `BEGIN ISOLATION LEVEL REPEATABLE READ;` | `BEGIN ISOLATION LEVEL REPEATABLE READ;` |
-| 2 | `SELECT COUNT(*) FROM isolation_on_call WHERE on_call;` → 2 | |
-| 3 | | `SELECT COUNT(*) FROM isolation_on_call WHERE on_call;` → 2 |
-| 4 | `UPDATE isolation_on_call SET on_call = FALSE WHERE doctor_id = 1;` | |
-| 5 | | `UPDATE isolation_on_call SET on_call = FALSE WHERE doctor_id = 2;` |
-| 6 | `COMMIT;` | |
-| 7 | | `COMMIT;` |
+## Old versions cost space
 
-Both transactions saw another doctor available. They updated different rows, so neither needed to overwrite the other's row. Both can commit, leaving zero doctors on call. Stable reads have preserved each transaction's snapshot while allowing a combined result that no correct serial execution of this rule would produce.
+As long as Alice's transaction is open, the database must keep every version that she could still ask for. In PostgreSQL you can watch this. Bob opens a snapshot and goes to lunch, and meanwhile all three prices are changed twice. Then `VACUUM` is to clear away the old versions:
 
-To repeat at Serializable, first reset both rows to true outside any active transaction. Use the same schedule with both transactions started at Serializable. PostgreSQL detects the dangerous dependency pattern and aborts a transaction; failure may be reported during a write or commit. Roll back a failed transaction before reusing its connection. Do not depend on a particular session always being the victim.
+<!-- run: postgres -->
+```text
+B> BEGIN ISOLATION LEVEL REPEATABLE READ;
+BEGIN
+B> SELECT price_cents FROM products WHERE product_id = 10;
+ price_cents
+-------------
+        1600
+(1 row)
+A> UPDATE products SET price_cents = price_cents + 1;
+UPDATE 3
+A> UPDATE products SET price_cents = price_cents - 1;
+UPDATE 3
+```
 
-Retry the entire failed operation. On a fresh state after the other transaction commits, the count is one, so the doctor's application must refuse to go off call. Serializable does not rewrite incorrect application logic: if the application ignores that count, a serial execution can still violate the rule.
+<!-- run: postgres varies: /\d+ removed/ -->
+```console
+$ psql -c "VACUUM (VERBOSE) products" 2>&1 | grep ^tuples
+tuples: 3 removed, 9 remain, 6 are dead but not yet removable
+```
 
-## Protect the shared decision, not just each doctor's row
+```text
+B> COMMIT;
+COMMIT
+```
 
-Another design locks one shared coordination row for the duty roster before reading and changing its doctors. All writers must acquire that same lock, then validate the invariant under the appropriate snapshot rules. Locking only the current doctor's row would not coordinate decisions made about the other doctor.
+```console
+$ psql -c "VACUUM (VERBOSE) products" 2>&1 | grep ^tuples
+tuples: 6 removed, 3 remain, 0 are dead but not yet removable
+```
 
-Serializable avoids making the application manually identify every such dependency, but introduces retry requirements and can add overhead. A uniqueness constraint is often simpler for “one booking per seat,” while a conditional update fits “reserve one unit from this row.” Choose the narrow mechanism that actually expresses and protects the workflow's invariant.
+There were three rows and nine versions, and six of them could not be removed until Bob was back. With three books it does not matter. In a shop that changes 100 rows per second, a snapshot that stays open for an hour holds back $100\cdot3{,}600=360{,}000$ old versions, in all tables and not only in those that it reads. So keep transactions short, and never wait for a person inside one.
 
-## SQLite is not a miniature PostgreSQL isolation implementation
+## Trying it yourself
 
-SQLite normally isolates separate connections and serializes writes. WAL mode permits readers to retain a snapshot while another connection writes. A reader trying to upgrade an obsolete WAL snapshot into a writer can get `SQLITE_BUSY_SNAPSHOT`; it should finish the old transaction and retry against current state. A busy timeout helps some lock waits, but does not make an obsolete snapshot valid.
+A program that runs alone never shows an isolation error, however often you test it. You need two connections and must decide the order of their steps yourself. This works in any language:
 
-Shared-cache connections with `read_uncommitted` enabled are a special case; do not use that exception to describe ordinary SQLite reads. PostgreSQL, InnoDB, and SQL Server have different snapshot and locking rules. Record the engine, level, session schedule, and final invariant when testing concurrency. The engine references below are the appropriate source for the precise exception and locking behavior.
+<!-- run: postgres -->
+```python
+import os
+import psycopg
 
-## References
+alice, bob = (psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) for _ in range(2))
 
-- [PostgreSQL transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html)
-- [Double booking](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/04_double_booking_problem.md)
-- [Two-phase locking](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/03_two_phase_locking.md)
+def total(level):
+    """Alice adds up all stocks in two queries, while Bob moves on to the next customer in between."""
+    alice.execute(f"BEGIN ISOLATION LEVEL {level}")
+    first = alice.execute("SELECT sum(stock) FROM products").fetchone()[0]
+    bob.execute("UPDATE products SET stock = stock - 1 WHERE product_id = 20")
+    second = alice.execute("SELECT sum(stock) FROM products").fetchone()[0]
+    alice.execute("COMMIT")
+    return first, second
+
+for level in ("READ COMMITTED", "REPEATABLE READ"):
+    print(level, *total(level))
+```
+
+```text
+READ COMMITTED 13 12
+REPEATABLE READ 12 12
+```
+
+A test like this belongs next to every piece of code that reads, decides and writes. It fails always or never, and not once in 2,400 runs.
+
+## Questions
+
+<details>
+<summary>1. A report consists of a single long <code>SELECT</code> that runs for ten minutes at READ COMMITTED in PostgreSQL. Orders keep coming in. Is its result consistent?</summary>
+
+Yes. The snapshot is made when the statement begins and is valid for all of it. The result is the state of ten minutes ago, but it is one state. Only a second statement would see another.
+
+</details>
+
+<details>
+<summary>2. Orders arrive at 6 per minute, and two queries of a report lie 2 seconds apart. In what share of the reports do the numbers not fit together?</summary>
+
+Here $\lambda T=0.1\cdot2=0.2$ and $1-e^{-0.2}\approx0.18$, so almost every fifth report. For small values the result is close to $\lambda T$ itself, which is enough for an estimate in your head.
+
+</details>
+
+<details>
+<summary>3. A program reads the price at READ COMMITTED, shows it to Alice, and one minute later inserts the order with this price. Would REPEATABLE READ help?</summary>
+
+It would guarantee that a second look shows the same price, and hide from the program that the clerk has changed it. Besides, the transaction would be open for a minute. It is better to show the price without a transaction and to compare it when ordering: `INSERT ... SELECT ... WHERE product_id = 10 AND price_cents = 1500`. If no row is inserted, the price has changed and Alice must be asked again.
+
+</details>
+
+<details>
+<summary>4. Why does nobody simply use SERIALIZABLE for everything?</summary>
+
+Some do, and it is a reasonable choice if the program is built for it. The database then either makes transactions wait or refuses some of them, so every transaction needs a loop that repeats it. For a page that shows one price, all this buys nothing.
+
+</details>

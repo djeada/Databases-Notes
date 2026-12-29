@@ -1,2429 +1,348 @@
-# Primary–Standby Replication
+# Primary and Standby
 
-Primary–standby replication is a replication topology in which one database server acts as the authoritative writer and one or more standby servers follow the primary's changes.
+The bookshop has one database server that takes all orders. A second one follows it, so that the shop survives the death of the first. That is a promise about one bad Saturday, and most of the work lies in the days before it. The copy must have been made, it must have kept pace, somebody must know the commands, and the old server must not come back at the wrong moment and go on selling.
 
-Older material often calls this:
+In this note we build a standby, take it away for a while, kill the primary, let the standby take over, and bring the dead server back. Everything runs on one computer. 127.0.0.1 is the first server and 127.0.0.2 the second. PostgreSQL says **primary** and **standby** where older texts say master and slave. How changes travel and how lag is measured is explained in the [introduction](https://github.com/djeada/Databases-Notes/blob/main/notes/09_database_replication/01_intro_to_replication.md).
 
-```text
-master–standby
-master–replica
-master–slave
-```
+## Building the standby
 
-Modern PostgreSQL documentation uses:
+The standby reads the whole log of the primary and with it every secret in the database. So it gets a login of its own, which may do this and nothing else:
 
-```text
-primary
-standby
-```
-
-so those terms will be used here.
-
-A simple topology is:
-
-```text
-                         Applications
-                              |
-                 +------------+------------+
-                 |                         |
-              writes                    some reads
-                 |                         |
-                 v                         v
-          +--------------+        +--------------+
-          |   Primary    |        |   Standby 1  |
-          | read/write   |------->|  read-only   |
-          +------+-------+   WAL  +--------------+
-                 |
-                 | WAL
-                 v
-          +--------------+
-          |   Standby 2  |
-          |  read-only   |
-          +--------------+
-```
-
-The primary accepts changes.
-
-The standbys receive and replay those changes.
-
-Depending on the configuration, standbys can provide:
-
-```text
-read scaling
-high-availability candidates
-disaster-recovery copies
-backup offloading
-```
-
-But simply having a standby does not automatically guarantee:
-
-```text
-zero data loss
-automatic failover
-fresh reads
-safe split-brain prevention
-historical recovery
-```
-
-Those are separate design decisions.
-
-## What problem does primary–standby replication solve?
-
-Consider a database running on one machine:
-
-```text
-Application
-     |
-     v
-+-------------+
-| PostgreSQL  |
-| Primary     |
-+-------------+
-```
-
-If the machine fails completely:
-
-```text
-Application
-     |
-     X
-+-------------+
-| failed      |
-+-------------+
-```
-
-the service cannot use the database until that server is repaired or restored elsewhere.
-
-Now add a standby:
-
-```text
-               WAL
-Primary -----------------> Standby
-```
-
-The standby continuously follows changes.
-
-If the primary fails, the standby may already contain nearly all—or, depending on the durability configuration, all—of the required database state.
-
-That can significantly reduce recovery time.
-
-## Replication and failover are not the same thing
-
-Replication means:
-
-```text
-another node is receiving database changes
-```
-
-Failover means:
-
-```text
-another node becomes the authoritative writer
-```
-
-These are separate mechanisms.
-
-You can have perfectly functioning replication but no automatic failover.
-
-For example:
-
-```text
-Primary ------------> Standby
-   X
-```
-
-If the primary fails, somebody still has to decide:
-
-```text
-Is the primary really dead?
-
-Is the standby sufficiently current?
-
-May we safely promote it?
-
-How will applications find it?
-
-How do we stop the old primary from coming back
-and accepting writes?
-```
-
-PostgreSQL provides replication and promotion primitives, but PostgreSQL itself does not supply the complete external failure-detection and automatic-failover system.
-
-## Follow one PostgreSQL transaction
-
-Suppose the application executes:
-
+<!-- run: postgres -->
 ```sql
-BEGIN;
-
-INSERT INTO orders(order_id, customer_id, amount)
-VALUES (104, 27, 89.00);
-
-COMMIT;
+CREATE ROLE replicator LOGIN REPLICATION PASSWORD 'secret';
+SELECT name, setting FROM pg_settings
+WHERE name IN ('wal_level', 'max_wal_senders', 'max_replication_slots', 'hot_standby');
 ```
-
-On the primary, PostgreSQL does not replicate that SQL string to the physical standby.
-
-Instead, the primary produces Write-Ahead Log (WAL) describing the low-level database changes needed for recovery.
-
-Conceptually:
-
 ```text
-SQL transaction
-      |
-      v
-PostgreSQL modifies database state
-      |
-      v
-generate WAL records
-      |
-      v
-WAL becomes durable on primary
-      |
-      v
-stream WAL to standby
-```
-
-On the standby:
-
-```text
-receive WAL
-     |
-     v
-write WAL
-     |
-     v
-flush WAL
-     |
-     v
-replay WAL
-     |
-     v
-standby database reflects transaction
-```
-
-This pipeline is the key to understanding PostgreSQL physical replication.
-
-## PostgreSQL physical replication is WAL replication
-
-PostgreSQL physical streaming replication works by transmitting WAL records from the primary to the standby.
-
-The basic processes are conceptually:
-
-```text
-PRIMARY
-
-transactions
-    |
-    v
-   WAL
-    |
-    v
-walsender
-    |
-    | TCP replication connection
-    v
-=============================
-    |
-    v
-walreceiver
-    |
-    v
-STANDBY WAL
-    |
-    v
-recovery / replay
-    |
-    v
-standby data files
-```
-
-The standby reconstructs database changes by replaying WAL.
-
-This is why physical replication is tightly connected to PostgreSQL's storage and recovery implementation rather than simply replaying SQL statements.
-
-PostgreSQL describes streaming replication as sending WAL incrementally from the primary to the standby.
-
-## Receive, write, flush, and replay are different events
-
-A crucial mental model is:
-
-```text
-PRIMARY                         STANDBY
-
-generate WAL
-    |
-    +---------- send ---------->
-                              receive
-                                 |
-                                 v
-                               write
-                                 |
-                                 v
-                               flush
-                                 |
-                                 v
-                               replay
-                                 |
-                                 v
-                         visible database state
-```
-
-These steps mean different things.
-
-| Stage | Meaning |
-|---|---|
-| Sent | Primary transmitted the WAL |
-| Written | Standby wrote WAL to its local filesystem |
-| Flushed | Standby reports WAL durably flushed |
-| Replayed | Standby applied the WAL to its database state |
-
-PostgreSQL exposes these distinctions through replication positions such as `sent_lsn`, `write_lsn`, `flush_lsn`, and `replay_lsn`.
-
-## LSN: PostgreSQL's progress coordinate
-
-An LSN, or Log Sequence Number, identifies a position in PostgreSQL's WAL stream.
-
-Conceptually:
-
-```text
-WAL:
-
-... ---- A/B100 ---- A/B200 ---- A/B300 ---- A/B400 ...
-```
-
-Suppose:
-
-```text
-Primary current WAL:      A/B400
-
-Standby written:          A/B380
-Standby flushed:          A/B370
-Standby replayed:         A/B350
-```
-
-Then the standby has:
-
-```text
-received more WAL than it has replayed
-```
-
-A replica can therefore be durable relatively far forward while its query-visible database state remains further behind.
-
-That distinction becomes very important for synchronous replication.
-
-## Asynchronous streaming replication
-
-PostgreSQL streaming replication is asynchronous unless synchronous replication is explicitly configured.
-
-A simplified commit timeline is:
-
-```text
-Client                 Primary                Standby
-  |                       |                      |
-  |---- transaction ----->|                      |
-  |                       |                      |
-  |                       | local commit         |
-  |                       |                      |
-  |<------ SUCCESS -------|                      |
-  |                       |                      |
-  |                       |------ WAL ---------->|
-  |                       |                      |
-  |                       |                 receive
-  |                       |                 replay
-```
-
-The important ordering is:
-
-```text
-client receives SUCCESS
-
-before
-
-standby is necessarily caught up
-```
-
-This gives asynchronous replication its principal advantages:
-
-```text
-lower commit latency
-less dependence on standby health
-```
-
-but creates two consequences:
-
-```text
-stale reads
-
-possible loss of recently acknowledged writes
-after certain primary failures
-```
-
-PostgreSQL explicitly documents that asynchronous log shipping creates a window in which transactions committed on the primary may not yet exist on the standby.
-
-## Concrete stale-read example
-
-Suppose:
-
-```text
-Primary:
-orders 1 ... 104
-
-Standby:
-orders 1 ... 103
-```
-
-The application creates order `104` on the primary:
-
-```text
-POST /orders
-
-→ primary
-
-SUCCESS
-```
-
-Immediately afterward the frontend asks:
-
-```text
-GET /orders/104
-```
-
-but the load balancer routes the read to a standby.
-
-The standby has not yet replayed the relevant WAL.
-
-It returns:
-
-```text
-not found
-```
-
-The application may appear broken even though replication is functioning exactly as configured.
-
-This is replication lag.
-
-## Read-your-writes consistency
-
-A user often expects:
-
-```text
-I just created the order.
-
-Therefore I should immediately be able to read it.
-```
-
-Asynchronous replica reads do not automatically guarantee that.
-
-Common application designs include:
-
-### Read from the primary after a write
-
-```text
-write → primary
-confirmation read → primary
-later ordinary reads → replica
-```
-
-### Return the created object from the write request
-
-Instead of:
-
-```text
-POST
-then
-GET
-```
-
-the write response itself contains the committed result.
-
-### Wait until a standby reaches a known WAL position
-
-The application or infrastructure can require a replica to catch up before serving a consistency-sensitive read.
-
-Which design is appropriate depends on the business semantics.
-
-## Hot standby
-
-A PostgreSQL standby used only for failover does not necessarily have to serve ordinary application queries.
-
-A hot standby is a standby that accepts read-only queries while recovery/replay continues.
-
-For example, after replaying these rows, the standby's `orders` table contains:
-
-| order_id | customer_id | amount |
-| --- | --- | ---: |
-| 104 | 27 | 89.00 |
-| 105 | 28 | 35.00 |
-
-This query can be executed on a hot standby:
-
-```sql
-SELECT *
-FROM orders
-WHERE customer_id = 27;
-```
-
-| order_id | customer_id | amount |
-| --- | --- | ---: |
-| 104 | 27 | 89.00 |
-
-The server still cannot accept ordinary application writes while it remains a physical standby.
-
-So:
-
-```text
-Primary:
-read + write
-
-Hot standby:
-read only
-```
-
-until promotion.
-
-PostgreSQL distinguishes warm standbys from hot standbys specifically on whether read-only client queries can be served.
-
-## Read scaling
-
-Suppose the workload is:
-
-```text
-10,000 writes/sec
-100,000 reads/sec
-```
-
-A topology could be:
-
-```text
-                     Primary
-                    writes
-                   /   |   \
-                  /    |    \
-                 v     v     v
-             Standby Standby Standby
-               reads   reads   reads
-```
-
-This can distribute some read load.
-
-But there are limits.
-
-Adding more standbys does not automatically increase write capacity because writes still flow through the primary.
-
-Primary–standby replication is therefore often good for:
-
-```text
-read scaling
-```
-
-but not equivalent to:
-
-```text
-write sharding
-```
-
-## Replica queries can compete with WAL replay
-
-A hot standby has two workloads:
-
-```text
-application queries
-
-and
-
-WAL replay
-```
-
-Both use:
-
-```text
-CPU
-memory
-disk I/O
-cache
-```
-
-A very expensive reporting query can therefore compete with replication.
-
-If replay slows down:
-
-```text
-replay_lsn falls further behind
-```
-
-and stale-read lag grows.
-
-A read replica is not unlimited free compute.
-
-## Recovery conflicts on a hot standby
-
-There is another complication.
-
-Suppose the primary runs:
-
-```text
-VACUUM
-```
-
-and removes row versions that are no longer required on the primary.
-
-Meanwhile, a long-running query on the standby still wants a snapshot involving those versions.
-
-The standby must reconcile:
-
-```text
-continue replaying primary WAL
-```
-
-with:
-
-```text
-allow this old standby query to keep running
-```
-
-PostgreSQL can eventually cancel standby queries when necessary to allow recovery to continue.
-
-This is why long-running analytical workloads require deliberate standby configuration rather than assuming replicas behave like independent databases.
-
-## `hot_standby_feedback`
-
-One option is:
-
-```conf
-hot_standby_feedback = on
-```
-
-The standby sends information upstream about snapshots that its queries still need.
-
-That can reduce query cancellations caused by cleanup on the primary.
-
-But there is a cost.
-
-The primary may have to retain dead row versions for longer:
-
-```text
-standby needs old row versions
-        |
-feedback to primary
-        |
-VACUUM cannot remove them yet
-        |
-possible primary table bloat
-```
-
-PostgreSQL explicitly warns that `hot_standby_feedback` can reduce cleanup-conflict cancellations but can cause bloat on the primary.
-
-So it should not be summarized as:
-
-```text
-"turn this on to stop replica queries causing bloat"
-```
-
-The trade-off is essentially the reverse.
-
-## Synchronous replication changes the commit point
-
-Suppose losing an acknowledged order is unacceptable.
-
-We may require that a standby confirm the transaction before the primary returns:
-
-```text
-SUCCESS
-```
-
-Now:
-
-```text
-Client             Primary               Standby
-   |                  |                     |
-   |---- write ------>|                     |
-   |                  |                     |
-   |                  |----- WAL ---------->|
-   |                  |                     |
-   |                  |<---- ACK -----------|
-   |                  |                     |
-   |<---- SUCCESS ----|                     |
-```
-
-This is synchronous replication.
-
-The application now pays additional commit latency in exchange for a stronger cross-node guarantee.
-
-## PostgreSQL synchronous replication requires two concepts
-
-A common configuration error is to change only:
-
-```conf
-synchronous_commit = remote_apply
-```
-
-and assume a standby is now synchronous.
-
-That is incomplete.
-
-PostgreSQL must also know which standby or standbys count as synchronous through:
-
-```conf
-synchronous_standby_names
-```
-
-For example:
-
-```conf
-synchronous_standby_names = 'standby1'
-```
-
-with:
-
-```conf
-synchronous_commit = on
-```
-
-causes transactions to wait for the selected synchronous standby's durable WAL acknowledgement.
-
-PostgreSQL's documentation explicitly states that synchronous replication requires a non-empty `synchronous_standby_names`; `synchronous_commit` then determines the acknowledgement point.
-
-## `synchronous_commit` levels
-
-For a configured synchronous standby, the important levels include:
-
-| Setting | Primary waits for |
-|---|---|
-| `remote_write` | Standby writes WAL to its operating system |
-| `on` | Standby flushes WAL durably |
-| `remote_apply` | Standby replays the transaction |
-| `local` | Only local primary WAL flush; does not wait for synchronous standby |
-| `off` | Even local commit acknowledgement can precede WAL flush |
-
-The most important distinction is:
-
-```text
-on
-```
-
-versus:
-
-```text
-remote_apply
-```
-
-With `on`:
-
-```text
-standby has transaction durably in WAL
-```
-
-but a read on the standby may still not see it yet.
-
-With `remote_apply`:
-
-```text
-standby has replayed the transaction
-```
-
-so it has become visible to queries there.
-
-PostgreSQL documents this distinction explicitly.
-
-## Durability and read visibility are different
-
-Suppose:
-
-```text
-flush_lsn  = 0/5000
-replay_lsn = 0/4800
-```
-
-The standby has safely persisted WAL through:
-
-```text
-0/5000
-```
-
-but queries currently reflect replay only through:
-
-```text
-0/4800
-```
-
-A transaction at:
-
-```text
-0/4900
-```
-
-may therefore already be protected against certain failures while still being invisible to standby readers.
-
-This is why:
-
-```text
-synchronous
-```
-
-does not automatically mean:
-
-```text
-all replica reads are current
-```
-
-unless the chosen acknowledgement policy specifically waits for apply/replay.
-
-## `remote_apply` and immediate standby reads
-
-Consider:
-
-```text
-COMMIT order 104
-```
-
-with:
-
-```conf
-synchronous_commit = remote_apply
-```
-
-and a suitable synchronous standby configured.
-
-The primary waits until the synchronous standby reports that the commit record has been replayed.
-
-Now, after the commit returns:
-
-```text
-query synchronous standby
-→ order 104 can be visible
-```
-
-PostgreSQL describes `remote_apply` as waiting for replay specifically so committed changes are visible to standby queries.
-
-The cost is higher transaction latency.
-
-## Multiple synchronous standbys
-
-Suppose:
-
-```text
-Primary
-
-Standby A
-Standby B
-Standby C
-```
-
-PostgreSQL can use priority-based synchronization.
-
-For example:
-
-```conf
-synchronous_standby_names = 'FIRST 2 (a, b, c)'
-```
-
-meaning:
-
-```text
-wait for two highest-priority available synchronous candidates
-```
-
-Or quorum-style synchronization:
-
-```conf
-synchronous_standby_names = 'ANY 2 (a, b, c)'
-```
-
-meaning:
-
-```text
-wait for any two of those standbys
-```
-
-PostgreSQL supports both `FIRST` and `ANY` selection methods.
-
-## Synchronous replication introduces an availability dependency
-
-Suppose commits require one synchronous standby.
-
-Then:
-
-```text
-Primary ----X---- Synchronous standby
-```
-
-If the standby becomes unavailable, transactions requiring its acknowledgement may stop completing until the synchronous configuration changes or another qualifying standby takes its role.
-
-So synchronous replication trades:
-
-```text
-better durability
-```
-
-for more:
-
-```text
-coordination
-latency
-availability dependency
-```
-
-This is not a defect.
-
-It is the distributed-systems trade-off being explicitly chosen.
-
-## Geographic synchronous replication
-
-Suppose the primary is in:
-
-```text
-Frankfurt
-```
-
-and the required synchronous standby is in:
-
-```text
-Sydney
-```
-
-A transaction now places long-distance network communication on the commit path.
-
-Even if everything is healthy:
-
-```text
-Frankfurt
-   |
-   | WAL
-   v
-Sydney
-   |
-   | acknowledgement
-   v
-Frankfurt
-```
-
-the speed of the network contributes directly to commit latency.
-
-This is why many architectures use:
-
-```text
-nearby synchronous standby
-+
-remote asynchronous disaster-recovery standby
-```
-
-rather than making every distant copy synchronous.
-
-## Creating a standby: why a base backup is required
-
-A standby needs a consistent starting database state.
-
-Suppose the primary already contains:
-
-```text
-500 GB
-```
-
-of data.
-
-The standby cannot simply begin receiving the next WAL record from an empty directory.
-
-It first needs:
-
-```text
-consistent database copy
-+
-correct point in WAL history
-```
-
-A PostgreSQL base backup provides that starting point.
-
-`pg_basebackup` is specifically designed to produce a base backup usable for streaming-replication standbys.
-
-## Why arbitrary filesystem copies are dangerous
-
-Suppose a PostgreSQL cluster is running while someone copies:
-
-```text
-relation file A at 12:00:00
-
-relation file B at 12:00:10
-
-control information at 12:00:20
-```
-
-Transactions can occur between those times.
-
-The copied files may therefore not correspond to one recoverable database state unless the correct PostgreSQL backup protocol is being followed.
-
-Do not bootstrap a physical standby using an arbitrary live filesystem copy.
-
-Use:
-
-```text
-pg_basebackup
-```
-
-or another supported PostgreSQL backup mechanism.
-
-## `pg_basebackup -R`
-
-A convenient initialization command looks conceptually like:
-
-```bash
-pg_basebackup \
-  --host=primary.example.internal \
-  --username=replicator \
-  --pgdata="$PGDATA" \
-  --wal-method=stream \
-  --write-recovery-conf \
-  --progress
-```
-
-`--write-recovery-conf`, or:
-
-```text
--R
-```
-
-creates:
-
-```text
-standby.signal
-```
-
-and writes the required connection settings into:
-
-```text
-postgresql.auto.conf
-```
-
-for the resulting standby.
-
-This is preferable to treating `standby. signal` and `primary_conninfo` as unrelated manual steps unless manual control is actually required.
-
-## Do not hard-code example passwords into production configuration
-
-The source example embeds a replication password directly into:
-
-```text
+CREATE ROLE
+         name          | setting
+-----------------------+---------
+ hot_standby           | on
+ max_replication_slots | 10
+ max_wal_senders       | 10
+ wal_level             | replica
+(4 rows)
+```
+
+These are the defaults of PostgreSQL 18, and they are enough. Between two real machines the primary also has to listen on the network (`listen_addresses`), and its file `pg_hba.conf` needs a line for the standby such as `hostssl replication replicator 10.0.0.12/32 scram-sha-256`. The word `hostssl` admits encrypted connections only, so `ssl` must be on; a standby that comes without encryption is turned away. The password belongs in the file `~/.pgpass` of the standby, not in a script.
+
+One command makes the copy, a second one starts it:
+
+```console
+$ pg_basebackup --dbname="host=127.0.0.1 user=replicator application_name=standby1" \
+>     --pgdata=standby --write-recovery-conf --create-slot --slot=standby1 --checkpoint=fast
+$ pg_ctl start -w -D standby -l standby.log -o "-h 127.0.0.2 -k ''" | tail -1
+server started
+$ ls standby/standby.signal && grep -o -E "^primary_[a-z_]*|host=[0-9.]*|application_name=\w*|= 'standby1'" standby/postgresql.auto.conf
+standby/standby.signal
 primary_conninfo
-```
-
-and uses a literal password in the notes.
-
-That may be acceptable for a throwaway lab, but it is poor production documentation.
-
-Prefer an appropriate secret-management mechanism, such as:
-
-```text
-a protected PostgreSQL password file
-secret injection
-OS credential management
-platform secret manager
-```
-
-and restrict permissions appropriately.
-
-For authentication, modern PostgreSQL supports:
-
-```text
-scram-sha-256
-```
-
-in `pg_hba. conf`. Current PostgreSQL documentation distinguishes SCRAM from the older `md5` authentication method.
-
-## A clearer primary configuration
-
-A minimal conceptual primary configuration might include:
-
-```conf
-wal_level = replica
-
-max_wal_senders = 10
-max_replication_slots = 10
-
-listen_addresses = '...'
-```
-
-with replication authentication in:
-
-```text
-pg_hba.conf
-```
-
-for example conceptually:
-
-```conf
-hostssl replication replicator <standby-network> scram-sha-256
-```
-
-The actual:
-
-```text
-network
-TLS policy
-certificate policy
-addresses
-authentication
-```
-
-must match the deployment.
-
-Do not copy example CIDRs and credentials blindly.
-
-## `wal_keep_size` is not the same thing as `min_wal_size` or `max_wal_size`
-
-The source suggests that newer PostgreSQL versions allow:
-
-```text
-min_wal_size / max_wal_size
-```
-
-instead of:
-
-```text
-wal_keep_size
-```
-
-That is incorrect.
-
-They control different things.
-
-### `wal_keep_size`
-
-Keeps a minimum recent amount of WAL available for standbys.
-
-### `min_wal_size` / `max_wal_size`
-
-Primarily participate in checkpoint/WAL-recycling behavior.
-
-PostgreSQL explicitly documents `wal_keep_size` as independent of `max_wal_size`.
-
-So they should not be presented as substitute parameters.
-
-## Replication slots
-
-A physical replication slot tells PostgreSQL that a consumer may still require older WAL.
-
-Conceptually:
-
-```text
-Current primary LSN
-            |
-            v
--------------------------------------->
-
-             ^
-             |
-        standby still
-        needs WAL from here
-
-slot.restart_lsn
-```
-
-PostgreSQL therefore avoids automatically removing WAL that may still be required by that slot, subject to configured retention limits.
-
-A slot is very useful for disconnected or slow standbys.
-
-But it introduces a major operational risk.
-
-## The replication-slot disk-fill problem
-
-Suppose:
-
-```text
-Primary generates:
-50 GB WAL/hour
-```
-
-Standby goes offline.
-
-Its physical slot remains.
-
-After:
-
-```text
-10 hours
-```
-
-the slot might require hundreds of gigabytes of old WAL.
-
-Conceptually:
-
-```text
-standby stopped consuming
-        |
-slot cannot advance
-        |
-old WAL retained
-        |
-pg_wal grows
-        |
-primary disk fills
-```
-
-That can become a primary outage.
-
-PostgreSQL explicitly warns that a slow or failed replication-slot consumer can cause WAL accumulation.
-
-## `max_slot_wal_keep_size`
-
-PostgreSQL provides:
-
-```conf
-max_slot_wal_keep_size
-```
-
-to place a limit on how far behind a replication slot may force WAL retention.
-
-Without a limit, a slot can potentially retain very large amounts of WAL.
-
-With a finite limit, the trade-off changes:
-
-```text
-protect primary disk
-```
-
-but a sufficiently stale standby may lose the WAL it needs and require rebuilding.
-
-PostgreSQL documents the default as unlimited retention and exposes slot WAL status through `pg_replication_slots`.
-
-## A slot does not mean "the standby has replayed everything"
-
-This distinction matters.
-
-A physical replication slot primarily protects WAL that the consumer may still require.
-
-Meanwhile, PostgreSQL separately tracks:
-
-```text
-write position
-flush position
-replay position
-```
-
-through streaming status updates.
-
-So do not interpret:
-
-```text
-slot advanced
-```
-
-as:
-
-```text
-every query on the standby sees all those changes.
-```
-
-Receive/durability progress and replay/visibility progress are different things.
-
-## Monitoring on the primary
-
-A useful starting query is:
-
-```sql
-SELECT
-    application_name,
-    client_addr,
-    state,
-    sync_state,
-    sent_lsn,
-    write_lsn,
-    flush_lsn,
-    replay_lsn,
-    write_lag,
-    flush_lag,
-    replay_lag
-FROM pg_stat_replication;
-```
-
-For one streaming standby, an example result is:
-
-| application_name | client_addr | state | sync_state | sent_lsn | write_lsn | flush_lsn | replay_lsn | write_lag | flush_lag | replay_lag |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| reporting_standby | 192.0.2.20 | streaming | async | 0/5000100 | 0/5000100 | 0/5000100 | 0/4FFFE00 | 00:00:00.050 | 00:00:00.050 | 00:00:00.250 |
-
-This gives a much richer picture than checking only:
-
-```text
-state = streaming
-```
-
-For example:
-
-```text
-sent_lsn   far ahead of write_lsn
-```
-
-suggests one category of delay.
-
-Whereas:
-
-```text
-flush_lsn close to primary
-replay_lsn much further behind
-```
-
-suggests replay/application lag.
-
-PostgreSQL exposes separate write, flush, and replay positions and lag metrics specifically because those stages are different.
-
-## Monitoring on the standby
-
-Useful functions include positions such as:
-
-```sql
-SELECT
-    pg_last_wal_receive_lsn(),
-    pg_last_wal_replay_lsn();
-```
-
-An example result is:
-
-| pg_last_wal_receive_lsn | pg_last_wal_replay_lsn |
-| --- | --- |
-| 0/5000100 | 0/4FFFE00 |
-
-Conceptually:
-
-```text
-received LSN
-    |
-    | gap = WAL waiting to be replayed
-    v
-replay LSN
-```
-
-If that gap grows continuously, the standby may be unable to replay WAL as fast as the primary produces it.
-
-Monitoring should focus on trends rather than merely whether the replication process exists.
-
-## Functional replication tests
-
-A simple test is useful:
-
-On the primary:
-
-```sql
-CREATE TABLE replication_test (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    data text NOT NULL
-);
-
-INSERT INTO replication_test(data)
-VALUES ('hello standby');
-```
-
-Then on the standby:
-
-```sql
-SELECT *
-FROM replication_test;
-```
-
-Once the insert has replayed, the standby table and query result are:
-
-| id | data |
-| ---: | --- |
-| 1 | hello standby |
-
-| id | data |
-| ---: | --- |
-| 1 | hello standby |
-
-But in an asynchronous topology, documentation should not promise:
-
-```text
-"almost instantly"
-```
-
-as a correctness guarantee.
-
-It may normally happen quickly, but lag depends on:
-
-```text
-network
-WAL generation
-standby storage
-CPU
-replay workload
-query conflicts
-```
-
-## Asynchronous failover and data loss
-
-Suppose:
-
-```text
-T1 commits on primary.
-
-Primary tells application:
-SUCCESS.
-
-T1 has not yet reached standby.
-
-Primary suffers unrecoverable failure.
-
-Standby promoted.
-```
-
-The new primary may not contain T1.
-
-This is not database corruption.
-
-It is the durability model that asynchronous replication permits.
-
-The amount of acknowledged data that can be lost in such a failure relates to the system's:
-
-```text
-RPO — Recovery Point Objective
-```
-
-If the business requirement is:
-
-```text
-RPO = 0
-```
-
-the replication and failover design must explicitly support that requirement.
-
-## Failover has several steps
-
-Safe failover is more than:
-
-```bash
-pg_ctl promote
-```
-
-A complete procedure includes something like:
-
-```text
-1. Detect that the old primary is unavailable.
-
-2. Decide that failover is appropriate.
-
-3. Fence the old primary.
-
-4. Choose the best standby.
-
-5. Promote it.
-
-6. Redirect application connections.
-
-7. Confirm service health.
-
-8. Rebuild redundancy.
-
-9. Rejoin or rebuild the old primary.
-```
-
-Each step solves a different problem.
-
-## Promotion
-
-Current PostgreSQL supports promotion with:
-
-```bash
-pg_ctl promote
-```
-
-or SQL:
-
-```sql
-SELECT pg_promote();
-```
-
-| pg_promote |
-| --- |
-| true |
-
-Promotion ends standby recovery and turns the server into a normal read/write primary.
-
-Do not base current operational documentation on manually creating an undocumented:
-
-```text
-promote.signal
-```
-
-file.
-
-Use the supported promotion interfaces.
-
-## Split brain
-
-The most dangerous failover failure is:
-
-```text
-Old primary                     New primary
-still accepting writes          promoted standby
-```
-
-Applications may send:
-
-```text
-write X → old primary
-
-write Y → new primary
-```
-
-Now there are two divergent histories.
-
-This is split brain.
-
-PostgreSQL's failover documentation explicitly warns that after promotion there must be a mechanism ensuring the old primary learns it is no longer primary; otherwise both systems can believe they own the primary role, leading to data loss.
-
-## Fencing
-
-Safe HA requires making sure the losing node can no longer process authoritative writes.
-
-This is often called:
-
-```text
-fencing
-```
-
-or, in older cluster terminology:
-
-```text
-STONITH
-```
-
-Possible mechanisms include:
-
-```text
-power fencing
-cloud-instance fencing
-network isolation
-storage fencing
-cluster-manager leases
-```
-
-The exact mechanism depends on infrastructure.
-
-The essential property is:
-
-> Before the new writer is trusted, the old writer must no longer be capable of creating a competing authoritative history.
-
-## Application redirection
-
-Promotion does not automatically teach every application:
-
-```text
-the writer moved from Node 1 to Node 2
-```
-
-The architecture needs a routing mechanism such as:
-
-```text
-proxy
-virtual IP
-service discovery
-DNS
-HA endpoint
-connection-pool integration
-```
-
-For example:
-
-```text
-Before:
-
-db-primary.internal → Node 1
-
-After:
-
-db-primary.internal → Node 2
-```
-
-This routing layer is part of the HA system even though it is not PostgreSQL replication itself.
-
-## Planned switchover versus unplanned failover
-
-These terms are useful to separate.
-
-### Switchover
-
-Planned role change:
-
-```text
-old primary healthy
-standby caught up
-traffic controlled
-roles exchanged deliberately
-```
-
-This can often be done with minimal uncertainty.
-
-### Failover
-
-Triggered by an unexpected primary failure:
-
-```text
-primary unreachable
-its exact final state may be uncertain
-```
-
-Failover requires much stronger failure-detection and fencing logic.
-
-A tested switchover procedure does not automatically prove that unexpected failover is safe.
-
-## What happens to the old primary?
-
-Suppose:
-
-```text
-Node 1 = old primary
-Node 2 = promoted new primary
-```
-
-After promotion, Node 2 begins creating WAL on a new timeline.
-
-Node 1's previous history and Node 2's new history have diverged.
-
-The old primary cannot simply restart and resume behaving as primary.
-
-It must be converted into a standby following Node 2.
-
-## `pg_rewind`
-
-A full new base backup is one option.
-
-But PostgreSQL also provides:
-
-```text
-pg_rewind
-```
-
-for suitable failover situations.
-
-`pg_rewind` compares the diverged cluster histories and copies the changes needed to make the old primary usable as a follower of the new primary.
-
-PostgreSQL explicitly describes bringing an old primary back after failover as a typical `pg_rewind` use case.
-
-So this source recommendation:
-
-```text
-wipe old primary and always take a complete new base backup
-```
-
-is unnecessarily absolute.
-
-Sometimes a new base backup is necessary.
-
-Sometimes `pg_rewind` is substantially faster.
-
-## Replication timelines
-
-Promotion creates a new PostgreSQL timeline.
-
-Conceptually:
-
-```text
-Timeline 1:
-
------------------------------X
-                              \
-                               \
-Timeline 2:                     +----------------->
-                                 new primary
-```
-
-The timeline records that the database history forked.
-
-This is essential because after failover there may be WAL from:
-
-```text
-old primary history
-```
-
-and:
-
-```text
-new primary history
-```
-
-and PostgreSQL must distinguish them.
-
-For HA standbys, PostgreSQL recommends following the latest recovery timeline so downstream standbys can follow a promoted server.
-
-## Cascading replication
-
-Standbys do not always have to connect directly to the primary.
-
-You can have:
-
-```text
-Primary
-   |
-   v
-Standby A
-   |
-   +------> Standby B
-   |
-   +------> Standby C
-```
-
-This is cascading replication.
-
-Potential benefit:
-
-```text
-reduce primary network fan-out
-```
-
-Potential cost:
-
-```text
-B and C depend on A
-```
-
-and gain an additional replication hop.
-
-Also note that PostgreSQL's synchronous-standby selection on a primary concerns directly connected standbys rather than arbitrary downstream cascading standbys.
-
-## Replication is not backup
-
-Suppose the application accidentally executes:
-
-```sql
-DELETE FROM orders;
-```
-
-The primary generates WAL describing the deletions.
-
-The standbys faithfully replay that WAL.
-
-Soon:
-
-```text
-Primary:
-orders gone
-
-Standby 1:
-orders gone
-
-Standby 2:
-orders gone
-```
-
-Replication worked correctly.
-
-It did not protect the historical data.
-
-You still need:
-
-```text
-base backups
-WAL archiving
-point-in-time recovery
-restore testing
-```
-
-for historical recovery.
-
-## WAL archiving and streaming replication solve different problems
-
-Streaming replication sends WAL to currently connected standbys.
-
-WAL archiving retains WAL in an archive for recovery purposes.
-
-A robust system can use both:
-
-```text
-Primary
-   |
-   +------ streaming ------> HA standby
-   |
-   +------ WAL archive ----> durable archive storage
-```
-
-The standby supports:
-
-```text
-fast failover
-```
-
-The archive supports:
-
-```text
-point-in-time recovery
-recovery from older backup
-additional disaster-recovery workflows
-```
-
-These mechanisms complement rather than replace each other.
-
-## `archive_mode` is not merely a replication performance tweak
-
-Settings such as:
-
-```conf
-archive_mode = on
-```
-
-and:
-
-```conf
-archive_command = ...
-```
-
-belong to a deliberate continuous-archiving/PITR design.
-
-They should not be presented simply as:
-
-```text
-extra hardening for replicas
-```
-
-The archive must be:
-
-```text
-durable
-monitored
-restorable
-capacity-managed
-```
-
-and its retention must align with base-backup strategy.
-
-PostgreSQL recommends an archive accessible independently of the primary when using WAL archives for standby/recovery purposes.
-
-## Clock synchronization
-
-Accurate clocks are strongly recommended in distributed infrastructure for:
-
-```text
-logs
-metrics
-certificate validity
-monitoring
-incident reconstruction
-time-based features
-```
-
-But this source statement:
-
-```text
-"replication breaks if clocks drift"
-```
-
-is too strong.
-
-Basic WAL streaming is based on WAL positions, not on synchronized wall clocks.
-
-Some time-sensitive PostgreSQL features do depend on clocks.
-
-For example, `recovery_min_apply_delay` compares primary commit timestamps with standby time, and PostgreSQL notes that unsynchronized clocks can affect that delay calculation.
-
-So the accurate guidance is:
-
-> Synchronize clocks operationally, but do not teach clock synchronization as a fundamental prerequisite for basic physical streaming replication.
-
-## Avoid generic Linux tuning prescriptions
-
-Advice such as:
-
-```text
-vm.swappiness = 1
-
-kernel.shmmax >= shared_buffers
-```
-
-should not be presented as universal prerequisites for PostgreSQL replication.
-
-Kernel and memory tuning depends on:
-
-```text
-Linux distribution
-PostgreSQL version
-memory size
-workload
-storage
-containerization
-huge pages
-deployment platform
-```
-
-Replication works because the PostgreSQL replication configuration is correct—not because a generic sysctl recipe was copied.
-
-Tune only from measured workload requirements and current platform documentation.
-
-## `checkpoint_timeout` is not a standby catch-up setting
-
-The source recommends:
-
-```conf
-checkpoint_timeout = 15min
-```
-
-with an explanation implying this helps replicas catch up.
-
-That is misleading.
-
-`checkpoint_timeout` controls checkpoint timing.
-
-Checkpoint configuration affects:
-
-```text
-WAL volume
-I/O behavior
-crash-recovery work
-checkpoint frequency
-```
-
-It is not a direct:
-
-```text
-"make replica catch up"
-```
-
-parameter.
-
-Replica catch-up depends on:
-
-```text
-WAL generation
-network throughput
-standby WAL write/flush throughput
-replay speed
-standby workload
-```
-
-Do not tune checkpoint behavior primarily from a replication slogan.
-
-## `backup_label` is not a tuning parameter
-
-Likewise:
-
-```text
-backup_label
-```
-
-should not appear in a table of configuration settings beside:
-
-```text
-checkpoint_timeout
-archive_mode
-hot_standby_feedback
-```
-
-`backup_label` is part of PostgreSQL backup/recovery machinery, not a setting you normally "enable" for replication hardening.
-
-Point-in-time recovery uses:
-
-```text
-base backup
-WAL archive
-recovery target configuration
-```
-
-as a complete recovery design.
-
-## Corrected PostgreSQL lab topology
-
-For a teaching environment:
-
-```text
-Primary:
-db1.example.internal
-
-Standby 1:
-db2.example.internal
-
-Standby 2:
-db3.example.internal
-```
-
-Avoid hard-coding production documentation around:
-
-```text
-10.0.0.10
-10.0.0.11
-10.0.0.12
-```
-
-unless those addresses actually belong to the lab.
-
-The logical topology is what matters:
-
-```text
-                     db1
-                  PRIMARY
-                  /      \
-                 /        \
-              WAL          WAL
-               v            v
-             db2            db3
-          HOT STANDBY    HOT STANDBY
-```
-
-## Step 1 — create a replication role
-
-On the primary:
-
-```sql
-CREATE ROLE replicator
-WITH LOGIN REPLICATION
-PASSWORD '<managed-secret>';
-```
-
-For a real deployment, store and deliver the secret securely rather than publishing a reusable password in documentation.
-
-## Step 2 — permit replication connections
-
-Example conceptually:
-
-```conf
-# pg_hba.conf
-
-hostssl replication replicator <standby-1-address>/32 scram-sha-256
-hostssl replication replicator <standby-2-address>/32 scram-sha-256
-```
-
-The exact authentication policy should follow the environment's security model.
-
-After changing `pg_hba. conf`, reload PostgreSQL as appropriate.
-
-## Step 3 — primary replication parameters
-
-For example:
-
-```conf
-wal_level = replica
-
-max_wal_senders = 10
-
-max_replication_slots = 10
-```
-
-If physical slots will be used, create one per standby:
-
-```sql
-SELECT pg_create_physical_replication_slot('standby1');
-SELECT pg_create_physical_replication_slot('standby2');
-```
-
-Example results (the returned LSN values depend on the cluster):
-
-| slot_name | lsn |
-| --- | --- |
-| standby1 | 0/3000000 |
-| standby2 | 0/3000000 |
-
-Then monitor them.
-
-A slot is not a "set it and forget it" feature.
-
-## Step 4 — initialize each standby
-
-Stop PostgreSQL on the target standby and ensure its target data directory is suitable for replacement.
-
-Then run `pg_basebackup`, for example:
-
-```bash
-pg_basebackup \
-  --host=db1.example.internal \
-  --username=replicator \
-  --pgdata="$PGDATA" \
-  --wal-method=stream \
-  --write-recovery-conf \
-  --progress
-```
-
-If you want `pg_basebackup` itself to use a named slot, configure the relevant slot option as appropriate for the deployment.
-
-`-R`/`--write-recovery-conf` creates `standby. signal` and writes connection settings into `postgresql. auto. conf`.
-
-## Step 5 — configure slot identity if used
-
-For Standby 1:
-
-```conf
-primary_slot_name = 'standby1'
-```
-
-For Standby 2:
-
-```conf
-primary_slot_name = 'standby2'
-```
-
-Each independent physical standby should normally have its own slot if slots are being used.
-
-Otherwise multiple consumers would not independently preserve their own required WAL positions.
-
-## Step 6 — start the standby
-
-Start PostgreSQL.
-
-The standby:
-
-```text
-recognizes standby.signal
-
-connects using primary_conninfo
-
-starts WAL recovery
-
-starts streaming when possible
-```
-
-The primary should then show a corresponding connection in:
-
-```sql
-SELECT application_name, state, sync_state
-FROM pg_stat_replication;
-```
-
-Example result after the standby connects:
-
-| application_name | state | sync_state |
-| --- | --- | --- |
-| standby1 | streaming | async |
-
-## Step 7 — verify the pipeline, not only connectivity
-
-Check:
-
-```sql
-SELECT
-    application_name,
-    client_addr,
-    state,
-    sync_state,
-    sent_lsn,
-    write_lsn,
-    flush_lsn,
-    replay_lsn
-FROM pg_stat_replication;
-```
-
-Example result (position values are illustrative):
-
-| application_name | client_addr | state | sync_state | sent_lsn | write_lsn | flush_lsn | replay_lsn |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| standby1 | 192.0.2.11 | streaming | async | 0/5000100 | 0/5000100 | 0/5000100 | 0/4FFFE00 |
-
-You want to understand:
-
-```text
-Is WAL being sent?
-
-Is the standby writing it?
-
-Is it flushing it?
-
-Is it replaying it?
-```
-
-A connection marked:
-
-```text
-streaming
-```
-
-is good, but it is only one part of replication health.
-
-## Configuring synchronous replication correctly
-
-Suppose `standby1` uses:
-
-```text
+host=127.0.0.1
 application_name=standby1
+primary_slot_name
+= 'standby1'
+$ psql -c "SELECT application_name, state, sync_state FROM pg_stat_replication"
+ application_name |   state   | sync_state
+------------------+-----------+------------
+ standby1         | streaming | async
+(1 row)
+$ psql -h 127.0.0.2 -c "DELETE FROM orders"
+ERROR:  cannot execute DELETE in a read-only transaction
 ```
 
-in its connection information.
+`pg_basebackup` copies the running primary together with the log that is written meanwhile. Do not copy the files with `cp` or `rsync` instead; they would come from different moments. With `--checkpoint=fast` the copy begins at once. Without it, it waits for a gentle checkpoint, which took a minute and a half on this small database.
 
-The primary could use:
+`--write-recovery-conf` turns the copy into a standby. It creates the empty file `standby.signal`, and it writes into `postgresql.auto.conf` how the primary is reached. As long as `standby.signal` exists, the server follows, answers questions and refuses every change.
 
-```conf
-synchronous_standby_names = 'FIRST 1 (standby1, standby2)'
+## A slot, and what it costs
+
+The primary throws old log files away when it no longer needs them for its own recovery. If the standby is switched off for an hour, a part that it has not read may be gone when it returns, and then it has to be built again from the beginning. The **replication slot** prevents that. It is a bookmark on the primary, and nothing after the bookmark is deleted. Let us switch off the standby and import a big catalog:
+
+<!-- run: postgres varies: number -->
+```console
+$ pg_ctl stop -w -D standby | tail -1
+server stopped
+$ psql -qc "CREATE TABLE catalog AS SELECT i, repeat('x', 200) AS line FROM generate_series(1, 500000) i" -c "CHECKPOINT"
+$ psql -c "SELECT slot_name, active, wal_status, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS kept FROM pg_replication_slots"
+ slot_name | active | wal_status |  kept
+-----------+--------+------------+--------
+ standby1  | f      | reserved   | 126 MB
+(1 row)
 ```
 
-and:
+The primary keeps the log and will go on keeping it, for a standby that may never come back. A shop that writes 50 GB of log per hour and has 200 GB free stands still after four hours, because of a server that nobody uses. In this way a copy can kill its original. So watch `kept`, drop the slot of a standby that is gone for good, and set a limit:
 
-```conf
-synchronous_commit = on
+```console
+$ psql -qc "ALTER SYSTEM SET max_slot_wal_keep_size = '64MB'" -Atc "SELECT pg_reload_conf()"
+t
+$ psql -qc "INSERT INTO catalog SELECT i, repeat('x', 200) FROM generate_series(1, 100000) i" -c "CHECKPOINT"
+$ psql -c "SELECT slot_name, wal_status, invalidation_reason FROM pg_replication_slots"
+ slot_name | wal_status | invalidation_reason
+-----------+------------+---------------------
+ standby1  | lost       | wal_removed
+(1 row)
+$ pg_ctl start -w -D standby -l standby.log -o "-h 127.0.0.2 -k ''" | tail -1
+server started
+$ sleep 1; grep -o "FATAL.*" standby.log | tail -1
+FATAL:  could not start WAL streaming: ERROR:  can no longer access replication slot "standby1"
 ```
 
-Now commits requiring the default synchronous behavior wait for durable acknowledgement from the chosen synchronous standby.
+Now the limit has been exceeded. The disk is safe, and the standby is lost: it can still answer questions, with data that no longer change, but it will never catch up. So choose the limit as large as the disk allows, and raise the alarm long before. 64 MB are only for this experiment. The older setting `wal_keep_size` keeps a fixed amount for everybody, without knowing who needs it. `max_wal_size` has nothing to do with standbys; it decides how often a checkpoint comes.
 
-If the application specifically requires standby read visibility before commit returns:
+We build the standby again, this time with the program from the introduction, which runs the same commands.
 
-```conf
-synchronous_commit = remote_apply
+```console
+$ pg_ctl stop -w -D standby | tail -1; rm -r standby
+server stopped
+$ psql -Atqc "SELECT pg_drop_replication_slot('standby1')" -c "ALTER SYSTEM RESET max_slot_wal_keep_size" -c "SELECT pg_reload_conf()"
+t
+$ python -m standby
+standby1 runs on 127.0.0.2 and follows 127.0.0.1
 ```
 
-may be appropriate.
+## Reports against replay
 
-The important point is that:
+The standby may answer questions meanwhile, and long reports are tempting. But they can collide with the replay. Suppose that a report on the standby needs the old versions of some rows, while `VACUUM` on the primary has removed them. The standby is told to remove them too. It waits for the report, by default up to 30 seconds, and during this time it falls behind. Here we allow it only three seconds:
+
+<!-- run: postgres -->
+```console
+$ psql -h 127.0.0.2 -Atqc "ALTER SYSTEM SET max_standby_streaming_delay = '3s'" -c "SELECT pg_reload_conf()"
+t
+```
 
 ```text
-synchronous_standby_names
+B> \c - - 127.0.0.2
+You are now connected to database "shop" as user "shop" on host "127.0.0.2" at port "5432".
+B> SELECT count(*), pg_sleep(20) FROM products;
+(B waits)
+A> UPDATE products SET stock = stock + 1;
+UPDATE 3
+A> VACUUM products;
+VACUUM
+A> SELECT pg_sleep(5);
+(A waits)
+(B goes on)
+ERROR:  canceling statement due to conflict with recovery
+DETAIL:  User query might have needed to see row versions that must be removed.
 ```
 
-selects the participating standby set, while:
+The report of `B` was cancelled. You have to choose. A long `max_standby_streaming_delay` lets reports finish and lets the standby grow old. A short one does the opposite. With `hot_standby_feedback = on` the standby tells the primary which rows it still needs. In a second trial with this setting the report got its answer, and `VACUUM` on the primary said "3 are dead but not yet removable". So the reports survive, but the primary cannot clean up its tables as long as the longest report runs, and they [grow](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/12_write_performance_vacuum_and_bloat.md). For a server that shall take over, keep the delay short, and give the reports a standby of their own.
 
-```text
-synchronous_commit
+## Saturday
+
+The accident begins harmlessly. A cable fails, and the standby no longer hears anything. We play that by taking away the address of the primary from it. The shop has not noticed and confirms Alice's order 105. Then the power fails.
+
+```console
+$ psql -qc "INSERT INTO orders VALUES (104, 1, '2026-03-14', 'open')"; sleep 0.5
+$ psql -h 127.0.0.2 -Atqc "ALTER SYSTEM SET primary_conninfo = ''" -c "SELECT pg_reload_conf()"; sleep 0.5
+t
+$ psql -c "INSERT INTO orders VALUES (105, 1, '2026-03-14', 'open')"
+INSERT 0 1
+$ pg_ctl stop -w -m immediate | tail -1
+server stopped
 ```
 
-controls the wait level.
+`-m immediate` is as close as we come to pulling the plug: the server stops without saying goodbye to anybody. The standby does not take over by itself. It waits, politely and forever, until somebody promotes it:
 
-## Monitoring table
-
-| Question | PostgreSQL signal |
-|---|---|
-| Is standby connected? | `pg_stat_replication. state` |
-| Is it synchronous? | `sync_state` |
-| How far has primary sent? | `sent_lsn` |
-| How far has standby written? | `write_lsn` |
-| How far has standby flushed? | `flush_lsn` |
-| How far has standby applied? | `replay_lsn` |
-| How much WAL does a slot retain? | `pg_replication_slots. restart_lsn`, `wal_status`, `safe_wal_size` |
-| Are standby queries being canceled? | `pg_stat_database_conflicts` on standby |
-| Is receiver active? | `pg_stat_wal_receiver` on standby |
-
-This is far more useful operationally than a single:
-
-```text
-replication = yes/no
+```console
+$ psql -h 127.0.0.2 -Atc "SELECT pg_is_in_recovery()"
+t
+$ psql -h 127.0.0.2 -Atc "SELECT pg_promote()"
+t
+$ psql -h 127.0.0.2 -c "INSERT INTO orders VALUES (106, 2, '2026-03-14', 'open')" -c "SELECT * FROM orders WHERE order_id > 103"
+INSERT 0 1
+ order_id | customer_id | order_date | status
+----------+-------------+------------+--------
+      104 |           1 | 2026-03-14 | open
+      106 |           2 | 2026-03-14 | open
+(2 rows)
 ```
 
-indicator.
+The shop is open again, and Bob has order 106. Order 105 is missing. Alice has a confirmation for an order that this server has never heard of. PostgreSQL has made no mistake here; without further settings it confirms an order as soon as the *first* server has it. What it costs to promise more is the subject of the note on [synchronous replication](https://github.com/djeada/Databases-Notes/blob/main/notes/09_database_replication/04_synchronous_vs_asynchronous_replication.md). If there are several standbys, promote the one that has received most. `pg_last_wal_receive_lsn()` tells you which one that is.
 
-## Failover procedure summary
+The programs still have to find the new primary. The libraries built on libpq accept several addresses and can look for the server that takes changes. No configuration has to be changed on that Saturday:
 
-A manual emergency sequence is conceptually:
-
-```text
-1. Confirm old primary is not allowed to keep serving writes.
-
-2. Choose the intended standby.
-
-3. Check its replication/recovery state.
-
-4. Promote:
-      pg_ctl promote
-   or:
-      SELECT pg_promote();
-
-5. Confirm it accepts writes.
-
-6. Redirect applications.
-
-7. Re-establish remaining standbys.
-
-8. Rewind or rebuild the old primary.
-
-9. Restore HA redundancy.
+```console
+$ psql "host=127.0.0.1,127.0.0.2 target_session_attrs=read-write" -Atc "SELECT inet_server_addr()"
+127.0.0.2
 ```
 
-The exact automation belongs to an HA manager rather than ad hoc shell commands.
+Others use a proxy, a virtual address or a DNS entry that is moved. Whatever it is, somebody has to move it, and it has to be tested before.
 
-## What PostgreSQL alone does and does not provide
+## The dead server returns
 
-PostgreSQL provides:
+An hour later the power is back, and the old primary starts, as servers do. It finds its data in order and knows nothing of the past hour. A program with an old address sends it an order of Carol:
 
-```text
-WAL generation
-streaming replication
-hot standby
-replication slots
-synchronous replication
-promotion
-timelines
-pg_rewind
-monitoring views
+```console
+$ pg_ctl restart -w -l postgres.log 2>&1 | tail -1
+server started
+$ psql -c "INSERT INTO orders VALUES (106, 3, '2026-03-14', 'open')"
+INSERT 0 1
+$ for server in 127.0.0.1 127.0.0.2; do psql -h $server -c "SELECT * FROM orders WHERE order_id > 103"; done
+ order_id | customer_id | order_date | status
+----------+-------------+------------+--------
+      104 |           1 | 2026-03-14 | open
+      105 |           1 | 2026-03-14 | open
+      106 |           3 | 2026-03-14 | open
+(3 rows)
+
+ order_id | customer_id | order_date | status
+----------+-------------+------------+--------
+      104 |           1 | 2026-03-14 | open
+      106 |           2 | 2026-03-14 | open
+(2 rows)
 ```
 
-PostgreSQL by itself does not provide the complete external system for:
+There are two primaries, and there are two orders with the number 106. Each server is in perfect order for itself, and nobody gets an error. This is called **split brain**, and every minute makes it harder to repair, because two histories cannot be joined by a program that does not know what they mean.
 
-```text
-failure detection
-quorum-based primary ownership
-fencing
-virtual-IP movement
-application endpoint failover
-cluster orchestration
+![Two servers and time. Until the cable fails both have the same history. Then server 1 gets order 105 and later Carol's order 106, while server 2 is promoted and gets Bob's order 106. pg_rewind throws away the part that only server 1 has](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/09_database_replication/02_master_standby_replication_fork.svg)
+
+So the first step of every takeover is to make sure that the old primary is silent, *before* the new one is promoted. This is called **fencing**. Switch off the machine through its remote control, take away its network or its disk, or stop the virtual machine. "It does not answer, so it is dead" is not enough, since a server behind a broken cable does not answer either and goes on selling on the other side.
+
+## Rewinding the old primary
+
+The old server is needed again as the new standby. It cannot simply follow, because its log contains things that the new primary's does not. PostgreSQL gives each history a number, the **timeline**, and a promotion begins a new one. `pg_rewind` looks for the point at which the timelines parted, and replaces every page that has changed since then by the page of the new primary:
+
+<!-- run: postgres varies: lsn -->
+```console
+$ pg_ctl stop -w -m fast | tail -1
+server stopped
+$ pg_rewind --target-pgdata=pgdata --source-server="host=127.0.0.2 user=shop dbname=shop application_name=server1" --write-recovery-conf
+pg_rewind: servers diverged at WAL location 0/E00AC00 on timeline 1
+pg_rewind: rewinding from last common checkpoint at 0/D000080 on timeline 1
+pg_rewind: Done!
+$ psql -h 127.0.0.2 -c "SELECT * FROM pg_create_physical_replication_slot('standby1')"
+ slot_name | lsn
+-----------+-----
+ standby1  |
+(1 row)
+$ pg_ctl start -w -l postgres.log -o "-h 127.0.0.1 -k $PGHOST" | tail -1; sleep 1
+server started
+$ psql -c "SELECT pg_is_in_recovery()" -c "SELECT * FROM orders WHERE order_id > 103"
+ pg_is_in_recovery
+-------------------
+ t
+(1 row)
+
+ order_id | customer_id | order_date | status
+----------+-------------+------------+--------
+      104 |           1 | 2026-03-14 | open
+      106 |           2 | 2026-03-14 | open
+(2 rows)
+$ psql -h 127.0.0.2 -c "SELECT application_name, state FROM pg_stat_replication" -c "SELECT slot_name, active FROM pg_replication_slots"
+ application_name |   state
+------------------+-----------
+ server1          | streaming
+(1 row)
+
+ slot_name | active
+-----------+--------
+ standby1  | t
+(1 row)
 ```
 
-PostgreSQL's own failover documentation explicitly says external system software is required for primary failure detection and notification.
+Server 1 is a standby now, and server 2 the primary. Most pages did not have to be copied, which counts when the database has 500 GB. The orders 105 and Carol's 106 are gone for good. If somebody might want them, copy the folder *before* the rewind, start the copy apart from the network, and compare the tables.
 
-Tools and platforms can provide that orchestration layer.
+Two details are easy to miss. `pg_rewind` works only if the server has kept track of all changed pages. The checksums that PostgreSQL 18 switches on by default do that; older clusters need `wal_log_hints = on`, set before the accident. And it copies the configuration of the new primary, including the name of a slot that exists only on the server that has died. In a first attempt without the third command the old server started, showed the right orders, and did not follow at all. A new slot holds nothing yet, as the empty `lsn` shows. It begins to keep the log with the first connection, or at once if you give `true` as a second argument.
 
-## Primary–standby across technologies
+A planned change of roles is much gentler. Stop the primary properly. It waits until the standbys that are connected have received everything, so nothing is lost, and after `pg_promote()` on the other side it can follow without a rewind. Practise this on an ordinary Tuesday, because then you know that the address, the slot and the passwords are right in both directions.
 
-The same architecture appears under different names.
-
-| Technology | Writer role | Follower role | Change mechanism | Stronger acknowledgement |
-|---|---|---|---|---|
-| PostgreSQL physical replication | Primary | Standby | WAL streaming/replay | Synchronous standby |
-| MySQL | Source/primary | Replica | Binary log / relay log | Semisynchronous replication |
-| SQL Server Availability Groups | Primary replica | Secondary replica | Transaction-log transport/redo | Synchronous commit |
-| MongoDB replica set | Primary | Secondary | Oplog replication | Configurable write concern |
-
-The concepts recur:
-
-```text
-one current writer
-
-replicated change stream
-
-followers apply it
-
-optional stronger acknowledgement
-
-promotion/election after failure
+<!-- run: postgres -->
+```console
+$ pg_ctl stop -w -m fast | tail -1; pg_ctl stop -w -m fast -D standby | tail -1
+server stopped
+server stopped
 ```
 
-but the exact correctness and failover semantics differ by engine.
+## Who decides?
 
-## Advantages and limitations
+At three in the morning nobody reads the alarm. Can the standby promote itself when it has not heard from the primary for a while? With two servers it cannot know whether the other one is dead or the cable is. If it takes over in the second case, we have two primaries. If both keep still, the shop is closed.
 
-| Benefit | Important qualification |
-|---|---|
-| High availability | Requires safe failover orchestration and fencing |
-| Lower RTO | Only if standby is healthy and sufficiently caught up |
-| Read scaling | Reads may be stale and can compete with replay |
-| Better durability | Depends on asynchronous vs synchronous acknowledgement |
-| Maintenance flexibility | Depends on topology and failover procedure |
-| Geographic copy | Network latency and replication lag matter |
-| Simple write ownership | Primary can become a write bottleneck |
+A third party helps, and usually it is a small store such as etcd that runs on three or five machines and answers only while [more than half](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/06_cap_theorem.md) of them agree. [Patroni](https://patroni.readthedocs.io/en/latest/) works that way. (It was not run for this note.) The primary holds a lock there that expires after 30 seconds, and [renews it about every 10 seconds](https://patroni.readthedocs.io/en/latest/watchdog.html). If it cannot, it stops its own PostgreSQL. When the lock has expired, the standbys choose the best of them, and that one takes the lock and is promoted. A watchdog, a device that resets the machine when nobody calms it in time, covers the case that Patroni itself hangs, so the old primary is silent before the new one speaks.
 
-The source correctly identifies read offloading, failover, and write-primary bottlenecks as central characteristics of the topology.
+This also tells you how long it takes. The primary has renewed the lock at most 10 seconds before it dies, so it takes between 20 and 30 seconds until the lock expires. The election, the promotion and the new connections need a few more. With a lock of 10 seconds the shop would open sooner, but then ten seconds of network trouble are enough for a takeover that nobody needed.
 
-## Common misconceptions
+Two terms help in such decisions. The **recovery time objective** says how long the shop may be closed, the **recovery point objective** how much confirmed work may be lost. They are independent. Patroni improves the first and does nothing for the second, since order 105 is just as lost when a program does the promoting.
 
-| Claim | Correct interpretation |
-|---|---|
-| "We have a standby, therefore no data can be lost. " | Async replication can leave an acknowledged-write loss window |
-| "Synchronous means the standby query sees the write. " | Only if acknowledgement waits through replay, such as `remote_apply` |
-| "A replication slot means the standby is current. " | It manages WAL retention; replay position is separate |
-| "`wal_keep_size` is replaced by `max_wal_size`. " | They control different things |
-| "Clock drift breaks basic streaming replication. " | WAL positions drive basic streaming; clocks matter for specific time-based behavior and operations |
-| "`hot_standby_feedback` prevents primary bloat. " | It can prevent standby cleanup conflicts by allowing more primary bloat |
-| "Promotion solves failover. " | Promotion is only one step; fencing and routing are also required |
-| "Old primary must always be wiped. " | A new base backup may be needed, but `pg_rewind` can often rejoin a diverged former primary |
-| "Replication is backup. " | Logical mistakes replicate too |
-| "More standbys increase write throughput. " | They mainly add redundancy/read capacity in a single-primary design |
+## The same in MySQL
 
-## Final mental model
+MySQL calls the two servers source and replica. It numbers its transactions instead of measuring bytes: each gets a **GTID**, made of the identity of the server and a running number. A replica then does not need a position. It says which transactions it has, and gets the others. We start a second, empty server and connect it:
 
-Do not memorize primary–standby replication as:
-
-```text
-Primary copies database to standby.
+<!-- run: mysql varies: /[0-9a-f-]{36}/ -->
+```sql
+CREATE USER repl IDENTIFIED BY 'secret';
+GRANT REPLICATION SLAVE ON *.* TO repl;
+INSERT INTO orders VALUES (104, 1, '2026-03-14', 'open');
 ```
 
-Use this model:
-
-```text
-APPLICATION WRITE
-       |
-       v
-     PRIMARY
-       |
-       v
-generate WAL
-       |
-       v
-local durability
-       |
-       +-----------------------------+
-       |                             |
-       | streaming                   |
-       v                             |
-    STANDBY                          |
-       |                             |
-     receive                         |
-       |                             |
-      write                          |
-       |                             |
-      flush                          |
-       |                             |
-     replay                          |
-       |                             |
-       v                             |
-read-visible state                   |
-                                     |
-          <--- commit policy decides
-               where SUCCESS occurs
+```console
+$ python -m mysql_servers 1
+server 2 runs on 127.0.0.2
+$ mysql -u root -h 127.0.0.2 -e "
+>     CHANGE REPLICATION SOURCE TO SOURCE_HOST = '127.0.0.1', SOURCE_USER = 'repl', SOURCE_PASSWORD = 'secret',
+>         GET_SOURCE_PUBLIC_KEY = 1, SOURCE_AUTO_POSITION = 1;
+>     SET GLOBAL super_read_only = ON; START REPLICA"
+$ have=$(mysql -u root -N -e "SELECT @@global.gtid_executed"); echo $have
+> mysql -u root -h 127.0.0.2 -t -e "SELECT WAIT_FOR_EXECUTED_GTID_SET('$have', 5) AS timed_out; SELECT * FROM shop.orders WHERE order_id > 102"
+765768e5-0376-11f2-92ce-2ad1998df420:1-12
++-----------+
+| timed_out |
++-----------+
+|         0 |
++-----------+
++----------+-------------+------------+-----------+
+| order_id | customer_id | order_date | status    |
++----------+-------------+------------+-----------+
+|      103 |           2 | 2025-01-12 | completed |
+|      104 |           1 | 2026-03-14 | open      |
++----------+-------------+------------+-----------+
 ```
 
-Then ask five questions.
+The replica was empty and has fetched every transaction since the first. That works because the binary log of this young server is complete. For an old one you begin with a dump or a clone, which brings along the list of the transactions that it contains. A MySQL replica is an ordinary server that would take changes from anybody, so `super_read_only` is not a decoration. Forget it, and someone will write there.
 
-### Where does `COMMIT SUCCESS` occur?
+After an accident the numbers say exactly what is missing. We stop the replica, add an order at the source, and subtract:
 
-```text
-after primary only?
-
-after standby write?
-
-after standby flush?
-
-after standby replay?
+```console
+$ mysql -u root -h 127.0.0.2 -e "STOP REPLICA"
+$ mysql -u root shop -e "INSERT INTO orders VALUES (105, 1, '2026-03-14', 'open')"
+$ all=$(mysql -u root -N -e "SELECT @@global.gtid_executed")
+> mysql -u root -h 127.0.0.2 -t -e "SELECT GTID_SUBTRACT('$all', @@global.gtid_executed) AS missing"
++-----------------------------------------+
+| missing                                 |
++-----------------------------------------+
+| 765768e5-0376-11f2-92ce-2ad1998df420:13 |
++-----------------------------------------+
+$ python -m mysql_servers stop 2
 ```
 
-### Where are reads served?
+One transaction, and its number. `mysqlbinlog` prints what is in it, if the disk of the old source can still be read.
 
-```text
-primary?
+## Questions
 
-standby?
+<details>
+<summary>1. The monitoring shows a standby with state "streaming" and 0 bytes of lag. What else would you check before you rely on it for Saturday?</summary>
 
-both?
-```
+Whether it can really take over. Are its settings and its hardware good enough for the full load? Does `pg_hba.conf` on it let the applications in? Does it have a password file with which the old primary could follow it later? Do the programs find it, and is a second standby there, so that the shop is not without a copy after the takeover? The only convincing check is a planned change of roles.
 
-### How stale may standby reads be?
+</details>
 
-```text
-milliseconds?
+<details>
+<summary>2. A shop writes 6 GB of log per hour, and the disk of the primary has 300 GB free. Somebody takes the standby away on Friday at 18:00 and forgets its slot. When does the shop stop, and what do you set <code>max_slot_wal_keep_size</code> to?</summary>
 
-seconds?
+After $300/6=50$ hours, on Sunday at 20:00, when nobody is looking. A limit of about 200 GB leaves room for other needs of the disk and still lets a standby return after 33 hours. An alarm at 50 GB comes after eight hours, early enough to do something about it.
 
-not stale at all?
-```
+</details>
 
-### What happens when the primary disappears?
+<details>
+<summary>3. Why is it not enough that the new primary knows that it is the only one?</summary>
 
-```text
-who detects it?
+Because the danger comes from the other side. The old primary does not know that it has been replaced, and the programs that still reach it get their orders confirmed. Something has to act on the old server or on the way to it: its power, its network, or a lock that it must renew in order to go on.
 
-who chooses the new primary?
+</details>
 
-who fences the old one?
+<details>
+<summary>4. A second standby gets its log from the first one instead of the primary, to save traffic. What happens to it when the first standby is promoted, and what when the first standby dies?</summary>
 
-who redirects clients?
-```
+If the first is promoted, the second follows it onto the new timeline, because `recovery_target_timeline` is `latest` by default. If the first dies, the second hears nothing any more, although the primary is alive. It has to be told a new address in `primary_conninfo`, and its slot must exist there. In a chain every link can break. Also, the primary does not see the second standby at all, neither in `pg_stat_replication` nor for synchronous replication.
 
-### How do we recover historical data?
-
-```text
-standby?
-No.
-
-backup + WAL archive + PITR.
-```
-
-If those questions have clear answers, the replication architecture is understandable.
-
-If the only documentation says:
-
-```text
-"we have two replicas"
-```
-
-you still know very little about its actual availability and durability guarantees.
-
-## References
-
-The source notes provide the original primary/standby architecture, PostgreSQL streaming-replication example, base-backup setup, replication-status check, manual promotion, replication-slot discussion, and HA tuning suggestions.
-
-Current PostgreSQL high-availability documentation describes physical WAL streaming, hot standbys, synchronous replication, cascading replication, standby setup, and the distinction between synchronous write/flush/apply acknowledgement.
-
-Current `pg_basebackup` documentation describes base backups for standby initialization and `-R`/`--write-recovery-conf`, which creates `standby. signal` and writes connection information to `postgresql. auto. conf`.
-
-Current PostgreSQL monitoring documentation distinguishes `sent_lsn`, `write_lsn`, `flush_lsn`, and `replay_lsn`, allowing receive/durability lag to be distinguished from replay lag.
-
-PostgreSQL's replication-slot documentation describes `restart_lsn` as the oldest WAL still potentially required by the consumer and documents the risk/limits associated with retained WAL.
-
-PostgreSQL's failover and `pg_rewind` documentation describes the need to prevent the old primary from continuing as a writer and explains how a diverged former primary can often be rewound and reused as a standby after failover.
+</details>

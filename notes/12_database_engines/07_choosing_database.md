@@ -1,702 +1,186 @@
 # Choosing a Database
 
-Choosing the right database can significantly influence your project’s reliability, performance, cost, and ability to scale. A good database choice is not only about picking a popular engine; it is about matching the database to your data shape, query patterns, consistency needs, latency requirements, operational capacity, and long-term growth.
+Four people sit in the office of the bookshop and argue. One wants MongoDB, "because it scales". One has read how a film service uses Cassandra. One always takes PostgreSQL. The fourth has a table on a slide in which every database has stars for *speed*, *flexibility* and *reliability*. After an hour somebody asks how many orders the shop has per day. Nobody knows.
 
-A practical way to start is to ask:
+This note begins with that question. Most candidates drop out as soon as there are a few numbers on the table, and the numbers can be had in ten minutes. What kinds of databases there are is explained in [Types of Databases](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/02_types_of_databases.md). Here we decide.
 
-* What shape is the data?
-* How will the data be queried?
-* How much data will be stored?
-* How fast do reads and writes need to be?
-* Do you need strong consistency, or is eventual consistency acceptable?
-* How much downtime or data loss can the system tolerate?
-* Who will operate and maintain the database?
+## How much is it, really?
 
-A useful rule of thumb:
+The shop has three years of orders. We ask them:
 
-**Choose the database model based on the shape of your data and access pattern first. Choose the specific database engine later.**
+<!-- run: postgres big -->
+```sql
+SELECT date_part('year', order_date) AS year, count(*) AS orders
+FROM orders GROUP BY year ORDER BY year;
 
-## Data Models
+SELECT order_date AS busiest_day, count(*) AS orders
+FROM orders GROUP BY order_date ORDER BY orders DESC LIMIT 1;
 
-Different database models are optimized for different types of data and workloads. Most systems do not use only one database forever. It is common to start with one primary database and introduce specialized systems later for caching, search, analytics, or time-series workloads.
+SELECT round(sum(quantity * unit_price_cents) / 100.0 / count(DISTINCT order_id)) AS dollars_per_order
+FROM order_items;
 
-### Relational Databases / Row-Store SQL
-
-Relational databases store data in tables with rows and columns. They usually enforce a fixed schema and support strong consistency, transactions, constraints, joins, and relational integrity.
-
-They are often the safest default choice for business applications because they are mature, well understood, and flexible enough for many use cases.
-
-**Best for:** structured data, transactions, financial records, inventory, orders, user accounts, permissions, and applications where correctness matters.
-
-| Best for                                                  | Typical engines                       | Key traits                                                     |
-| --------------------------------------------------------- | ------------------------------------- | -------------------------------------------------------------- |
-| Financial ledgers, inventory, order processing, SaaS apps | PostgreSQL, MySQL, SQL Server, Oracle | ACID transactions, joins, indexes, constraints, mature tooling |
-
-Example:
-
+SELECT pg_size_pretty(pg_database_size('shop')) AS size,
+       pg_database_size('shop') / (SELECT count(*) FROM orders) AS bytes_per_order;
+```
 ```text
-+----+----------+----------+
-| id | customer | balance  |
-+----+----------+----------+
-|  1 | Omar     | 1250.00  |
-|  2 | Layla    |   93.70  |
-+----+----------+----------+
+ year | orders
+------+--------
+ 2023 | 263588
+ 2024 | 334222
+ 2025 | 402190
+(3 rows)
+
+ busiest_day | orders
+-------------+--------
+ 2025-12-16  |   2067
+(1 row)
+
+ dollars_per_order
+-------------------
+                92
+(1 row)
+
+  size  | bytes_per_order
+--------+-----------------
+ 217 MB |             227
+(1 row)
 ```
 
-Use relational databases when your data has clear relationships and you need reliable updates, joins, and transactional correctness.
+On the busiest day of three years, 2,067 people have ordered something. Suppose a tenth of them came in the busiest hour. Then the database had to write
 
-Avoid forcing everything into relational tables when the data is deeply nested, rapidly changing, or mostly accessed as whole documents.
+$$
+\frac{2{,}067\cdot 0.1}{3{,}600\ \text{s}}=0.06
+$$
 
-### Document and Key-Value Databases
+orders per second, one every 17 seconds. Each order is preceded by, say, a hundred page views, which makes 6 reads per second. And everything the shop has ever sold takes 217 MB. It fits into the memory of a telephone.
 
-Document databases store semi-structured records, usually as JSON-like documents. Key-value databases store values under unique keys and are optimized for simple lookups.
+On an ordinary SSD, PostgreSQL confirms [3,914 orders per second](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/05_durability.md#what-the-waiting-costs) from one connection and 20,847 from 64. So the shop uses one part in sixty thousand of what the simplest of all solutions can do. "Because it scales" was not an argument. It was an answer to a question that nobody had.
 
-These systems are useful when the schema changes frequently or when the application usually reads and writes entire objects rather than joining many tables.
+## How long will that last?
 
-**Best for:** user profiles, content feeds, product catalogs, configuration, shopping carts, sessions, and high-scale applications with simple access patterns.
+But the shop is growing! It is, by 20 to 27% per year, as the first table says. If the load is $r$ today and grows by the factor $g$ every year, it reaches the limit $L$ after
 
-| Best for                                                  | Typical engines                         | Key traits                                                                                    |
-| --------------------------------------------------------- | --------------------------------------- | --------------------------------------------------------------------------------------------- |
-| User profiles, catalogs, content feeds, session-like data | MongoDB, DynamoDB, Couchbase, Firestore | Flexible schema, horizontal scaling, document access, tunable consistency depending on engine |
+$$
+n=\frac{\ln(L/r)}{\ln g}
+$$
 
-Example:
+years. With $r=0.06$, $L=3{,}914$ and $g=1.25$ this is $\ln(65{,}000)/\ln(1.25)=50$ years. If the shop doubles every year, it is 16. If it becomes ten times as large every year, which has happened to a few companies, it is still almost five.
 
-```json
-{
-  "user": "Omar",
-  "posts": [
-    { "id": 1, "text": "Hello" },
-    { "id": 2, "text": "World" }
-  ]
-}
+![The number of orders per second in the busiest hour over the years, on a logarithmic axis, for growth by 25%, by 100% and by 900% per year, with the limits of one and of 64 connections. The three lines reach the first limit after 50, 16 and 5 years](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/12_database_engines/07_choosing_database_growth.svg)
+
+Two things can spoil this calculation, and both can be counted as well. The first is a different kind of data. If the website stores every page view, it is not one row per order but a hundred, and if a warehouse sends a temperature every second from 500 shelves, that is 500 rows per second and 16 billion per year. Such data deserve a calculation of their own. The second is a single row that everybody wants. The stock of a bestseller allows only [as many sales](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/14_distributed_sql.md#one-book-fifteen-times-a-second) as commits fit one after another, however large the cluster is. How to make a forecast that one can rely on is shown in [Capacity Planning](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/03_capacity_planning.md).
+
+## Three questions, five engines
+
+The load does not decide, then. What about the kind of work? The program [`same_questions.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/12_database_engines/same_questions.py) gives five engines the same million orders and asks each of them for three things: one order by its number (*lookup*), one new order that is safe on the disk (*commit*), and the sales of each book over all 1.8 million order lines (*report*). For the report it shows the best of many tries, because other work on the computer can only add time. In this order:
+
+<!-- run: sqlite big varies: number -->
+```console
+$ python -m same_questions
+SQLite           23 µs     1264 µs     996 ms
 ```
 
-Use document databases when your data is naturally object-shaped and usually accessed as a whole document.
-
-Use key-value databases when your access pattern is mostly:
-
-```text
-get value by key
-put value by key
-delete value by key
+<!-- run: postgres big varies: number -->
+```console
+$ python -m same_questions
+PostgreSQL      144 µs      391 µs      72 ms
 ```
 
-Be careful when your workload needs many joins, complex ad-hoc queries, or multi-record transactions. Some NoSQL systems support these features, but they are usually not their strongest area.
-
-### Time-Series Databases
-
-Time-series databases are optimized for data points indexed by time. They are designed for high write rates, compression, retention policies, rollups, and time-window queries.
-
-**Best for:** metrics, logs, IoT telemetry, sensor readings, monitoring data, market ticks, and event streams.
-
-| Best for                                                  | Typical engines                                      | Key traits                                                                             |
-| --------------------------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| Server metrics, IoT telemetry, market data, observability | TimescaleDB, InfluxDB, Amazon Timestream, Prometheus | High ingest rate, timestamp indexing, retention policies, downsampling, window queries |
-
-Example:
-
-```text
-value
-20 ┤                              *
-18 ┤                         *
-16 ┤                    *
-14 ┤               *
-12 ┤          *
-10 ┤     *
- 8 ┤ *
- 0 ┼────────────────────────── time
+<!-- run: mysql big varies: number -->
+```console
+$ python -m same_questions
+MySQL           372 µs     6344 µs    3471 ms
 ```
 
-Use a time-series database when most queries ask questions like:
-
-* What happened in the last 5 minutes?
-* What was the average CPU usage per hour?
-* Which devices reported abnormal values yesterday?
-* How has this metric changed over time?
-
-A normal relational database can handle small or moderate time-series workloads, especially with good indexing and partitioning. Dedicated time-series systems become more valuable when ingest volume, retention, and aggregation needs grow.
-
-### Graph Databases
-
-Graph databases represent data as nodes and edges. They are optimized for traversing relationships, finding paths, and querying highly connected data.
-
-**Best for:** social networks, fraud detection, recommendation systems, identity graphs, dependency graphs, and permission relationships.
-
-| Best for                                                          | Typical engines                 | Key traits                                                  |
-| ----------------------------------------------------------------- | ------------------------------- | ----------------------------------------------------------- |
-| Social graphs, fraud rings, recommendations, network dependencies | Neo4j, Amazon Neptune, ArangoDB | Fast relationship traversal, path finding, pattern matching |
-
-Example:
-
-```text
-(Omar)──knows──(Layla)
-  │              │
-knows          knows
-  │              │
-  ▼              ▼
-(Zayn)       (Noura)
+<!-- run: clickhouse big varies: number -->
+```console
+$ python -m same_questions
+ClickHouse     3257 µs    61405 µs      19 ms
 ```
 
-Use a graph database when the relationships between entities are as important as the entities themselves.
-
-A relational database can model graphs using tables, but deep relationship traversal can become slow or complicated as the number of hops increases.
-
-### In-Memory Databases and Caches
-
-In-memory systems keep data in RAM to provide very low-latency access. They are often used as a cache in front of a primary database, but some can also be used as primary data stores for specific workloads.
-
-**Best for:** session state, leaderboards, counters, rate limiting, temporary data, queues, and frequently accessed hot data.
-
-| Best for                                                          | Typical engines  | Key traits                                                                                      |
-| ----------------------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------- |
-| Session state, leaderboard counters, low-latency lookups, caching | Redis, Memcached | Very low latency, TTL support, simple data structures, optional persistence depending on engine |
-
-Example:
-
-```text
-Client → Cache → Primary DB
-          │
-          └── TTL: 60 seconds
+<!-- run: redis varies: number -->
+```console
+$ python -m same_questions
+Redis            77 µs      447 µs          -
 ```
 
-Use caching when the same data is read frequently and does not need to be recomputed or refetched every time.
+These are times on one busy computer, from one Python program, with the default settings. If you repeat it, some will be twice as high or half as high, so do not read a ranking into them. Look at the powers of ten.
 
-Be careful with cache invalidation. A cache can improve performance, but it also introduces consistency questions:
+![The fifteen numbers as a table with colors, dark for slow. In the column for the lookup only ClickHouse stands out, for the commit again ClickHouse, for the report SQLite and MySQL, and Redis has no report at all](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/12_database_engines/07_choosing_database_answers.svg)
 
-* When should cached data expire?
-* What happens if the cache is stale?
-* What happens if the cache is unavailable?
-* Is the cache a performance layer or a source of truth?
+Finding one order takes less than half a millisecond in all four that are made for it. A customer whose page takes 100 ms to travel to him will never notice which one it was. Redis, the fastest of the servers, saves about as much time as sound needs for a few centimeters.
 
-## Scalability
+The large differences are at the ends. ClickHouse is the best at the report and the worst at single orders, because there [every INSERT is a folder](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/13_clickhouse.md#each-insert-is-a-folder). For the report PostgreSQL is not far behind, since 1.8 million lines are not many. The distance [grows with the table](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/13_clickhouse.md#when-does-it-pay). Redis cannot answer the report at all. It knows a million keys with a text behind each, and the adding up would be the task of your program. SQLite is quick at the lookup because [nobody has to be asked](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/01_sqlite.md#nobody-to-talk-to), but only one can write at a time.
 
-Scalability is about how your database handles growth in users, traffic, data volume, and query complexity.
+So the engine matters where it is built for the opposite of what you do. In between it hardly matters, and other questions decide.
 
-There are two broad approaches:
+## The questions that do decide
 
-* **Vertical scaling:** make one machine bigger.
-* **Horizontal scaling:** add more machines.
+*What must change together?* In the shop an order, its lines and the stock are one matter. If the stock goes down and the order is missing, somebody has to search for the difference by hand. That calls for [transactions](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/01_transactions_intro.md) over several tables, and for rules that the database enforces itself. All relational databases have them. Documents have them [for a single document](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/04_mongodb.md) without further effort, key-value and wide-column stores mostly for a single key.
 
-Most systems start with vertical scaling because it is simpler. Horizontal scaling becomes necessary when one machine is no longer enough or when availability and geographic distribution become important.
+*Do you know the questions in advance?* Cassandra wants [one table for each question](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/07_wide_column_modeling.md), and a new question means a new table and filling it. If the owner asks every Monday for something that he has never asked before, he needs SQL and joins. If ten questions are known and will still be the same in five years, the other way can be right.
 
-### Scale-Up / Vertical Scaling
+*How much may be lost, and how long may the shop be closed?* Here two numbers are to be named, and by the owner, not by the technician. With one backup per night, a fire costs up to a day of orders. On an average day that is $912\cdot 92=84{,}000$ dollars, on the busiest one 190,000. If he does not want that, a [log archive](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/01_backup_and_recovery_strategies.md) reduces it to minutes and a [synchronous standby](https://github.com/djeada/Databases-Notes/blob/main/notes/09_database_replication/04_synchronous_vs_asynchronous_replication.md) to nothing. All of them exist for each of the established databases. So this question decides less about the product than about the second server.
 
-Vertical scaling increases the resources of a single database node by adding more CPU, RAM, storage, or IOPS.
+*Where are the people who write?* If all sit in one program on one device, SQLite is enough. If they are in one region, so is one server. If they are on two continents and all need the same rows, each commit costs [a journey of 70 ms](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/14_distributed_sql.md#what-light-allows) that nobody can buy off.
 
-| Best for                                               | How it scales                                     | Trade-offs                                                          |
-| ------------------------------------------------------ | ------------------------------------------------- | ------------------------------------------------------------------- |
-| MVPs, small-to-medium applications, early OLTP systems | Add more CPU, RAM, storage, or IOPS to one server | Simple to operate, but has hardware limits and can become expensive |
+*Who gets up at night?* Somebody will have to restore a backup, install an update and find out why everything is slow. A database that three people in the team know well is better than one that suits the task a bit better and that nobody knows. If nobody wants to do this work, it can be [rented](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/06_aws_services.md), and then the list of what the provider offers is the list of candidates.
 
-Example:
+*What does it cost to leave again?* Ordinary SQL can be taken from one relational database to another with some work. The query language of a single vendor cannot. The license belongs here too. Some products have changed theirs, such as [Elasticsearch](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/12_elasticsearch_and_opensearch.md).
 
-```text
-+------------+
-| 4 vCPU     |
-| 8 GB RAM   |
-+------------+
-      │ upgrade
-      ▼
-+------------+
-| 32 vCPU    |
-| 256 GB RAM |
-+------------+
-```
+And what about the pictures of the book covers? They belong in no database of this list. A cover of 200 kB is as large as 900 orders. Files go into an object store, and the database keeps the address.
 
-Vertical scaling is often the best first step because it avoids distributed-system complexity. However, it eventually reaches a limit.
+## When a second one is needed
 
-### Read Replication
+Each further database is a copy that lags behind, has a backup of its own and can fail on its own. What that costs, and what the first one can do instead, is calculated in [Operating NoSQL](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/10_operating_nosql_and_polyglot_persistence.md#do-you-need-a-second-database). So do not start with it. Write down now which number would make you do it:
 
-Read replication creates one or more copies of the primary database. The primary handles writes, while replicas handle read queries.
+| if you measure this | look at |
+|---|---|
+| the same rows are read thousands of times per second and may be some seconds old | [Redis](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/10_redis.md) as a cache |
+| reports read gigabytes, and people wait for them | [ClickHouse](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/13_clickhouse.md) |
+| customers search and do not find, although the book is there | [OpenSearch](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/12_elasticsearch_and_opensearch.md) |
+| questions follow relations over four or more steps | [Neo4j](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/05_neo4j.md) |
+| more is written than the largest server can take, always by known keys | [Cassandra](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/11_cassandra.md) |
+| the same, but with transactions, or a region may fail without a pause | [distributed SQL](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/14_distributed_sql.md) |
 
-| Best for                                                             | How it scales                 | Trade-offs                                                                   |
-| -------------------------------------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------- |
-| Read-heavy applications, dashboards, reporting, APIs with many reads | Send read traffic to replicas | The primary can still bottleneck writes; replicas may lag behind the primary |
+## On one page
 
-Example:
+The meeting ends with a page that everybody can read again in two years:
 
-```text
-Clients
-  │
-  ├─► Replica 1  SELECT
-  ├─► Replica 2  SELECT
-  └─► Primary    READ / WRITE
-```
+> We take PostgreSQL on one server, with a standby in another building.
+> In the busiest hour we write 0.06 orders per second, and one server can do 3,900.
+> The data have 217 MB and grow by about 90 MB per year.
+> An order, its lines and the stock have to change together.
+> We may lose no confirmed order and be closed for 15 minutes.
+> Three of us know PostgreSQL. MySQL would have done as well, but only one knows it.
+> We look at this again when we write 100 orders per second in the busiest hour, when a report takes longer than 10 seconds, or when the data in daily use no longer fit into the memory.
 
-Read replicas help when reads dominate writes. They do not automatically solve write scalability.
+The last sentence is the most useful one. It says under which circumstances the decision is wrong, and it can be watched by a machine. And note what the page does not contain: a word like *scalable*.
 
-Be careful when your application reads immediately after writing. If it reads from a lagging replica, it may not see the latest data.
+For another shop the page would look different. An app that has to work on a hiking trail without a network takes [SQLite](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/01_sqlite.md). A company in which everything runs on [SQL Server](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/09_sql_server.md) stays with it. A network of weather stations with 50,000 measurements per second begins somewhere else. But they all begin with the same ten minutes.
 
-### Sharding / Partitioning
+## Questions
 
-Sharding splits data across multiple nodes. Each shard stores only part of the data, usually based on a shard key such as `user_id`, `tenant_id`, or a hash of a key.
+<details>
+<summary>1. A start-up expects a million users. Each opens the app five times a day, which causes 20 reads and 2 writes each time. The busiest hour has a tenth of the day. Does one server suffice?</summary>
 
-| Best for                                                   | How it scales                                         | Trade-offs                                             |
-| ---------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------ |
-| Very large datasets, high-write systems, multi-tenant SaaS | Split data by key range, tenant, or hash across nodes | Cross-shard joins and transactions become more complex |
+There are 5 million visits per day, 500,000 in the busiest hour, 139 per second. That makes 2,780 reads and 278 writes per second. Yes, one ordinary server can do that, if the queries have indexes and the data in use fit into its memory. And the million users have to come first.
+</details>
 
-Example:
+<details>
+<summary>2. Someone objects that a test on one computer says nothing about production. What is it good for then?</summary>
 
-```text
-Shard key = user_id % 3
+It cannot say whether PostgreSQL will need 0.1 or 0.3 ms on your server. It can show differences of a hundred times and more, which come from the design and are found on any computer: a column store is slow at single orders everywhere. It also gives an upper limit to compare the need with. If the two are close together, a real [load test](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/11_benchmarking_load_testing_and_capacity.md) with your own queries is necessary. Here they are 65,000 times apart.
+</details>
 
-┌────────────┬────────────┬────────────┐
-│ Shard 0    │ Shard 1    │ Shard 2    │
-│ users 0,3  │ users 1,4  │ users 2,5  │
-└────────────┴────────────┴────────────┘
-```
+<details>
+<summary>3. The product data of the shop have very different attributes: books have pages, games have an age, calendars have a year. Is this a reason for a document database?</summary>
 
-The shard key is one of the most important design decisions. A poor shard key can create hot shards, uneven data distribution, or difficult queries.
+Not by itself. The common part, number, title, price and stock, remains in columns, and the rest fits into one column of the type `jsonb` in PostgreSQL or `JSON` in MySQL, which can be searched and indexed. A document database becomes interesting if nearly everything is like that and if a product is always read and written as a whole.
+</details>
 
-Good shard keys usually have:
+<details>
+<summary>4. A team has chosen a distributed database "to be on the safe side for later". What does this cost it today?</summary>
 
-* high cardinality,
-* even distribution,
-* alignment with common query patterns,
-* low risk of one shard receiving most of the traffic.
-
-### Geo-Distributed / Active-Active
-
-Geo-distributed systems place database nodes in multiple regions. Active-active systems allow writes in more than one region.
-
-| Best for                                                              | How it scales                          | Trade-offs                                                                                      |
-| --------------------------------------------------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Global applications, low-latency regional access, disaster resilience | Users read and write to nearby regions | Higher complexity, higher cost, consistency trade-offs, conflict handling or consensus overhead |
-
-Example:
-
-```text
-╭── us-east ──╮        ╭── eu-west ──╮
-│  RW node    │◀──────▶│  RW node    │
-╰─────────────╯        ╰─────────────╯
-```
-
-There are two broad types of active-active systems:
-
-1. **Strongly consistent active-active** Uses consensus or global transaction coordination. This reduces conflict risk but increases write latency.
-2. **Eventually consistent active-active** Allows local writes and resolves conflicts later. This improves local latency but requires careful conflict-resolution rules.
-
-Use active-active only when the business requirement justifies the operational complexity.
-
-### Serverless / Elastic Autoscaling
-
-Serverless and elastic database platforms automatically adjust capacity based on demand. They can be useful for unpredictable or spiky workloads.
-
-| Best for                                              | How it scales                            | Trade-offs                                                                |
-| ----------------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------- |
-| Spiky traffic, unpredictable workloads, low-ops teams | Capacity grows and shrinks automatically | Possible cold starts, pricing surprises, operational limits, less control |
-
-Example:
-
-```text
-Load
-  │
-  ├── low traffic  ──► small capacity
-  └── burst        ──► increased capacity
-```
-
-Serverless databases can reduce operational burden, but they are not automatically cheaper. They are often cost-effective for variable workloads, but steady high traffic may be cheaper on provisioned capacity.
-
-### Dedicated Cache Layer
-
-A cache layer stores frequently accessed data in memory to reduce pressure on the primary database.
-
-| Best for                                            | How it scales                               | Trade-offs                                                                |
-| --------------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------- |
-| Hot reads, sessions, rate limits, expensive queries | Offload repeated reads to an in-memory tier | Extra system to operate; stale data and eviction strategy must be handled |
-
-Example:
-
-```text
-Client → Redis Cluster → Primary DB
-          fast path       source of truth
-```
-
-Caching is usually most effective when:
-
-* data is read much more often than written,
-* slightly stale data is acceptable,
-* the same values are requested repeatedly,
-* database queries are expensive.
-
-Avoid using caching to hide a poor data model too early. First make sure your queries, indexes, and schema are reasonable.
-
-### Availability and Reliability
-
-Availability is about keeping the database accessible. Reliability is about keeping the data correct and recoverable.
-
-A highly available database strategy usually combines:
-
-* replication,
-* failover,
-* backups,
-* point-in-time recovery,
-* monitoring,
-* disaster recovery testing,
-* clear recovery objectives.
-
-Two important terms:
-
-* **RTO — Recovery Time Objective:** how long the system can be down.
-* **RPO — Recovery Point Objective:** how much data loss is acceptable.
-
-Example:
-
-```text
-RTO = 15 minutes
-RPO = 1 minute
-```
-
-This means the system should recover within 15 minutes and lose no more than 1 minute of data.
-
-A useful principle:
-
-**Resilience is an architecture decision, not a lucky outcome. Choose a pattern that matches your SLA, risk tolerance, and budget.**
-
-### Single Node + Local Backup
-
-This is the simplest setup: one database node and periodic backups.
-
-| Best for                                                    | How it protects                            | Trade-offs                                                    |
-| ----------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------- |
-| Development, prototypes, demos, non-critical internal tools | Periodic backup of database files or dumps | Downtime during failure; possible data loss since last backup |
-
-Example:
-
-```text
-App ──► DB ──► local backup
-```
-
-This is not enough for important production systems because the database server remains a single point of failure.
-
-### Synchronous Failover
-
-Synchronous replication writes data to a replica before confirming the transaction. This reduces data loss risk because the replica has the latest committed writes.
-
-| Best for                                 | How it protects                                                  | Trade-offs                                                                                      |
-| ---------------------------------------- | ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| Production systems needing low data loss | Primary writes synchronously to standby; standby can be promoted | Higher write latency; if both nodes are in the same zone, zone failure can still take both down |
-
-Example:
-
-```text
-Primary ──sync──► Standby
-   │
-   └── write acknowledged after replica confirms
-```
-
-For stronger availability, synchronous failover is usually more useful when the standby is in a different availability zone, not the same rack or same failure domain.
-
-### Cross-Zone Asynchronous Replication
-
-Asynchronous replication sends changes to another node after the primary commits. This improves availability and geographic fault tolerance, but the replica may lag behind.
-
-| Best for                         | How it protects                      | Trade-offs                                                                                  |
-| -------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------- |
-| Standard web and mobile backends | Replica in another availability zone | Possible data loss during failover; replica lag; split-brain risk if failover is mishandled |
-
-Example:
-
-```text
-AZ-A Primary ──async──► AZ-B Standby
-```
-
-This is a common and cost-effective production pattern. It improves resilience but does not guarantee zero data loss.
-
-### Multi-Region Active-Passive / Warm Standby
-
-In this pattern, one region serves production traffic while another region stays ready as a standby. Data is continuously replicated to the standby region.
-
-| Best for                                                  | How it protects                                                           | Trade-offs                                                                                                         |
-| --------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Disaster recovery, compliance, regional outage protection | Logs or changes are shipped to another region; failover redirects traffic | More expensive than single-region; failover must be tested; some data loss may occur depending on replication mode |
-
-Example:
-
-```text
-Primary Region ──logs / replication──► Standby Region
-```
-
-Warm standby is often a practical compromise between cost and resilience. It is less complex than active-active but still protects against major regional outages.
-
-### Multi-Region Active-Active
-
-Active-active systems allow multiple regions to accept traffic at the same time. This can improve global latency and availability, but it is significantly more complex.
-
-| Best for                                                             | How it protects                         | Trade-offs                                                                          |
-| -------------------------------------------------------------------- | --------------------------------------- | ----------------------------------------------------------------------------------- |
-| Global 24/7 products, low-latency regional writes, high availability | Multiple regions serve reads and writes | Higher cost, more complex operations, consistency or conflict-resolution challenges |
-
-Example:
-
-```text
-╭── us-east ──╮  ◀──sync/consensus──▶   ╭── eu-west ──╮
-│  RW node    │                         │  RW node    │
-╰─────────────╯                         ╰─────────────╯
-```
-
-Use active-active only when you truly need it. Many applications can meet their requirements with active-passive disaster recovery, read replicas, or regional caching.
-
-### Immutable Backups + Point-in-Time Restore
-
-Backups protect against data loss, corruption, ransomware, accidental deletion, and bad deployments.
-
-Point-in-time restore allows you to restore the database to a specific moment before an error occurred.
-
-| Best for                                                       | How it protects                                  | Trade-offs                                                  |
-| -------------------------------------------------------------- | ------------------------------------------------ | ----------------------------------------------------------- |
-| Operator error, ransomware, accidental deletes, bad migrations | Immutable snapshots plus transaction logs or WAL | Does not provide live high availability; restore takes time |
-
-Example:
-
-```text
-DB snapshots ──► Object storage
-DB logs      ──► Point-in-time restore
-```
-
-Backups should be tested regularly. An untested backup is only a hope, not a recovery plan.
-
-### Observability and Chaos Testing
-
-Observability helps you detect problems before users notice them. Chaos testing verifies whether the system behaves correctly under failure.
-
-| Best for                                                | How it protects                                           | Trade-offs                                             |
-| ------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------ |
-| Systems with SLOs, audits, production reliability goals | Metrics, logs, traces, alerts, controlled fault injection | Requires tooling, discipline, and operational maturity |
-
-Important database signals include:
-
-* query latency,
-* error rate,
-* replication lag,
-* disk usage,
-* CPU and memory saturation,
-* connection count,
-* slow queries,
-* lock waits,
-* backup success,
-* failover success.
-
-Example:
-
-```text
-Fault injection → Monitoring → Alert → Runbook → Recovery
-```
-
-Reliability is not only about database features. It also depends on the application, deployment process, network, backups, monitoring, and team response.
-
-## Decision-Making Trees
-
-Use these trees as a starting point, not as strict rules. Real systems often combine multiple database types.
-
-For example:
-
-```text
-PostgreSQL for core transactions
-Redis for caching
-OpenSearch for search
-S3 for files
-ClickHouse or BigQuery for analytics
-```
-
-Start with the simplest system that meets your needs, then add specialized components when the workload proves they are necessary.
-
-## First Question: What Shape Is the Data?
-
-```text
-                       ┌────────────────────────────────────────┐
-                       │   What does your application store?    │
-                       └────────────────────────────────────────┘
-                                       │
-                ┌──────────────────────┼─────────────────────────┐
-                ▼                      ▼                         ▼
-      Fixed tables and          JSON, XML, documents,       Files, images,
-      relationships?            flexible fields, keys?      videos, logs, blobs?
-                │                      │                         │
-                ▼                      ▼                         ▼
-        ┌──────────────┐       ┌──────────────────┐      ┌─────────────────┐
-        │  STRUCTURED  │       │ SEMI-STRUCTURED  │      │  UNSTRUCTURED   │
-        └──────────────┘       └──────────────────┘      └─────────────────┘
-```
-
-Use this as a guideline:
-
-* Choose structured when the data fits cleanly into tables and relationships.
-* Choose semi-structured when records have flexible or evolving fields.
-* Choose unstructured when the main data is files, media, large objects, or raw streams.
-
-Do not overreact to small schema variation. A relational database can still handle some flexible fields through JSON columns. But if flexible nested objects are the core of your workload, a document model may be more natural.
-
-## Structured Data Decision Tree
-
-```text
-                       ┌─────────────────┐
-                       │ Structured Data │
-                       └─────────────────┘
-                                │
-              ┌─────────────────┴─────────────────┐
-              ▼                                   ▼
-        OLTP / Transactions                 Analytics / OLAP
-   row lookups, writes, updates         scans, aggregates, reports
-              │                                   │
-     ┌────────┴────────┐              ┌───────────┴───────────┐
-     ▼                 ▼              ▼                       ▼
-Single-node      Distributed SQL   Column store          Serverless analytics
-Postgres/MySQL   or sharded SQL    warehouse             query engine
-```
-
-Recommended choices:
-
-| Need                                 | Good fit                                  |
-| ------------------------------------ | ----------------------------------------- |
-| Standard application transactions    | PostgreSQL, MySQL                         |
-| Strong consistency with global scale | Spanner, CockroachDB, YugabyteDB          |
-| Large analytical scans               | Snowflake, BigQuery, Redshift, ClickHouse |
-| Querying data in object storage      | Athena, BigQuery external tables, Trino   |
-
-Rule of thumb:
-
-**Start with PostgreSQL or MySQL for transactional apps unless you already know you need global distribution, extreme scale, or specialized analytics.**
-
-## Semi-Structured Data Decision Tree
-
-```text
-                      ┌──────────────────────┐
-                      │ Semi-Structured Data │
-                      └──────────────────────┘
-                                  │
-        ┌─────────────────────────┼─────────────────────────┐
-        ▼                         ▼                         ▼
- Document-shaped?          Simple key-value?          Relationship-heavy?
-        │                         │                         │
-        ▼                         ▼                         ▼
- Document DB                 KV / Cache                 Graph DB
- MongoDB, Couchbase,         Redis, DynamoDB,           Neo4j, Neptune,
- Firestore                   Memcached                  ArangoDB
-
-        │                         │                         │
-        └─────────────┬───────────┴──────────────┬──────────┘
-                      ▼                          ▼
-              Full-text search?          Time-ordered events?
-                      │                          │
-                      ▼                          ▼
-              Search database             Time-series database
-              Elasticsearch,              InfluxDB, TimescaleDB,
-              OpenSearch                  Timestream
-```
-
-Recommended choices:
-
-| Need                            | Good fit                               |
-| ------------------------------- | -------------------------------------- |
-| Flexible JSON documents         | MongoDB, Couchbase, Firestore          |
-| Simple key-value access         | DynamoDB, Redis                        |
-| Low-latency temporary data      | Redis, Memcached                       |
-| Full-text search                | Elasticsearch, OpenSearch, Meilisearch |
-| Relationship traversal          | Neo4j, Neptune                         |
-| Metrics and time-window queries | TimescaleDB, InfluxDB, Timestream      |
-
-Rule of thumb:
-
-**Pick the system based on the dominant access pattern: document retrieval, key lookup, search, graph traversal, or time-window analysis.**
-
-## Unstructured Data Decision Tree
-
-```text
-                       ┌─────────────────────┐
-                       │  Unstructured Data  │
-                       └─────────────────────┘
-                                  │
-             ┌────────────────────┼────────────────────┐
-             ▼                    ▼                    ▼
-      File semantics?       Large blobs?       Low-latency block access?
-             │                    │                    │
-             ▼                    ▼                    ▼
-   Distributed file system   Object storage        Block storage
-   NFS, EFS, HDFS            S3, GCS, Azure Blob    EBS, Persistent Disk
-```
-
-Recommended choices:
-
-| Need                                 | Good fit                                   |
-| ------------------------------------ | ------------------------------------------ |
-| Images, videos, backups, large files | Object storage such as S3, GCS, Azure Blob |
-| Shared POSIX-like filesystem         | EFS, NFS, Filestore                        |
-| Disk attached to a VM or database    | EBS, Persistent Disk                       |
-| Global file delivery                 | CDN in front of object storage             |
-
-Rule of thumb:
-
-**Choose by access semantics: object, file, or block. Then decide based on latency, durability, cost, and access frequency.**
-
-## How to Use These Trees
-
-1. **Identify the data shape.** Is it structured, semi-structured, or unstructured?
-2. **Identify the access pattern.** Are you doing transactions, key lookups, document reads, graph traversals, time-window queries, full-text search, or analytics?
-3. **Start with the simplest reliable option.** For many applications, this is a relational database plus good indexing.
-4. **Prototype using real queries.** Test the actual workload, not only theoretical examples.
-5. **Measure before adding complexity.** Add caching, sharding, replicas, or specialized systems when measurements prove you need them.
-6. **Revisit the choice periodically.** Traffic, data volume, team size, and cloud services change over time.
-
-## Practical Selection Checklist
-
-Before choosing a database, answer these questions:
-
-Data shape:
-
-- Is the data tabular,
-- document-like,
-- graph-like,
-- time-series,
-- or file-based?
-
-Query pattern:
-
-- Do I need joins?
-- Do I need full-text search?
-- Do I mostly read by primary key?
-- Do I need aggregations over large datasets?
-
-Consistency:
-
-- Do reads need to see the latest writes immediately?
-- Can the system tolerate eventual consistency?
-
-Scale:
-
-- How much data will I have in 6 months, 1 year, and 3 years?
-- Are reads or writes the bottleneck?
-- Is traffic steady or spiky?
-
-Availability:
-
-- What is the acceptable downtime?
-- How much data can I afford to lose?
-- Do I need multi-AZ or multi-region recovery?
-
-Operations:
-
-- Can my team operate this database well?
-- Is a managed service available?
-- Are backups, monitoring, and failover tested?
-
-Cost:
-
-- What are the storage, compute, network, backup, and support costs?
-- Will autoscaling help or create unpredictable bills?
-
-## Related engine notes
-
-Use the focused engine notes when a workload category becomes a serious candidate:
-
-- [SQLite](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/01_sqlite.md) — embedded and local relational storage.
-- [MySQL](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/02_mysql.md) — common transactional web/database workloads.
-- [PostgreSQL](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/03_postgresql.md) — extensible general-purpose relational database.
-- [MongoDB](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/04_mongodb.md) — document-oriented application data.
-- [Neo4j](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/05_neo4j.md) — graph traversal and relationship-heavy models.
-- [SQL Server](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/09_sql_server.md) — Microsoft enterprise relational ecosystem.
-- [Redis](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/10_redis.md) — cache, session, rate-limit, and low-latency data structures.
-- [Cassandra](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/11_cassandra.md) — partition-key-oriented distributed wide-column workloads.
-- [OpenSearch and Elasticsearch](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/12_elasticsearch_and_opensearch.md) — full-text and document search.
-- [ClickHouse](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/13_clickhouse.md) — columnar real-time analytics and large aggregations.
-- [Distributed SQL](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/14_distributed_sql.md) — relational transactions with horizontal distribution.
-- [AWS](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/06_aws_services.md), [GCP](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/08_gcp_services.md), and [Azure](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/15_azure_services.md) — managed-service selection.
+At least three servers instead of one, for each environment. Commits that wait for a majority of them. Transactions that have to be repeated after error 40001. Some features of PostgreSQL that are missing, and fewer people who know the system. In return it gets something it may need in 16 or 50 years. If the shop keeps to standard SQL, it can move when the time comes, and by then it will know its real load.
+</details>

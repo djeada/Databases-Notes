@@ -1,540 +1,275 @@
-# Data Models: From Business Rules to Structures You Can Query
+# Data Models
 
-A **data model** specifies facts, identity, relationships, and invariants before those decisions become SQL tables, documents, or graph edges. A DBMS cannot infer a good model from product choice alone: the same bookstore can be modeled well or poorly in PostgreSQL, MongoDB, or another engine. Start with business rules, then examine the representation and its access patterns.
+Before there is a database there is a conversation. You ask the owner of the bookshop how the shop works, and she says:
 
-This note develops the bookstore into a complete relational example, then compares the hierarchical, network, entity-relationship, object-oriented, document, column-family, and graph models. The goal is to see how each represents the same kinds of questions, not to memorize a product taxonomy.
+> Our customers place orders. I know a customer by the e-mail address.
+> An order lists books, and how many copies of each.
+> Some customers want their letters in English, some in German. Most have never told us.
 
-## Separate three levels of decision
+There is not a word about tables in this. And yet the tables of the whole shop are in these sentences, if you ask two or three more questions. This note goes the way from the sentences to the tables, and checks at the end whether the database really keeps to what the owner has said. After that it asks why it should be tables at all. The same facts can be arranged as a tree, and people did that for years, until a researcher at IBM explained what was wrong with it.
 
-| Level | Question | Bookstore decision |
-|---|---|---|
-| Conceptual | What facts and rules does the business need? | An order belongs to a customer and contains purchased items |
-| Logical | How will a chosen model represent them? | Use customer, order, product, and order-item tables |
-| Physical | How will a particular engine implement access and storage? | Use SQLite integer identifiers and an index for customer-order lookups |
+A description of the things in a business, of what is known about them and of how they belong together is called a **data model**.
 
-“An order has a customer” is a business fact. “Store `customer_id` as a foreign key” is a relational representation. “Index that column” is an access-path decision. Keeping them separate makes it easier to improve performance without changing what an order means.
+## Things, and what we know about them
 
-## Describe entities, attributes, and relationships
+Take a pencil and mark the nouns. *Customer*, *order* and *book* are things that the shop wants to remember. In the language of modeling they are **entities**. Alice is a single one of them, an **instance** of the entity customer.
 
-An **entity type** is a kind of thing tracked by the system; an **entity instance** is one actual occurrence. Customer is an entity type, while Alice is an instance. An **attribute** describes a fact about an entity, such as a customer's email or a product's title.
+Other nouns are not things but facts about things. The *e-mail address* belongs to a customer, and *title* and *price* belong to a book. They are **attributes**. How do you tell the two apart? Ask whether the shop would want to know something more about it. About a book there is a lot to say, so it is an entity. About an e-mail address there is not, so it is an attribute. (In a company that sends newsletters the answer may be different. An address there can be confirmed, or blocked, or have a history.)
 
-For this bookstore:
+Every entity needs something by which one can recognize it, a **key**. For the customer the owner uses the e-mail address. That is good for people, but addresses change, as we have seen in the [first note](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/01_databases_intro.md). So the tables use a number that means nothing and never changes, and the address must merely be different for each customer.
 
-| Entity | Identifier | Important attributes |
-|---|---|---|
-| Customer | `customer_id` | Name, email |
-| Product | `product_id` | Title, current price, stock |
-| Order | `order_id` | Customer, date |
-| Order item | Order identifier plus line number | Product, quantity, purchase price |
+## How many?
 
-An order item is not just an implementation trick. It records the fact “this order bought this many units at this price.” Quantity belongs to that purchase, not to the product in general.
+Now the verbs. A customer *places* an order, and an order *lists* books. These are **relationships**, and about each of them there are two questions to ask, one from each side. How many at most? And must there be one at all?
 
-### Cardinality and optionality
-
-**Cardinality** describes the permitted number of related instances. Ask the relationship question in both directions:
-
-- One customer can place many orders; each order has one customer.
-- One order contains many items; each item belongs to one order.
-- One product can appear in many items; each item refers to one product.
-
-**Optionality** describes whether participation is required. A registered customer can have zero orders. In this design, an order cannot have a missing customer. An order can be created before its lines are inserted inside a transaction, but a completed checkout should not leave it empty.
-
-A foreign key can enforce the existence of the referenced customer. It does not automatically enforce “every order has at least one item.” That is an additional workflow invariant, requiring a deliberate implementation.
-
-## Draw an entity-relationship model
-
-An **entity-relationship (ER) model** represents entity types, their attributes, and relationships. It is a way to reason about a domain, not a separate storage engine that competes with PostgreSQL or MongoDB.
-
-```mermaid
-erDiagram
-    CUSTOMER ||--o{ ORDER : places
-    ORDER ||--o{ ORDER_ITEM : contains
-    PRODUCT ||--o{ ORDER_ITEM : appears_in
-    CUSTOMER ||--o| CUSTOMER_PREFERENCE : has
-    CUSTOMER {
-        int customer_id PK
-        string name
-        string email
-    }
-    ORDER {
-        int order_id PK
-        int customer_id FK
-        string order_date
-    }
-    PRODUCT {
-        int product_id PK
-        string title
-        int price_cents
-        int stock
-    }
-    ORDER_ITEM {
-        int order_id PK,FK
-        int line_number PK
-        int product_id FK
-        int quantity
-        int unit_price_cents
-    }
-    CUSTOMER_PREFERENCE {
-        int customer_id PK,FK
-        string language
-    }
-```
-
-Read `||` as exactly one, `o{` as zero or many, and `o|` as zero or one. The order-to-item edge permits an empty order at the storage level; the application can impose a stricter completed-checkout rule. The separate preference record is optional but unique to its customer.
-
-An ER model can become a relational schema, document schema, or another representation. Translating it requires preserving the rules, not just copying entity names into collections.
-
-## Implement the relational model in SQLite
-
-Run this full setup in a **fresh SQLite database**, independent of the smaller two-table introduction. Prices use integer cents to make the example's arithmetic exact within the chosen currency and unit.
-
-```sql
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE customers (
-    customer_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE
-);
-
-CREATE TABLE customer_preferences (
-    customer_id INTEGER PRIMARY KEY REFERENCES customers(customer_id),
-    language TEXT NOT NULL
-);
-
-CREATE TABLE products (
-    product_id INTEGER PRIMARY KEY,
-    title TEXT NOT NULL,
-    price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
-    stock INTEGER NOT NULL CHECK (stock >= 0)
-);
-
-CREATE TABLE orders (
-    order_id INTEGER PRIMARY KEY,
-    customer_id INTEGER NOT NULL REFERENCES customers(customer_id),
-    order_date TEXT NOT NULL
-);
-
-CREATE TABLE order_items (
-    order_id INTEGER NOT NULL REFERENCES orders(order_id),
-    line_number INTEGER NOT NULL,
-    product_id INTEGER NOT NULL REFERENCES products(product_id),
-    quantity INTEGER NOT NULL CHECK (quantity > 0),
-    unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),
-    PRIMARY KEY (order_id, line_number)
-);
-
-CREATE INDEX idx_model_orders_customer ON orders(customer_id);
-
-INSERT INTO customers VALUES
-    (1, 'Alice', 'alice@example.com'),
-    (2, 'Bob', 'bob@example.com');
-INSERT INTO customer_preferences VALUES (1, 'en');
-INSERT INTO products VALUES
-    (10, 'Database Basics', 1500, 5),
-    (20, 'SQL Practice', 2500, 8);
-INSERT INTO orders VALUES
-    (101, 1, '2025-01-10'),
-    (102, 1, '2025-01-12'),
-    (103, 2, '2025-01-12');
-INSERT INTO order_items VALUES
-    (101, 1, 10, 2, 1500),
-    (101, 2, 20, 1, 2500),
-    (102, 1, 10, 1, 1500),
-    (103, 1, 20, 2, 2500);
-```
-
-### How the three relationship types become declarations
-
-The preference table's `customer_id` is both a primary key and a foreign key. It cannot repeat and must reference a customer, so each customer can have at most one preference row. There need not be a row for every customer.
-
-The orders table's foreign key is not unique: several orders can contain the same customer identifier. That implements one-to-many.
-
-Orders and products are many-to-many through `order_items`. One order can refer to several products, and a product can be referenced from several orders. `(order_id, line_number)` is a **composite primary key**. Both `(101, 1)` and `(102, 1)` are valid because line numbers are local to an order.
-
-This key deliberately permits the same product on separate lines of one order. If the business requires one line per product, that is another uniqueness rule, not a consequence of the current key.
-
-**Compare the rules before adding a constraint:**
-
-| Insert | With only `PRIMARY KEY (order_id, line_number)` | If the business also requires `UNIQUE (order_id, product_id)` |
-|---|---|---|
-| Order 101, line 3, product 10 | Valid: a different line number | Rejected: product 10 already appears on order 101 |
-| Order 102, line 2, product 20 | Valid | Valid: this product has not appeared on order 102 |
-| Order 101, line 1, product 20 | Rejected: line 1 already exists | Rejected: line 1 already exists |
-
-A uniqueness rule should reflect the business contract, not be guessed from a sample where no products repeat. To test the alternative constraint, use a **fresh** schema with the rule; do not add it blindly to production.
-
-### Query the model, not a hand-built display
-
-```sql
-SELECT c.name, o.order_id, p.title,
-       i.quantity, i.unit_price_cents,
-       i.quantity * i.unit_price_cents AS line_total_cents
-FROM orders AS o
-JOIN customers AS c ON c.customer_id = o.customer_id
-JOIN order_items AS i ON i.order_id = o.order_id
-JOIN products AS p ON p.product_id = i.product_id
-WHERE o.order_id = 101
-ORDER BY i.line_number;
-```
-
-| name | order_id | title | quantity | unit_price_cents | line_total_cents |
-|---|---|---|---|---|---|
-| Alice | 101 | Database Basics | 2 | 1500 | 3000 |
-| Alice | 101 | SQL Practice | 1 | 2500 | 2500 |
-
-The item rows determine quantities and charged prices, while the product table supplies titles. The join pairs facts without changing their ownership.
-
-Calculate totals for all orders:
-
-```sql
-SELECT order_id,
-       SUM(quantity * unit_price_cents) AS total_cents
-FROM order_items
-GROUP BY order_id
-ORDER BY order_id;
-```
-
-| order_id | total_cents |
+| Question | Answer of the owner |
 |---|---|
-| 101 | 5500 |
-| 102 | 1500 |
-| 103 | 5000 |
+| How many orders can a customer have? | As many as she likes. A new customer has none. |
+| How many customers has an order? | Exactly one. |
+| How many books does an order list? | At least one, usually several. |
+| In how many orders can a book occur? | In many. A new book in none. |
+| How many settings for letters has a customer? | One, or none if she has never told us. |
 
-### Current facts and historical facts are different
+This is called the **cardinality** of a relationship. People get it wrong more often than anything else in a model, because they ask from one side only. "An order lists many books" is true and does not tell you that a book also occurs in many orders. Exactly this makes the difference in a moment.
 
-Change the catalog's current price:
+The upper half of the picture shows the answers as an **entity-relationship diagram**, or ER diagram. The marks at the end of a line say how many there can be. The three toes, called a crow's foot, mean "many", the bar means "one" and the circle "none".
 
+![Above: settings, customer, order and book with lines between them. A customer places none or many orders, an order lists one or many books, a book is listed in none or many orders. Below: the same as five tables. Between orders and products stands a new table, order_items, with the quantity and the price](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/01_introduction_to_databases/04_data_models_drawing.svg)
+
+## From the drawing to tables
+
+The lower half shows the tables. There are three kinds of relationship, and each has its own way into them.
+
+**One to many.** A customer has many orders, and an order has one customer. Where do we write it down? In the row of the customer there is no room for a number of orders that nobody knows. In the row of the order there is, because it is always exactly one. So the many point to the one: `orders` gets a column `customer_id`.
+
+**Many to many.** An order lists several books, and a book occurs in several orders. Now there is no room on either side. The way out is a table of its own for the relationship, with one row for each pair of an order and a book: `order_items`. It turns out that there is more to say about this pair. How many copies? At which price? These facts belong neither to the order nor to the book, and only here do they find their place.
+
+**One to one.** A customer has one row of settings at most. The settings table uses the number of the customer as its own key. A key cannot occur twice, and so there cannot be a second row.
+
+Here are the two most interesting tables as the shop's SQLite database describes them, and the new one:
+
+<!-- run: sqlite -->
 ```sql
-UPDATE products SET price_cents = 1700 WHERE product_id = 10;
+SELECT sql FROM sqlite_schema WHERE name IN ('orders', 'order_items');
 
-SELECT p.price_cents AS current_price_cents,
-       i.unit_price_cents AS purchase_price_cents
-FROM order_items AS i
-JOIN products AS p ON p.product_id = i.product_id
-WHERE i.order_id = 101 AND i.line_number = 1;
-```
-
-| current_price_cents | purchase_price_cents |
-|---|---|
-| 1700 | 1500 |
-
-The old order still charged 1500 per unit. This is intentional historical recording, not an accidental copy of the current price.
-
-**Incorrect:** calculate a past receipt by joining each item to the *current* `products.price_cents`; the receipt would change when catalog prices change.
-
-**Correct:** calculate the receipt from `order_items.unit_price_cents` and `quantity`, which record what the customer actually bought and paid:
-
-```sql
-SELECT order_id,
-       SUM(quantity * unit_price_cents) AS charged_total_cents
-FROM order_items
-WHERE order_id = 101
-GROUP BY order_id;
-```
-
-This returns `5500` even after changing product 10's catalog price to `1700`. If an invoice also needs the title as it appeared at purchase time, that may require a separate historical title. The correct ownership follows the business meaning of each fact.
-
-## Hierarchical models: navigate parent–child structure
-
-A hierarchical model organizes records under parents. A basic tree has a root and one parent for each non-root node:
-
-```text
-Books
-├── Computing
-│   ├── Databases
-│   └── Programming
-└── Fiction
-```
-
-**IBM IMS** is a real hierarchical database technology. It represents database records through a root segment and dependent segments. Its native access model is not the SQL table example below. IBM's [hierarchy examples](https://www.ibm.com/docs/en/ims/15.5.0?topic=database-hierarchy-examples) show how business records follow segment relationships.
-
-This organization suits a stable path such as parent record → dependent records. If an item naturally belongs to several independent parents, a simple tree needs additional modeling rather than pretending it has only one parent.
-
-### Represent a tree in a relational engine
-
-You do not need IMS to model the bookstore's category tree. Continue in the same SQLite database and add a table referencing itself:
-
-```sql
-CREATE TABLE categories (
-    category_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    parent_id INTEGER REFERENCES categories(category_id),
-    CHECK (parent_id IS NULL OR parent_id <> category_id)
+CREATE TABLE settings (
+    customer_id INTEGER PRIMARY KEY REFERENCES customers (customer_id),
+    language    TEXT NOT NULL
 );
-
-INSERT INTO categories VALUES
-    (1, 'Books', NULL),
-    (2, 'Computing', 1),
-    (3, 'Fiction', 1),
-    (4, 'Databases', 2),
-    (5, 'Programming', 2);
-
-SELECT category_id, name
-FROM categories
-WHERE parent_id = 2
-ORDER BY category_id;
+INSERT INTO settings VALUES (1, 'en');
+```
+```text
+╭─────────────────────────────────────────────────────────────────────────╮
+│                                   sql                                   │
+╞═════════════════════════════════════════════════════════════════════════╡
+│ CREATE TABLE orders (                                                   │
+│     order_id    INTEGER PRIMARY KEY,                                    │
+│     customer_id INTEGER NOT NULL REFERENCES customers (customer_id),    │
+│     order_date  DATE NOT NULL,                                          │
+│     status      VARCHAR(20) NOT NULL DEFAULT 'open'                     │
+│         CHECK (status IN ('open', 'completed', 'cancelled'))            │
+│ )                                                                       │
+├─────────────────────────────────────────────────────────────────────────┤
+│ CREATE TABLE order_items (                                              │
+│     order_id         INTEGER NOT NULL REFERENCES orders (order_id),     │
+│     line_number      INTEGER NOT NULL,                                  │
+│     product_id       INTEGER NOT NULL REFERENCES products (product_id), │
+│     quantity         INTEGER NOT NULL CHECK (quantity > 0),             │
+│     unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),    │
+│     PRIMARY KEY (order_id, line_number)                                 │
+│ )                                                                       │
+╰─────────────────────────────────────────────────────────────────────────╯
 ```
 
-| category_id | name |
-|---|---|
-| 4 | Databases |
-| 5 | Programming |
+`REFERENCES` makes a column a **foreign key**: its value must exist in the other table. `NOT NULL` means that there must be a value. Together they say "exactly one". All these words are explained in the note on [creating tables](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/02_data_definition_language_ddl.md).
 
-This **adjacency list** stores the immediate parent. Find the entire Computing branch with a recursive query:
+## Does the database keep to it?
+
+A drawing can promise a lot. Whether the tables keep the promise can be tested, by trying to store what the owner has ruled out. A second row of settings for Alice, an order of a customer that does not exist, an order without a customer, and an order for a book that the shop has never had:
 
 ```sql
-WITH RECURSIVE branch(category_id, name, depth) AS (
-    SELECT category_id, name, 0 FROM categories WHERE category_id = 2
-    UNION ALL
-    SELECT c.category_id, c.name, b.depth + 1
-    FROM categories AS c
-    JOIN branch AS b ON c.parent_id = b.category_id
-)
-SELECT category_id, name, depth
-FROM branch
-ORDER BY depth, category_id;
+INSERT INTO settings VALUES (1, 'de');
+INSERT INTO orders VALUES (104, 9, '2025-01-13', 'open');
+INSERT INTO orders VALUES (104, NULL, '2025-01-13', 'open');
+INSERT INTO order_items VALUES (101, 3, 99, 1, 1800);
+```
+```text
+Error: UNIQUE constraint failed: settings.customer_id
+Error: FOREIGN KEY constraint failed
+Error: NOT NULL constraint failed: orders.customer_id
+Error: FOREIGN KEY constraint failed
 ```
 
-| category_id | name | depth |
+Four errors, as it should be. And what must be allowed? A customer without orders and settings, a book that nobody has bought:
+
+```sql
+SELECT c.name, count(DISTINCT o.order_id) AS orders, s.language
+FROM customers AS c
+LEFT JOIN orders AS o ON o.customer_id = c.customer_id
+LEFT JOIN settings AS s ON s.customer_id = c.customer_id
+GROUP BY c.customer_id;
+```
+```text
+╭───────┬────────┬──────────╮
+│ name  │ orders │ language │
+╞═══════╪════════╪══════════╡
+│ Alice │      2 │ en       │
+│ Bob   │      1 │ NULL     │
+│ Carol │      0 │ NULL     │
+╰───────┴────────┴──────────╯
+```
+
+Carol has no order and Bob no language, and both are welcome. Now two last attempts. An order that lists no book at all, and an order that lists the same book on two lines:
+
+```sql
+INSERT INTO orders VALUES (104, 3, '2025-01-13', 'open');
+INSERT INTO order_items VALUES (101, 3, 10, 1, 1500);
+SELECT o.order_id, count(i.product_id) AS lines, count(DISTINCT i.product_id) AS books
+FROM orders AS o LEFT JOIN order_items AS i ON i.order_id = o.order_id
+GROUP BY o.order_id;
+```
+```text
+╭──────────┬───────┬───────╮
+│ order_id │ lines │ books │
+╞══════════╪═══════╪═══════╡
+│      101 │     3 │     2 │
+│      102 │     1 │     1 │
+│      103 │     1 │     1 │
+│      104 │     0 │     0 │
+╰──────────┴───────┴───────╯
+```
+
+Both went through. Order 104 is empty, although the owner has said "at least one". Look at the lower drawing again: there the line from `orders` to `order_items` ends in a circle. A foreign key can demand that a line belongs to an order. It cannot demand that an order has a line. The note on [data integrity](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/05_data_integrity.md#deferred-constraints-check-at-a-different-boundary) shows how this rule can be stated all the same.
+
+The second case is not an error at all, as long as nobody has said what should happen. Perhaps the shop wants it, for two copies as a gift and one without wrapping. Perhaps not, and then `UNIQUE (order_id, product_id)` forbids it. The database cannot know, and you should not guess it from four rows. You have to ask. Asking is such a big part of the work that it has [a note of its own](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/01_requirements_analysis.md).
+
+## Three drawings of the same shop
+
+We have made decisions of two kinds, and a third is still to come. They have names, which you will meet in books:
+
+| Model | What it settles | In our shop |
 |---|---|---|
-| 2 | Computing | 0 |
-| 4 | Databases | 1 |
-| 5 | Programming | 1 |
+| conceptual | what is true in the business | an order belongs to one customer |
+| logical | how tables, or something else, express that | a column `customer_id` with a foreign key |
+| physical | how it lies in the files | an index on `customer_id`, so that Alice's orders are found quickly |
 
-The first query starts the branch; the second repeatedly adds children. The schema prevents an immediate self-parent but not a longer cycle. Safe moves need additional rules and concurrency handling. The [hierarchical-data note](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/09_hierarchical_data.md) covers those cases and alternative representations.
+The order matters. The first can be discussed with the owner of the shop, and it changes when the business changes. The last can be [changed on any afternoon](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/04_indexing_strategies.md) without anybody noticing except by the speed. Do not let a question of speed decide what an order is.
 
-## Network models: follow predefined record connections
+## The same facts as a tree
 
-The historical **network database model** organizes records through named owner/member sets. A record can participate in multiple such relationship structures, allowing paths beyond one simple parent tree. **IDMS** is a named implementation; Broadcom's [owner/member example](https://knowledge.broadcom.com/external/article/209155/idms-considerations-for-new-database-rec.html) illustrates that its relationships are explicit database structures.
+Why tables? In the 1960s, when the first database systems were built, a different arrangement seemed natural. A customer has orders, an order has lines. That is a tree, so one stores a tree. IBM's system IMS works like this, and its [manual](https://www.ibm.com/docs/en/ims/15.5.0?topic=database-hierarchy-examples) still explains it with a clinic: at the top the patient, below the patient the illnesses, below each illness the treatments.
 
-For a supplier catalog, imagine two navigational paths:
+But the shop can draw two trees.
 
-```text
-Supplier A --supplies--> Book 10
-Supplier B --supplies--> Book 10
-Book 10    --belongs to--> Catalog group Computing
-```
+![Left: the customers on top, with their orders and the books in them. The book titles are repeated, and History of Computing is missing. Right: the books on top, with their orders and customers. Alice is repeated three times, and Carol is missing](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/01_introduction_to_databases/04_data_models_trees.svg)
 
-This can make predefined navigation natural in an existing application. It also couples access code to the paths and schema conventions. A modern graph database is related conceptually because relationships matter, but it is not simply a new name for the historical network model.
+Each has its disadvantages in plain sight. On the left *Database Basics* occurs twice, and there is no place for a book that nobody has bought. On the right Alice occurs three times, and Carol, who has bought nothing, has vanished. But there is something worse, and it shows when a program asks. This one looks for the buyers of a book:
 
-### Represent the same many-to-many fact relationally
-
-Continue the SQLite example with a supplier and a relationship table:
-
-```sql
-CREATE TABLE suppliers (
-    supplier_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL
-);
-CREATE TABLE supplier_products (
-    supplier_id INTEGER NOT NULL REFERENCES suppliers(supplier_id),
-    product_id INTEGER NOT NULL REFERENCES products(product_id),
-    PRIMARY KEY (supplier_id, product_id)
-);
-
-INSERT INTO suppliers VALUES (1, 'North Books'), (2, 'City Distribution');
-INSERT INTO supplier_products VALUES (1, 10), (2, 10), (2, 20);
-
-SELECT s.name
-FROM suppliers AS s
-JOIN supplier_products AS sp ON sp.supplier_id = s.supplier_id
-WHERE sp.product_id = 10
-ORDER BY s.supplier_id;
-```
-
-| name |
-|---|
-| North Books |
-| City Distribution |
-
-This is a relational implementation of the business relationship, not IDMS syntax. It demonstrates that the same domain fact can be represented through different logical models.
-
-## Object-oriented models: persist object state and identity
-
-An object-oriented application represents domain concepts through classes, fields, and references. An **object database** persists those objects through its own object model. **ObjectDB** provides an example for Java with JPA access.
-
-With a relational backend, an ORM maps objects to rows and relationships. With ObjectDB, the backend itself is an object database. Using an object-shaped API does not by itself establish which kind of database is underneath it.
-
-**Encapsulation** keeps related state and behavior behind an object's interface: private fields can be exposed through methods such as `getTitle()`. **Inheritance** lets a specialized class extend a general one. A catalog application might represent `PrintedEdition` and `AudioEdition` as subclasses of `CatalogItem`, with page count and duration respectively. A persistence design must decide how subclasses, object references, and queries over a base type are represented.
-
-```text
-CatalogItem
-├── PrintedEdition: pages, language
-└── AudioEdition: duration, narrator
-```
-
-The hierarchy above is a programming-model illustration, not a database schema declaration. The runnable API example below uses one entity so that persistence and querying can be followed without also configuring inheritance.
-
-### Define an ObjectDB entity and query it
-
-The following is a small Java/Jakarta Persistence example. It requires ObjectDB and compatible `jakarta.persistence` dependencies from the provider's setup; it is not Java standard-library-only code. Save the entity as `Book.java`:
-
-```java
-import jakarta.persistence.Entity;
-import jakarta.persistence.Id;
-
-@Entity
-public class Book {
-    @Id
-    private long productId;
-    private String title;
-    private int priceCents;
-
-    protected Book() {}
-
-    public Book(long productId, String title, int priceCents) {
-        this.productId = productId;
-        this.title = title;
-        this.priceCents = priceCents;
-    }
-
-    public String getTitle() {
-        return title;
-    }
+<!-- run: python -->
+```python
+customers_on_top = {
+    "Alice": {101: {"Database Basics": 2, "SQL Practice": 1}, 102: {"Database Basics": 1}},
+    "Bob": {103: {"SQL Practice": 2}},
+    "Carol": {},
 }
+
+
+def buyers(tree, title):
+    return [name for name, orders in tree.items() if any(title in books for books in orders.values())]
+
+
+print(buyers(customers_on_top, "SQL Practice"))
 ```
-
-Use the entity in `ObjectModelDemo.java`, once with a fresh `chapter1_books.odb` file:
-
-```java
-import jakarta.persistence.EntityManager;
-import jakarta.persistence.EntityManagerFactory;
-import jakarta.persistence.Persistence;
-
-public class ObjectModelDemo {
-    public static void main(String[] args) {
-        EntityManagerFactory factory =
-            Persistence.createEntityManagerFactory("chapter1_books.odb");
-        EntityManager manager = factory.createEntityManager();
-        try {
-            manager.getTransaction().begin();
-            manager.persist(new Book(10, "Database Basics", 1500));
-            manager.getTransaction().commit();
-
-            for (Book book : manager.createQuery(
-                    "SELECT b FROM Book b WHERE b.priceCents <= :maxPrice", Book.class)
-                    .setParameter("maxPrice", 2000)
-                    .getResultList()) {
-                System.out.println(book.getTitle());
-            }
-        } finally {
-            if (manager.getTransaction().isActive()) {
-                manager.getTransaction().rollback();
-            }
-            manager.close();
-            factory.close();
-        }
-    }
-}
-```
-
-After `persist`, the database contains one stored `Book` object, whose attributes can be summarized as:
-
-| productId | title | priceCents |
-| ---: | --- | ---: |
-| 10 | Database Basics | 1500 |
-
-The JPQL query returns and prints:
-
-| title |
-| --- |
-| Database Basics |
-
-`@Entity` marks persistable state, `@Id` declares identity, and `persist` schedules storage within the transaction. The query uses **JPQL**, referring to the entity and its Java fields rather than a SQL table declaration.
-
-Persistent object state is stored; the Java method code remains in the application. The table-shaped display above is **only a readable summary** of stored attributes, not evidence that ObjectDB created an SQL table. This approach can fit an object-centered workload but still needs transaction, schema-evolution, query, and integration decisions. See ObjectDB's [entity](https://www.objectdb.com/java/jpa/start/entity), [connection](https://www.objectdb.com/java/jpa/start/connection), and [CRUD](https://www.objectdb.com/java/jpa/start/crud) tutorials for the provider-specific setup and APIs.
-
-## Document models: choose a useful record boundary
-
-A document can put an order and its bounded set of lines together:
-
-```json
-{
-  "order_id": 101,
-  "customer_id": 1,
-  "order_date": "2025-01-10",
-  "items": [
-    { "product_id": 10, "quantity": 2, "unit_price_cents": 1500 },
-    { "product_id": 20, "quantity": 1, "unit_price_cents": 2500 }
-  ]
-}
-```
-
-The record is shaped around “load one order with all its lines.” MongoDB can store and query this structure. The customer identifier is a reference rather than a copied current profile; the charged prices are historical facts.
-
-Embedding trades independent row relationships for an aggregate record boundary. Ask whether lines grow within a manageable limit, whether they are edited together, and what reports need to search across them. Referencing other documents can avoid copying shared facts, but those references do not become SQL-style foreign keys merely because they look like identifiers.
-
-The [types note](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/02_types_of_databases.md#document-databases-retrieve-a-record-with-nested-detail) provides a MongoDB insertion, query, and index example. A document model does not eliminate the need to define required fields, accepted types, or migration behavior.
-
-## Column-family models: plan the partition and ordering
-
-For time-stamped customer events, Cassandra can use `(customer_id, month)` as a partition key and event time as a clustering key. The model groups “one customer's events in one month” as an efficient access unit.
-
 ```text
-Partition: customer 1, month 2025-01
-  2025-01-12 11:00 -> placed order 102
-  2025-01-10 10:00 -> viewed product 10
+['Alice', 'Bob']
 ```
 
-This is a query-oriented logical model. An additional query by product across customers may need another representation. Key design must consider skew, growth, and the application's ability to maintain repeated facts. The [Cassandra example](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/02_types_of_databases.md#wide-column-databases-design-partitions-around-known-queries) supplies a complete CQL definition and inserts.
+Now somebody turns the tree around, because the publisher asks for sales figures all the time and it is too slow. The facts are the same. The program is the same too:
 
-### See column families directly in HBase
+```python
+books_on_top = {
+    "Database Basics": {101: {"Alice": 2}, 102: {"Alice": 1}},
+    "SQL Practice": {101: {"Alice": 1}, 103: {"Bob": 2}},
+    "History of Computing": {},
+}
 
-Cassandra's CQL tables declare their columns. HBase exposes a different wide-column interface: families are declared, while qualifiers can be supplied for individual cells. With a running HBase instance, run these commands in the HBase shell using a fresh practice table:
-
-```ruby
-create 'chapter1_customer_events', 'profile', 'activity'
-put 'chapter1_customer_events', 'customer:1', 'profile:name', 'Alice'
-put 'chapter1_customer_events', 'customer:1', 'activity:order:101', 'placed'
-put 'chapter1_customer_events', 'customer:1', 'activity:order:102', 'placed'
-get 'chapter1_customer_events', 'customer:1'
+print(buyers(books_on_top, "SQL Practice"))
 ```
-
-The returned row has cells for `profile:name`, `activity:order:101`, and `activity:order:102`. Their displayed timestamps and formatting depend on the running system. Here `profile` and `activity` are families; `name` and `order:101` are qualifiers within them. The commands expose the column-family structure directly. Cassandra uses a different interface for the same broad family of databases.
-
-The family layout and row-key choice affect storage and retrieval. A row with ever-growing activity would need a bounded-key design in a real system, such as time buckets, rather than an unlimited event history on one customer row. See the official [HBase reference guide](https://hbase.apache.org/book.html) and [shell guide](https://hbase.apache.org/docs/shell/).
-
-The model differs from a columnar physical layout used to scan amounts for analytics. One describes how records are grouped and addressed; the other describes how values are organized for execution and storage.
-
-## Graph models: describe paths and relationship facts
-
-In a property graph, entities become nodes, relationships become edges, and both can carry properties. Neo4j's customer-follow and book-like relationships can express a recommendation path directly:
-
 ```text
-Alice --FOLLOWS--> Bob --LIKES--> Database Basics
+[]
 ```
 
-A purchase relationship may have a quantity and a timestamp, but an order often still deserves its own node because it groups several lines and has its own lifecycle. Choosing a graph does not imply every business event should be squeezed into one generic edge.
+"Nobody". There is not even an error message. The program knew not only what it wanted but also the way to it, from the customer over the order to the book, and this way no longer exists.
 
-The [Neo4j example](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/02_types_of_databases.md#graph-databases-make-traversal-a-first-class-operation) creates this graph and runs a Cypher pattern query. Multi-hop traversal is the motivating operation; identity, uniqueness, indexes, and path-expansion limits still require a design.
+That was the point of an article by Edgar Codd in June 1970. He takes a few facts about parts and projects, shows five different trees for them, and observes that a program written for one of them must fail on at least three of the others. His article begins with the sentence:
 
-## Compare representations by the rules they preserve
+> Future users of large data banks must be protected from having to know how the data is organized in the machine (the internal representation).
+>
+> E. F. Codd, [A Relational Model of Data for Large Shared Data Banks](https://www.engineering.upenn.edu/~zives/03f/cis550/codd.pdf), Communications of the ACM 13(6), 1970
 
-| Business requirement | Relational example | Question in another representation |
-|---|---|---|
-| An order identifies a real customer | Foreign key plus required value | Who validates a referenced customer document or node? |
-| One preference record per customer | Reference also made primary key | How is record or edge uniqueness enforced? |
-| One order has several priced lines | `order_items` relationship entity | Are lines embedded or independently addressable? |
-| Current price edits do not rewrite history | Separate current and purchase prices | Which document field or relationship property owns each fact? |
-| A category move cannot create a cycle | Extra tree invariant beyond the foreign key | How does traversal detect or prevent an invalid path? |
-| Events are queried by customer and month | Can be filtered and indexed | Does the partition scheme target that exact query? |
+His proposal was the table. A table has no top and no bottom. It says what is true, and not from where one has to come. And a question to tables says what is wanted and names no way. To find the way is the job of the machine, which is what the [planner](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/03_database_management_systems_dbms_.md#which-way) does today.
 
-The choice affects how much the DBMS can enforce directly and how much transaction logic the application must supply. It also affects the cost of new queries and changes to relationships.
+## How long are the ways?
 
-Model expected edge cases before optimizing: guest checkout, split shipments, refunds, multiple currencies, discounts, repeated products, or anonymization. This tutorial deliberately omits those features. They should be explicit extensions when needed, rather than hidden assumptions in the schema.
+How bad is the wrong tree? The program [`paths.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/01_introduction_to_databases/paths.py) takes a million orders of the shop, arranges them in both trees, and counts how many records it meets before it knows the answer to two questions. In the last line every record exists once, and the records are tied together by numbers with an index:
 
-## Practice and check your understanding
+<!-- run: python big -->
+```console
+$ python -m paths
+                           what is in order 500,000?   who has bought book 20?
+tree, customers on top                       275,662                 2,870,490
+tree, books on top                         1,820,990                     9,288
+every record once                                  5                    27,862
+```
 
-1. Why does quantity belong on an order item rather than on the product record?
-2. Which declaration makes customer preferences at most one-to-one?
-3. Why can line number 1 appear in both orders 101 and 102?
-4. After the price update, why does order 101 still use 1500 for product 10?
-5. Can the category foreign key prevent every cycle? Explain a counterexample.
-6. How is an ER diagram different from a database product?
-7. Which supplier relationship is many-to-many, and how does the junction table encode it?
-8. How does an object database differ from an ORM backed by relational tables?
-9. Which request motivates embedding order lines, and which new request might make the design harder?
-10. Identify a conceptual, logical, and physical decision in the example.
+![The counts on a logarithmic axis. For the contents of an order both trees need hundreds of thousands of records and the linked records five. For the buyers of a book the tree with the books on top needs 9,288, the linked records 27,862 and the other tree almost three million](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/01_introduction_to_databases/04_data_models_paths.svg)
 
-Continue with [requirements analysis](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/01_requirements_analysis.md) to discover these rules systematically, then [normalization](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/02_normalization.md) to reason about dependencies and repeated facts. Use the [glossary](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/05_glossary.md) to look up terms from this chapter.
+The tree with the books on top is the best of all for the question about a book. Order, customer and number of copies lie together in one record, so 9,287 sales mean 9,287 records and one for the book. The tables need three for each sale, the line, the order and the customer:
+
+$$
+1+3\cdot9{,}287=27{,}862 .
+$$
+
+So a tree beats the tables if you come from the right side, and that is no small thing. From the wrong side it is hopeless. With the contents of the order even the left tree was the wrong one. It would have been quick if we had known the customer, but a parcel on the packing table has only a number. The linked records do well with both questions, and nobody had to foresee them.
+
+There was also an attempt to have the best of both, the **network model**. In a system such as [IDMS](https://en.wikipedia.org/wiki/IDMS) each record exists once and carries pointers to its neighbors, so that one can go from the order to its lines and also from the book to its lines. The records on the way are as few as in the last line of the table. But the program still had to walk from pointer to pointer by itself, and if somebody changed the chains, it had to be rewritten. With tables the ways are as short, and nobody has to know them.
+
+## What has come back
+
+The trees have returned. A **document**, as in MongoDB, is a small tree, and `{order: 101, items: [...]}` is the left picture from the middle down. That is a good choice if your program always comes from the top, and now you know the question to ask first: is there somebody who will come from the other side? The note on [document modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/05_document_modeling.md) weighs this for each part of an order.
+
+The network has returned as well, in the form of [graph databases](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/08_graph_modeling.md). They store things and the arrows between them, but this time with a language that describes the path, so that the program does not walk by itself. [Wide-column stores](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/07_wide_column_modeling.md) go in the opposite direction and build a table for each question, with copies in all of them.
+
+And there are the objects of a programming language, in which a customer has a list of orders, an order has a customer, and a printed book and an audio book are two kinds of the same thing. **Object databases** store such objects as they are. More often one leaves the data in tables and lets a library translate between the two, an [object-relational mapper](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/01_introduction_to_orm.md).
+
+And if the thing itself is a tree, such as the departments of a shop with their subdepartments? Then a table can hold it too. Each row names its parent, and [a query can follow them](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/09_hierarchical_data.md) down to the last leaf.
+
+## Questions
+
+<details>
+<summary>1. A library lends books. "A book can be borrowed by a member." The librarian says it is one to many, because a member can have several books at home, and a book can be with one member only. Which question has nobody asked?</summary>
+
+Whether the library wants to know who had the book before. At a given moment a book is with one member, but over the years it is with many, and then the relationship is many to many. It needs a table `loans` with the dates of borrowing and returning. And there is a second trap in the word "book". The library may own three copies of the same title. A member borrows a copy, not a title, so there are two entities.
+
+</details>
+
+<details>
+<summary>2. Why is the quantity not stored in <code>products</code>, although it is a number of books?</summary>
+
+Because it is a fact about a pair. "Two copies" is true for *Database Basics* in order 101, and one copy is true for the same book in order 102. In the row of the book there is room for one number only. A good test for the place of an attribute is to say the sentence in full: "the quantity of *which book* in *which order*?" All that you had to name belongs to the key of the table.
+
+</details>
+
+<details>
+<summary>3. Each employee has one desk and each desk belongs to one employee. Two tables or one?</summary>
+
+It depends on the "none". If every employee always has a desk and nobody needs to know anything about empty desks, one table is enough, with the desk as a column. If there are desks without an employee, their location and size have to stand somewhere, and then two tables are right. The desk number goes into the row of the employee, with `UNIQUE`, so that no two people get the same one.
+
+</details>
+
+<details>
+<summary>4. The tree with the books on top needs 9,288 records and the tables 27,862. Why does one not simply keep both trees and always use the better one?</summary>
+
+One can, and big systems do it. Then every order has to be written into both, a new address of a customer has to be changed in thousands of places, and if one of the writes is lost, the two trees tell different stories. That is a price that you pay every day, for a question that may be asked once a month. Tables with an index are quick enough for both in most cases. When it does pay is the subject of the note on [denormalization](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/03_denormalization.md).
+
+</details>

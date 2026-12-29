@@ -1,0 +1,5 @@
+line-length = 110
+
+[lint]
+# subprocess results are checked by hand, with better messages
+ignore = ["PLW1510", "RUF012", "BLE001", "EXE001", "E402"]

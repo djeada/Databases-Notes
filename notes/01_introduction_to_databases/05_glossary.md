@@ -1,257 +1,243 @@
 # Database Glossary
 
-Use this as a **lookup reference**, not a lesson to memorize linearly. Start with data and keys, then SQL, transactions, storage, distribution, and analytics. A term describes a specific role: a key, constraint, index, and join are not interchangeable simply because all four appear in one query.
+On your second day in a new job somebody says in a meeting:
 
-## Start from one customer-order relationship
+> The primary is at its limit. Since the migration the planner takes a sequential scan on the orders, which throws everything else out of the buffer pool, and the replicas have thirty seconds of lag. We need a covering index, and for the reports a materialized view. Sharding can wait.
 
-In `orders.customer_id`, **table** means the collection named `orders`, **column** means the field named `customer_id`, and **value** means a particular identifier such as `1`. The **schema** declares that this field is required and references an existing customer. A **row** is one order containing that value alongside its identifier and date.
+Everybody nods. This note is for the evening after such a meeting. It explains the words of these notes in one or two sentences each, always with the bookshop as the example, and says where you find the whole story. Nobody reads a glossary from front to back, but three things at the beginning are worth it: the picture, the words that a database uses for itself, and the words that mean two things. The sentence above is translated at the end.
 
-A **primary key** identifies the order itself. A **foreign key** checks its customer reference. A **join** uses the matching values to assemble a result. An **index** offers a way to find matching rows with less search work. These are four different mechanisms, even when they involve the same identifier.
+## Eight words in one picture
 
-If a term remains unclear, use the examples in the [introduction](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/01_databases_intro.md), [technology comparisons](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/02_types_of_databases.md), [DBMS walkthrough](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/03_database_management_systems_dbms_.md), or [modeling exercise](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md). The tables below are a lookup aid, not a replacement for those explanations.
+![The tables orders and customers with labels: table, row or record, column or field, value, primary key, foreign key, NULL, and an empty text, which is not NULL](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/01_introduction_to_databases/05_glossary_anatomy.svg)
 
-## Data and structure
+A **primary key** and a **foreign key** are rules about columns. They say that no order number occurs twice, and that each customer number in `orders` exists in `customers`. A **join** is not a rule but part of a question. It uses the two columns to put an order and its customer side by side. An **index** is neither. It is a sorted directory that makes the search quicker. All four have to do with the same numbers, and that is why they are so often mixed up.
 
-| Term | Plain-language meaning and example |
-|---|---|
-| Database | An organized collection of data, such as the bookstore's customers and orders |
-| DBMS | Database management system: software that stores, queries, and manages the database; SQLite is one example |
-| Relational database / RDBMS | A database based on relations, represented as tables; an RDBMS is the software managing it |
-| Table | A named collection of rows with defined columns, such as `customers` |
-| Row / record | One entry, such as Alice's customer record |
-| Column / field | One named attribute, such as `email`; SQL client columns also describe query results |
-| Data type | A description of permitted values and operations, such as an integer or date; enforcement differs by engine |
-| Schema | The database's structural definitions; in some engines, also a named namespace containing objects |
-| Primary key | The chosen identifier for each row, such as `customer_id`; it may contain multiple columns |
-| Foreign key | A constraint requiring a reference to match an eligible key in another or the same table, except for permitted nulls |
-| Composite key | A key made from multiple columns, such as `(order_id, line_number)` |
-| Constraint | A declared rule the database checks, such as requiring a distinct email |
-| `UNIQUE` | Rejects duplicate key values; the treatment of null values depends on the engine and options |
-| `NOT NULL` | Requires a value to be present; an empty string is still a value |
-| `CHECK` | Rejects rows when its expression is false; an unknown result caused by nulls generally passes |
-| `NULL` | A marker for a missing or unknown value, distinct from zero and an empty string |
-| Cardinality | In modeling, how many entities can be related, such as one customer to many orders; in query planning, an estimated or actual row count |
-| Entity / instance | A type of tracked thing / one occurrence; Customer is a type and Alice is an instance |
-| Attribute | A named fact about an entity, such as its email address |
-| Optionality | Whether a relationship is required; a customer can exist with zero orders |
-| ER model | Entity-relationship model: a conceptual description of entities, attributes, and relationships |
-| Conceptual / logical / physical model | Business meaning / representation in a chosen model / engine-specific types, indexes, and storage |
-| Junction table | A table representing pairings in a many-to-many relationship, such as suppliers and products |
-| Normalization | Organizing tables around their dependencies to avoid repeated facts and update anomalies |
-| Denormalization | Deliberately storing derived or repeated information, often to reduce measured read costs; copies need maintenance |
+You can ask a database about its own words. PostgreSQL knows of the table `orders`:
 
-For examples, see [data models](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md), [normalization](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/02_normalization.md), and [data integrity](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/05_data_integrity.md).
-
-## SQL and queries
-
-| Term | Plain-language meaning and example |
-|---|---|
-| SQL | Structured Query Language: a language for querying and managing relational data |
-| Dialect | An engine's particular SQL syntax and behavior; SQLite and PostgreSQL differ |
-| Query | A request for information; “SQL statement” also includes commands that change data or structure |
-| `SELECT` | Produces a result from expressions, tables, or other query inputs |
-| `INSERT` / `UPDATE` / `DELETE` | Add rows, change rows, or remove rows |
-| `WHERE` | Keeps rows for which its condition is true |
-| `ORDER BY` | Specifies result ordering; without it, do not depend on row order |
-| `JOIN` | Combines rows from inputs according to a condition or, for a cross join, every pairing |
-| Alias | A name used in a query, such as `c` for `customers` |
-| Subquery | A query inside another statement, such as a query calculating an average for a filter |
-| Aggregate | A calculation over multiple rows, such as `SUM(quantity)` |
-| `GROUP BY` | Forms groups of rows so aggregates can be calculated for each group |
-| Window function | Calculates across related rows while retaining individual result rows, such as a running total |
-| View | A named query that can be used like a table; an ordinary view does not store a separate result snapshot |
-| Materialized view | A stored query result maintained or refreshed according to the engine and configuration |
-| Stored procedure | A named routine invoked to perform database work; available syntax and capabilities vary |
-| Function | A routine that computes a result; SQL functions vary in supported inputs, results, and effects |
-| Trigger | Database logic invoked by specified events, such as inserting a row |
-| Driver / client | A library providing database access / a program that sends database requests |
-| Connection | A database session or access handle; related transaction work must use the intended connection |
-| Catalog | Engine-maintained metadata describing database objects |
-| Optimizer / executor | Components that choose a query strategy / perform its operations |
-| Bound parameter | A value passed separately from SQL text through a driver's placeholder mechanism |
-| SQL injection | Untrusted input changes SQL structure because it was assembled into executable query text |
-| DDL / DML / DCL / TCL | Common labels for defining objects, working with rows, controlling access, and controlling transactions |
-
-Start with the runnable [SQL introduction](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/01_intro_to_sql.md). For injection prevention, see [SQL injection](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/06_sql_injection.md).
-
-## Transactions and concurrency
-
-| Term | Plain-language meaning and example |
-|---|---|
-| Transaction | Database operations grouped into a unit that can commit or roll back |
-| Commit / rollback | Accept a transaction's changes / discard its changes |
-| Savepoint | A marker allowing rollback of part of a transaction without committing the rest |
-| Autocommit | A connection mode that normally gives each statement its own transaction; driver behavior matters |
-| ACID | Atomicity, consistency, isolation, and durability: four distinct transaction guarantees |
-| Atomicity | Transactional changes are committed together or rolled back together |
-| Consistency, in ACID | Correct transactions preserve the application's required data rules |
-| Isolation | Guarantees about how overlapping transactions interact and what they can observe |
-| Durability | Acknowledged commits survive failures within the configured storage and recovery guarantees |
-| Concurrency | Operations overlap in time |
-| Lock | Coordination that prevents conflicting operations on a resource |
-| Deadlock | Transactions wait on resources held by one another in a cycle; the engine usually aborts one to make progress |
-| MVCC | Multi-version concurrency control: readers can use appropriate versions of data while other transactions change it |
-| Snapshot | A view of data at a defined point or visibility boundary; its lifetime depends on the engine and isolation level |
-| Serializable | Successful transactions have an outcome equivalent to some serial execution order; failures can require retries |
-| Invariant | A condition that must remain true, such as stock never becoming negative |
-
-See [transactions](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/01_transactions_intro.md) before [concurrency control](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/01_shared_vs_exclusive_locks.md).
-
-## Storage and performance
-
-| Term | Plain-language meaning and example |
-|---|---|
-| Index | An extra access structure that can reduce lookup work; maintaining it also costs space and writes |
-| Query plan | The engine's chosen operations for executing a query, such as a scan followed by a sort |
-| Scan | Read rows or entries and test them, rather than locating only specific matches |
-| Selectivity | How much of the input a condition matches; a filter matching few rows is often called highly selective |
-| Page | A chunk used to organize database storage and memory management |
-| Buffer pool / page cache | Memory holding database pages so they can be reused without another engine storage read |
-| Cache | A reusable copy of data or results; different cache layers have different freshness rules |
-| WAL | Write-ahead log: recovery information persisted before corresponding data-page changes |
-| Checkpoint | An engine-specific recovery progress boundary, often coordinated with flushing data |
-| Row-oriented storage | Keeps a record's fields together, commonly suited to short record operations |
-| Column-oriented storage | Keeps values of the same column together, commonly suited to broad analytical scans |
-| In-memory database | Keeps its main working data in memory; persistence and recovery are separate design choices |
-| Vertical scaling | Increase the resources of a machine, such as memory or CPU |
-| Horizontal scaling | Add machines; useful work must still be distributed among them |
-
-See [row and column storage](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/02_row_based_vs_column_based_databases.md), [pages](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/04_database_pages.md), and [indexing](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/05_indexing.md).
-
-## Distribution and database models
-
-| Term | Plain-language meaning and example |
-|---|---|
-| Node | A machine or participating process in a distributed system |
-| Partitioning | Divide a dataset into subsets, such as orders grouped by month |
-| Sharding | Distribute horizontal subsets across nodes and route operations to the owning shard |
-| Shard key | The value used to choose a shard, such as a customer identifier |
-| Replication | Maintain copies of data by transferring changes between nodes |
-| Primary / replica | A node accepting writes / a node maintaining a copy, in a common single-writer design |
-| Replication lag | A replica has not yet received or applied the latest changes |
-| Failover | Transfer a failed node's serving or writing role to another node |
-| Network partition | A communication break that prevents some nodes from reaching others |
-| CAP | During a network partition, a distributed read/write service cannot guarantee both linearizability and a successful response to every request at a non-failing node |
-| Linearizability | Operations appear to take effect at a single point between invocation and completion, respecting real-time order |
-| Eventual consistency | If updates stop and communication recovers, replicas are expected to converge |
-| BASE | An informal description of some systems favoring availability and eventual convergence; it is not a precise universal alternative to ACID |
-| NewSQL / distributed SQL | Informal label / architecture emphasizing relational SQL and transactions with distributed implementation; CockroachDB and Spanner are examples |
-| NoSQL | An umbrella label for models such as document, key-value, wide-column, and graph; guarantees depend on the product |
-| Hierarchical model | Records organized through parent–child structure, as with segments in IBM IMS |
-| Network model | Historical record navigation through named owner/member sets, associated with IDMS |
-| Object database / OODBMS | Stores persistent object state and identity through an object model; ObjectDB is an example |
-| JPA / JPQL | Jakarta Persistence API for Java persistence / its object-oriented query language; the backend can be an ORM-based relational system or an object database |
-| Document database | Stores records as documents with fields and potentially nested values |
-| BSON | MongoDB's binary document representation with JSON-like structures and additional data types |
-| Collection | A group of documents in MongoDB, analogous in some uses to a table but with different rules |
-| Embedding / referencing | Store related values inside a document / store an identifier referring to another record |
-| Key-value store | Retrieves a value primarily by its associated key |
-| Wide-column database | Organizes data around partition and clustering keys for defined access patterns; distinct from columnar analytical storage |
-| Keyspace | Cassandra namespace with replication configuration |
-| Partition key / clustering key | In Cassandra, fields identifying a data group / fields identifying and ordering records within that group |
-| Column family / qualifier | In HBase, a declared group of columns / the name of one field within that group |
-| Graph database | Represents entities and connections for relationship traversal |
-| Node / edge / property | Graph entity / connection between entities / a value on an entity or connection |
-| Cypher | Neo4j's graph-pattern query language |
-| TTL | Time to live: the configured lifetime of an entry; Redis can expire a session key after a chosen interval |
-| Eviction | Removal of cached entries to make room, distinct from expiry due to age |
-
-See [database types](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/02_types_of_databases.md) and [distributed databases](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/01_distributed_database_systems.md).
-
-## Analytics, operations, and tools
-
-| Term | Plain-language meaning and example |
-|---|---|
-| OLTP | Online transaction processing: many short operational reads and writes |
-| OLAP | Online analytical processing: reports and calculations over many records |
-| Data warehouse | An analytical store combining data for reporting, often with historical records |
-| ETL / ELT | Extract-transform-load / extract-load-transform: different placements of transformation in a data pipeline |
-| Big data | Data whose scale, rate, or complexity motivates specialized storage or processing; no universal size threshold |
-| Hadoop / HDFS | A distributed data-processing ecosystem / its distributed filesystem |
-| MapReduce | A computation model that maps input records and combines grouped intermediate results |
-| Spark | A distributed processing engine with SQL and other interfaces |
-| ORM | Object-relational mapper: translates between application objects and relational database operations |
-| Backup | A preserved copy intended for later restoration, rather than only ongoing replication |
-| RPO / RTO | Recovery point objective: acceptable data-loss window / recovery time objective: acceptable time to restore service |
-| Migration | A controlled change to schema or data between application versions or systems |
-
-Product names are introduced in the [engine chapters](https://github.com/djeada/Databases-Notes/blob/main/README.md#database-engines), where their capabilities have context. Start [data warehousing](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/01_data_warehousing.md) after practicing aggregates and joins.
-
-## Apply SQL null semantics to real values
-
-Run this standalone SQLite example in a fresh database:
-
+<!-- run: postgres -->
 ```sql
-CREATE TABLE glossary_contacts (
-    contact_id INTEGER PRIMARY KEY,
-    phone TEXT
-);
-INSERT INTO glossary_contacts VALUES (1, '555-0100'), (2, NULL), (3, '');
+SELECT table_catalog AS database, table_schema AS schema, table_name AS "table",
+       column_name AS "column", data_type AS type
+FROM information_schema.columns WHERE table_name = 'orders';
 
-SELECT COUNT(*) AS rows,
-       COUNT(phone) AS supplied_phone_values
-FROM glossary_contacts;
+SELECT conname AS "constraint", pg_get_constraintdef(oid) AS rule
+FROM pg_constraint WHERE conrelid = 'orders'::regclass AND contype IN ('p', 'f');
+
+SELECT indexname AS index FROM pg_indexes WHERE tablename = 'orders';
+```
+```text
+ database | schema | table  |   column    |       type
+----------+--------+--------+-------------+-------------------
+ shop     | public | orders | order_id    | integer
+ shop     | public | orders | customer_id | integer
+ shop     | public | orders | order_date  | date
+ shop     | public | orders | status      | character varying
+(4 rows)
+
+       constraint        |                            rule
+-------------------------+-------------------------------------------------------------
+ orders_customer_id_fkey | FOREIGN KEY (customer_id) REFERENCES customers(customer_id)
+ orders_pkey             | PRIMARY KEY (order_id)
+(2 rows)
+
+    index
+-------------
+ orders_pkey
+(1 row)
 ```
 
-| rows | supplied_phone_values |
-|---|---|
-| 3 | 2 |
+The primary key and the index have the same name here. PostgreSQL has built the index by itself, because without it it would have to read the whole table to find out whether a new number is already taken. For the foreign key there is none. If you want one, [you have to create it](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/05_indexing.md).
 
-`COUNT(*)` counts every row. `COUNT(phone)` counts non-null phone values, so the empty string counts while `NULL` does not. A non-null value is not automatically a usable phone number.
+## Words that mean two things
 
-```sql
-SELECT contact_id
-FROM glossary_contacts
-WHERE phone IS NULL
-ORDER BY contact_id;
-```
-
-This returns contact 2. `IS NULL` tests the missing-value marker; `phone = NULL` does not provide the same test because ordinary comparison with null produces an unknown result. Contact 3 has a present but empty string.
-
-**Incorrect vs correct predicates for the sample:**
-
-| Predicate | Contacts returned | Why |
+| Word | One meaning | The other |
 |---|---|---|
-| `phone = NULL` | None | The comparison is unknown, not true |
-| `phone IS NULL` | 2 | Tests the missing-value marker |
-| `phone = ''` | 3 | Tests an actual empty string |
-| `phone IS NOT NULL` | 1 and 3 | Includes the empty string as a present value |
+| database | the data, "the shop's database" | the program, "PostgreSQL is a database". Strictly this is the DBMS |
+| schema | the definitions of all tables and rules | in PostgreSQL also a kind of folder for tables, such as `public`. In MySQL another word for database |
+| cardinality | in a drawing: how many orders a customer can have | in a query plan: how many rows a step produces |
+| consistency | the C in ACID: the rules of the data hold after each transaction | in a distributed system: all copies show the same state |
+| partition | a part of a table, such as the orders of one month | a break in the network that cuts servers off from each other |
+| primary | the primary key of a table | the server that accepts the changes |
+| node | a server in a distributed system | a thing in a graph, such as a customer |
+| cluster | several servers that work together | in PostgreSQL also all databases of a single server |
+| index | a sorted directory of a table | in Elasticsearch the collection of documents itself |
+| column store | values are stored column by column, as in DuckDB | not the same as a wide-column store such as Cassandra, which keeps rows together |
+| key | something that identifies a row | in encryption the secret with which data are locked |
 
-To inspect the difference yourself, run `SELECT contact_id FROM glossary_contacts WHERE phone = ''; ` and compare it with the `IS NULL` query above. Neither `NULL` nor an empty string is proof of a valid phone number.
+If a sentence makes no sense, try the other meaning first.
 
-## Keep product names separate from model definitions
+## Tables and rules
 
-A product name tells you which implementation to investigate; it does not stand in for a model definition or a performance guarantee.
-
-| Technology | Meaning and concrete context |
+| Term | Meaning |
 |---|---|
-| SQLite | Embedded relational engine; the first chapter creates tables through its shell and Python interface |
-| PostgreSQL | Client-server relational engine; the DBMS note creates a database, examines plans, and exports a practice database |
-| MySQL / SQL Server / Oracle Database | Other relational engines with their own dialects, storage, drivers, and operational tools |
-| MongoDB | Document DBMS; the types note inserts catalog documents and queries a nested language field |
-| Couchbase | Provides key-addressed document storage and SQL++ querying; its API differs from MongoDB's |
-| Redis | Key-addressed structures with expiration and persistence options; the chapter demonstrates sessions and carts |
-| Apache Cassandra | Distributed wide-column DBMS with query-oriented partitions; the chapter creates an events table in CQL |
-| HBase / Bigtable | Wide-column systems with keyed rows and column families; do not treat them as identical to Cassandra |
-| Neo4j | Property-graph DBMS; the chapter creates follows/likes relationships and queries them in Cypher |
-| IBM IMS / IDMS | Hierarchical / network-model technologies; the modeling note distinguishes their native structures from relational illustrations |
-| ObjectDB | Object-oriented database for Java persistence; the modeling note defines and queries an entity |
-| DuckDB / ClickHouse | Analytical SQL engines with columnar storage; storage layout is separate from whether SQL is supported |
-| CockroachDB / Google Spanner | Distributed SQL examples; the DBMS chapter connects their coordination mechanisms to a credit-transfer transaction |
-| Amazon RDS | Managed relational database service; the selected engine still determines SQL and many behaviors |
-| Amazon Aurora | Managed relational technology with MySQL-compatible and PostgreSQL-compatible editions |
-| Amazon DynamoDB | Managed key-value/document service with table keys and supported secondary access paths |
-| Amazon DocumentDB | Managed document database with a MongoDB-compatible interface; compatibility must be checked for the features used |
-| Amazon Neptune | Managed graph database family; its interfaces and capabilities are distinct from Neo4j's deployment |
-| Elasticsearch | Search and analytics engine using indexes to retrieve and aggregate matching documents; distinct from a relational table index |
-| Hadoop / Spark | Distributed storage/processing ecosystem / processing engine; covered in the Big Data chapter |
+| table, relation | rows with the same columns, such as `customers`. A database made of them is **relational**, its program an RDBMS |
+| data type | what a column may hold and what one can do with it: a whole number, a text, a date |
+| constraint | a rule that the database checks at each change |
+| `NOT NULL`, `UNIQUE`, `CHECK` | there must be a value; no value twice; a condition must hold, such as `quantity > 0` |
+| `NULL` | the mark for "not known" or "does not apply". It is neither zero nor an empty text |
+| composite key | a key made of several columns: `(order_id, line_number)` |
+| natural, surrogate key | a key that comes from the world, such as an ISBN; a number that was made up ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/03_primary_key_vs_secondary_key.md)) |
+| entity, instance, attribute | a kind of thing, a single one of them, a fact about it: customer, Alice, her address |
+| ER diagram | a drawing of the entities and of the relationships between them ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md)) |
+| optionality | whether a relationship must exist. A customer may have no order |
+| conceptual, logical, physical model | what is true in the business; the tables for it; the files and indexes |
+| junction table | the table between two others when both sides can have many, such as `order_items` |
+| normalization | cutting tables so that each fact stands in one place ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/02_normalization.md)) |
+| denormalization | storing something twice on purpose, to read faster ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/03_denormalization.md)) |
+| migration | a planned change of the tables, or a move to another system ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/03_schema_migrations.md)) |
 
-The [Couchbase document guide](https://docs.couchbase.com/go-sdk/current/concept-docs/documents.html) explains its key/document distinction. AWS's [database decision guide](https://docs.aws.amazon.com/decision-guides/latest/decision-guides/databases-on-aws-how-to-choose.html) identifies the cloud-service families; the repository's [engine chapters](https://github.com/djeada/Databases-Notes/blob/main/README.md#database-engines) develop them further.
+## Questions in SQL
 
-## Check your understanding
+| Term | Meaning |
+|---|---|
+| SQL | the language for questions and changes, "Structured Query Language" ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/01_intro_to_sql.md)) |
+| dialect | the variety of SQL that a product speaks |
+| statement, query | one complete command; one that asks for something |
+| DDL, DML, DCL, TCL | the statements that define tables, work with rows, give rights, and begin or end transactions |
+| `SELECT`, `INSERT`, `UPDATE`, `DELETE` | read, add, change and remove rows. The four together are also called **CRUD**, for create, read, update, delete |
+| `WHERE`, `ORDER BY` | the condition for the rows; the order of the result. Without `ORDER BY` there is no promise about the order |
+| join | puts rows of two tables together that belong together ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/06_joins_subqueries_and_views.md)) |
+| alias | a short name inside a query, such as `c` for `customers` |
+| subquery | a query inside another |
+| aggregate, `GROUP BY` | a calculation over many rows, such as `sum(quantity)`; once for each group ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/10_aggregate_functions.md)) |
+| window function | a calculation over neighboring rows that keeps every row, such as a running total ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/11_window_functions.md)) |
+| view | a query with a name. It is calculated each time |
+| materialized view | a query whose result is stored and refreshed from time to time ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/04_materialized_views.md)) |
+| procedure, function | a small program stored in the database ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/07_stored_procedures_and_functions.md)) |
+| trigger | a program that the database starts by itself when a row changes ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/08_triggers.md)) |
+| catalog | the tables in which the database describes itself |
+| client, driver | the program that asks; the library that it uses for that |
+| connection, session | the line between client and server, and the conversation on it |
+| parameter | a value that is sent apart from the text of the query |
+| SQL injection | an attack in which such a value was glued into the text and is executed as SQL ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/06_sql_injection.md)) |
+| ORM | object-relational mapper, a library that turns rows into objects of the program and back ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/01_introduction_to_orm.md)). JPA is the standard for it in Java |
 
-1. Why are a key, a constraint, a join, and an index not interchangeable terms?
-2. Which glossary example shows that an empty string differs from null?
-3. What is the difference between a document model and the MongoDB product?
-4. Why does a Java persistence API not tell you whether the backend is relational?
-5. Which term describes entry age, and which describes removal for memory pressure?
+## Transactions
+
+| Term | Meaning |
+|---|---|
+| transaction | several changes that count as one ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/01_transactions_intro.md)) |
+| commit, rollback | make them valid; undo them |
+| savepoint | a mark inside a transaction to which one can go back |
+| autocommit | each statement is a transaction of its own, unless one says otherwise |
+| ACID | atomicity, consistency, isolation, durability: the four promises of a transaction |
+| [atomicity](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/02_atomicity.md) | all or nothing |
+| [isolation](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/04_isolation.md) | what transactions notice of each other while they run |
+| [durability](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/05_durability.md) | what has been confirmed survives a crash |
+| invariant | a rule that must always hold, such as "the stock is never negative" |
+| concurrency | several transactions run at the same time |
+| lock | a sign "occupied" on a row or a table ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/01_shared_vs_exclusive_locks.md)) |
+| deadlock | two transactions wait for each other, and one has to give up ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/02_deadlocks.md)) |
+| MVCC | several versions of a row exist, so that readers need not wait for writers |
+| snapshot | the state of the data that a transaction sees |
+| serializable | the strictest isolation: the result is as if all had run one after the other ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/05_serializable_vs_repeatable_read.md)) |
+
+## Storage and speed
+
+| Term | Meaning |
+|---|---|
+| page | the unit in which a database reads and writes, 8 kB in PostgreSQL ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/04_database_pages.md)) |
+| buffer pool | the pages that are kept in memory |
+| cache | any copy that is kept because it is quicker to reach ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/03_database_caching.md)) |
+| WAL, write-ahead log | the diary of changes, written before the pages |
+| checkpoint | the moment up to which all changes have reached their files |
+| planner, optimizer; executor | the part that chooses a way to the answer; the part that walks it ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/03_database_management_systems_dbms_.md)) |
+| query plan | the way that was chosen |
+| sequential scan | reading a table from the first row to the last |
+| covering index | an index that contains all columns that a query needs, so that the table is not touched ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/08_covering_partial_and_expression_indexes.md)) |
+| selectivity | the share of the rows that a condition keeps |
+| row store, column store | the values of a row lie together; the values of a column lie together ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/02_row_based_vs_column_based_databases.md)) |
+| in-memory database | the data live in memory. Whether they survive a restart is another question |
+| vertical, horizontal scaling | a bigger computer; more computers |
+
+## Many computers
+
+| Term | Meaning |
+|---|---|
+| replication | the same data on several servers ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/09_database_replication/01_intro_to_replication.md)) |
+| primary, replica | the server that accepts changes; one that copies them |
+| replication lag | how far a replica is behind |
+| failover | a replica takes the place of a failed primary |
+| partitioning, sharding | cutting a table into parts; spreading the parts over servers ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/04_partitioning_vs_sharding.md)) |
+| shard key | the column that decides where a row lives |
+| linearizable | the system behaves as if there were a single copy, and each change happened at one moment |
+| CAP | if the network breaks, a system must choose: refuse some requests, or give answers that may be out of date ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/06_cap_theorem.md)) |
+| eventual consistency | when the changes stop and the network works, all copies become equal at some time ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/07_eventual_consistency.md)) |
+| BASE | a play on the word ACID, for systems that rather answer than agree. Not a precise term |
+| NoSQL | all kinds of databases that are not made of tables |
+| distributed SQL, NewSQL | tables and SQL, spread over many servers ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/14_distributed_sql.md)) |
+
+## Other kinds of databases
+
+| Term | Meaning |
+|---|---|
+| document, collection | nested data in one piece; a group of them. BSON is the binary form in which MongoDB stores documents ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/05_document_modeling.md)) |
+| embedding, referencing | putting data inside a document; naming its key |
+| key-value store | one name, one value ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/06_key_value_modeling.md)) |
+| TTL, eviction | an entry disappears because its time is over; because the memory is full |
+| wide-column store | rows cut for one question, spread over servers ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/07_wide_column_modeling.md)). A **keyspace** is Cassandra's word for a database |
+| partition key, clustering key | in Cassandra: which rows lie together, and how they are sorted there |
+| column family, qualifier | in HBase: a group of columns, and the name of one in it |
+| graph: node, edge, property | things, arrows, and facts about both. Cypher is a language for them ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/08_graph_modeling.md)) |
+| hierarchical, network model | records as trees, or tied together by pointers. IMS and IDMS, from before the tables |
+| object database | stores the objects of a program as they are |
+
+## Reports and operation
+
+| Term | Meaning |
+|---|---|
+| OLTP | the daily work of the shop: many small requests |
+| OLAP | reports over very many rows |
+| data warehouse | a separate database for reports, with a long history ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/01_data_warehousing.md)) |
+| ETL, ELT | extract, transform, load: carrying data into the warehouse. In the second form they are put right after loading |
+| big data | more than one computer can comfortably handle. There is no fixed limit |
+| Hadoop, HDFS, MapReduce | a system for calculations on many computers, its file system, and its way of dividing the work ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/02_hadoop_and_hdfs.md)) |
+| Spark | the successor for most of these calculations ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/03_spark_sql.md)) |
+| backup | a copy for bringing data back. A replica is none, since it copies the mistakes too ([more](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/01_backup_and_recovery_strategies.md)) |
+| RPO, RTO | how much work may be lost in a disaster; how long the repair may take |
+
+## Which name is what?
+
+| Kind | Products |
+|---|---|
+| tables, on a server | PostgreSQL, MySQL, SQL Server, Oracle Database |
+| tables, inside your program | SQLite. For reports DuckDB |
+| tables for reports, column by column | ClickHouse, DuckDB |
+| tables on many servers | CockroachDB, Google Spanner |
+| documents | MongoDB, Couchbase |
+| keys and values | Redis, Amazon DynamoDB |
+| wide rows | Cassandra, HBase, Google Bigtable |
+| graphs | Neo4j, Amazon Neptune |
+| search in texts | Elasticsearch, OpenSearch |
+| rented tables | Amazon RDS runs PostgreSQL, MySQL and others for you. Amazon Aurora is a system of its own that behaves like PostgreSQL or MySQL |
+
+The chapter on [products](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/07_choosing_database.md) says more about most of them.
+
+## The meeting, translated
+
+The server that accepts all changes has too much to do. Since the tables were changed, PostgreSQL finds the orders by reading the whole table. This fills its memory, and the pages that others need have to be fetched from the disk again. The servers with the copies show the state of thirty seconds ago. The proposal: a directory in which the frequent question finds all it needs, without the table, and a stored result for the reports. Spreading the data over several servers is a big step, and nobody has shown yet that it is needed.
+
+Sounds reasonable. The next question in the meeting should be how long the query takes and [what its plan looks like](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/07_execution_plans_statistics_and_cardinality.md).
+
+## Questions
+
+<details>
+<summary>1. "We don't need a backup, we have three replicas." Which two terms have been mixed up, and what goes wrong?</summary>
+
+A replica repeats what the primary does, usually within a second. That helps if a server burns down. If somebody deletes the orders of last year by mistake, the replicas delete them too. A backup is a state from the past that no later command can reach.
+
+</details>
+
+<details>
+<summary>2. A colleague says that the cardinality of the relationship is one to many, and the cardinality of the step is 4,493. Which kind of document is she looking at in each case?</summary>
+
+First at an ER diagram: one customer, many orders. Then at a query plan: a step has produced, or is expected to produce, 4,493 rows. They have something to do with each other. "Many" in the drawing is a permission, and the plan shows how many it has become for this customer.
+
+</details>
+
+<details>
+<summary>3. "Our data are consistent, because we use transactions, and the replicas are consistent too." Is the second half of the sentence justified by the first?</summary>
+
+No. The first is the C in ACID: after each transaction the rules hold, no order without a customer. The second means that the copies are equal to the original at this moment, and transactions on the primary do not promise that. A replica with a lag of thirty seconds shows data in which every rule holds, only they are thirty seconds old.
+
+</details>

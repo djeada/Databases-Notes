@@ -1,354 +1,395 @@
-# Triggers: Run Database Logic When Data Changes
+# Triggers: Code That Runs by Itself
 
-A **trigger** runs automatically in response to specified writes; its effects are part of the database write, not a separate background job. This chapter makes the hidden work visible: first log a real price change, then test an unchanged value, rollback, and a rejected state transition. Prefer an ordinary constraint when the rule needs no trigger.
+"Since when does this book cost 16 dollars, and who has decided that?" Nobody in the shop can say. The table `products` knows the price of today and nothing about yesterday. There are two programs that change prices, and now and then somebody types an `UPDATE` by hand. You could ask all of them to write down every change. One of them will forget it.
 
-This note uses **SQLite** and the fresh [bookstore setup](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/01_intro_to_sql.md). We will record changes to product prices, then see what happens when the surrounding transaction rolls back.
+All of them go through the database, though. A **trigger** is a piece of code that is tied to a table and runs whenever rows are inserted, changed or deleted, whoever does it. That makes it the right place for a history that must have no gaps. It is also code that nobody sees when reading the program. This note shows both sides.
 
-The product rows used by these examples are:
+## A history of prices
 
-| product_id | title | price_cents | stock |
-| ---: | --- | ---: | ---: |
-| 10 | Database Basics | 1500 | 5 |
-| 20 | SQL Practice | 2500 | 8 |
-| 30 | History of Computing | 1800 | 0 |
+In PostgreSQL a trigger has two parts, a [function](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/07_stored_procedures_and_functions.md) that does the work and the trigger itself, which says when:
 
-## Begin with a reason for the extra behavior
-
-Suppose staff can update prices through two different applications. Both should record the old and new price. If each application must remember an extra insert, one might forget. A database trigger can apply that behavior to updates from either application.
-
-First create a table to hold the history:
-
+<!-- run: postgres -->
 ```sql
-CREATE TABLE product_price_changes (
-    change_id INTEGER PRIMARY KEY,
+CREATE TABLE price_changes (
+    change_id  INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     product_id INTEGER NOT NULL,
-    old_price_cents INTEGER NOT NULL,
-    new_price_cents INTEGER NOT NULL,
-    changed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    old_cents  INTEGER NOT NULL,
+    new_cents  INTEGER NOT NULL,
+    changed_by TEXT NOT NULL DEFAULT current_user,
+    changed_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-```
 
-This example keeps the product identifier as historical information without a foreign key that would force a policy for later product deletion. It records price changes, not the identity of the human who caused them. Those are deliberate limits of this small example.
-
-## Define an update trigger
-
-```sql
-CREATE TRIGGER record_product_price_change
-AFTER UPDATE OF price_cents ON products
-FOR EACH ROW
-WHEN OLD.price_cents <> NEW.price_cents
+CREATE FUNCTION note_price_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    INSERT INTO product_price_changes
-        (product_id, old_price_cents, new_price_cents)
-    VALUES (NEW.product_id, OLD.price_cents, NEW.price_cents);
-END;
+    INSERT INTO price_changes (product_id, old_cents, new_cents)
+    VALUES (new.product_id, old.price_cents, new.price_cents);
+    RETURN NULL;
+END $$;
+
+CREATE TRIGGER price_change AFTER UPDATE ON products
+FOR EACH ROW WHEN (old.price_cents <> new.price_cents)
+EXECUTE FUNCTION note_price_change();
 ```
 
-Read the definition from top to bottom:
-
-- `AFTER` specifies timing relative to the row update. It does not mean after transaction commit.
-- `UPDATE OF price_cents` selects updates that mention this column.
-- `FOR EACH ROW` makes the body run separately for each qualifying row.
-- `OLD` contains the row's previous values; `NEW` contains its new values.
-- `WHEN` excludes assignments that leave the price unchanged.
-- `BEGIN ... END` groups the trigger's statements; it does not start an independent transaction.
-
-Both prices are non-null in the bookstore schema, so `<>` is sufficient here. If nullable fields were allowed, the comparison would need a deliberate null policy. SQLite documents its trigger behavior and restrictions in [CREATE TRIGGER](https://www.sqlite.org/lang_createtrigger.html).
-
-## Observe the extra write
+`old` is the row as it was, `new` the row as it will be. `FOR EACH ROW` runs the function once for every row that the statement touches, and `WHEN` lets it run only if the price is really different. Now all books shall cost at least 18 dollars:
 
 ```sql
-UPDATE products SET price_cents = 1600 WHERE product_id = 10;
-
-SELECT product_id, old_price_cents, new_price_cents
-FROM product_price_changes
-ORDER BY change_id;
+UPDATE products SET price_cents = greatest(price_cents, 1800);
+SELECT product_id, old_cents, new_cents, changed_by FROM price_changes;
+```
+```text
+UPDATE 3
+ product_id | old_cents | new_cents | changed_by
+------------+-----------+-----------+------------
+         10 |      1500 |      1800 | shop
+(1 row)
 ```
 
-| product_id | old_price_cents | new_price_cents |
-|---|---|---|
-| 10 | 1500 | 1600 |
+![The three rows of the UPDATE with their old and new price. For book 10 the price goes from 1500 to 1800 and the trigger writes a row into price_changes. For the other two old and new are equal, and nothing is written](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/03_sql/08_triggers_rows.svg)
 
-The application issued an update to `products`; the trigger also inserted a history row. Repeating the same assignment does not create another history entry:
+The statement has changed three rows, as far as the database is concerned, and one price. The history contains the one. The program that sent the `UPDATE` knows nothing of all this; it got its `UPDATE 3` and nothing else.
 
-```sql
-UPDATE products SET price_cents = 1600 WHERE product_id = 10;
-SELECT COUNT(*) AS change_count FROM product_price_changes;
-```
+`changed_by` holds the database user. If the web program uses one login for all colleagues, that will always be `web`. The program would have to say who is behind it, for instance through a setting as in the [note on functions](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/07_stored_procedures_and_functions.md#what-a-call-costs).
 
-The count result is:
+## After the row, not after the commit
 
-| change_count |
-| ---: |
-| 1 |
-
-It stays 1 because the `WHEN` condition is false.
-
-**Incorrect expectation:** because the trigger exists on `products`, every product update writes a price-history row.
-
-**Correct behavior:** the trigger watches updates **of `price_cents`** and records a row only when the old and new prices differ. This separate stock-only experiment does not add any price-history row:
+The word `AFTER` is easily misunderstood. It means after the change of the row. The trigger still runs inside the statement and inside the transaction:
 
 ```sql
 BEGIN;
-UPDATE products SET stock = stock + 1 WHERE product_id = 10;
-SELECT COUNT(*) AS price_change_count FROM product_price_changes;
+UPDATE products SET price_cents = 1;
+SELECT count(*) FROM price_changes;
 ROLLBACK;
+SELECT count(*) FROM price_changes;
 ```
-
-| price_change_count |
-|---:|
-| 1 |
-
-The rollback preserves the initial stock; the history count remains one because the stock update did not target the watched price column.
-
-## Trigger changes participate in rollback
-
-Continue from the previous exercise, where the current price is 1600:
-
-```sql
-BEGIN;
-UPDATE products SET price_cents = 1700 WHERE product_id = 10;
-SELECT COUNT(*) AS change_count FROM product_price_changes;
-ROLLBACK;
-SELECT COUNT(*) AS change_count FROM product_price_changes;
-SELECT price_cents FROM products WHERE product_id = 10;
-```
-
-The first count query returns:
-
-| change_count |
-| ---: |
-| 2 |
-
-After rollback, the count query returns 1 and the price query returns 1600:
-
-| change_count |
-| ---: |
-| 1 |
-
-| price_cents |
-| ---: |
-| 1600 |
-
-The trigger's inserted row rolls back with the price update.
-
-Consequently, this history table records accepted changes, not every attempted change or rejected statement. A security audit of unsuccessful attempts needs a different logging design.
-
-## Timing and scope vary by engine
-
-| Choice | Meaning |
-|---|---|
-| `BEFORE` | Run before the affected row or statement is applied, where supported |
-| `AFTER` | Run after the relevant change, generally still within its transaction |
-| `INSTEAD OF` | Replace the requested operation, commonly for a view |
-| Row trigger | Run for each affected row |
-| Statement trigger | Run for the statement as a whole, where supported |
-
-SQLite provides row triggers; other engines have different combinations and syntax. Do not paste a MySQL `SET NEW.column = ...` body into SQLite, or assume PostgreSQL trigger-function syntax works in every engine.
-
-## Use a constraint before writing a trigger
-
-Use `NOT NULL`, `UNIQUE`, `CHECK`, or a foreign key when they express the rule directly. Use a column default for a straightforward initial timestamp. A trigger is useful when a data change genuinely requires additional database work.
-
-The tradeoff is less visible behavior. An update may write several tables, acquire additional locks, or activate further triggers. Review multi-row updates, rollback behavior, and interactions with other triggers. Keep trigger code short and document the behavior beside the schema.
-
-## Validate a transition when the old row matters
-
-A row check can require an allowed status, but it cannot ordinarily express “a completed order must not return to open” using both the old and new versions. A SQLite trigger can reject that specific transition:
-
-```sql
-CREATE TRIGGER prevent_completed_order_reopening
-BEFORE UPDATE OF status ON orders
-FOR EACH ROW
-WHEN OLD.status = 'completed' AND NEW.status = 'open'
+```text
 BEGIN
-    SELECT RAISE(ABORT, 'completed orders cannot be reopened');
-END;
+UPDATE 3
+ count
+-------
+     4
+(1 row)
+
+ROLLBACK
+ count
+-------
+     1
+(1 row)
 ```
 
-Run this **deliberately failing** statement separately:
+With the prices, the three entries have disappeared as well. For a price history that is right, since a price that was taken back was never valid. But it means that no trigger can record failed or abandoned attempts, for the record is rolled back with them. And if a trigger sends an email, the mail goes out even if the change does not stay. Let the trigger write a row into a table of messages instead, and let another program [send them after the commit](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/02_atomicity.md#the-mail-that-cannot-be-taken-back).
 
-Input (`orders`):
+The bond holds in the other direction too. If the trigger fails, for example because the disk of the history is full, the price cannot be changed.
 
-| order_id | status |
-| ---: | --- |
-| 101 | completed |
+## Before the row: to correct and to forbid
+
+A `BEFORE` trigger sees the row before it is written. It may change `new`, or raise an error. This is how a rule can be enforced that compares the old state with the new one, which a `CHECK` cannot do. A completed order must not become open again:
 
 ```sql
--- Expected trigger error; not part of a successful script
+CREATE FUNCTION keep_completed() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF old.status = 'completed' AND new.status = 'open' THEN
+        RAISE EXCEPTION 'order % is completed and cannot be opened again', old.order_id;
+    END IF;
+    RETURN new;
+END $$;
+CREATE TRIGGER keep_completed BEFORE UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION keep_completed();
+
 UPDATE orders SET status = 'open' WHERE order_id = 101;
 ```
+```text
+CREATE FUNCTION
+CREATE TRIGGER
+ERROR:  order 101 is completed and cannot be opened again
+CONTEXT:  PL/pgSQL function keep_completed() line 4 at RAISE
+```
 
-The input status and status after the rejected update are:
-
-| order_id | status |
-| ---: | --- |
-| 101 | completed |
-
-`RAISE(ABORT, ...)` aborts the statement; it does not mean that every earlier statement in an already open transaction has been rolled back. Application error handling still owns that larger boundary.
-
-This rule prohibits one transition. It does not fully specify a state machine, and it does not validate refunds. If cancelled orders may never reopen either, declare that additional rule. Prefer a check for rules about one new row alone, and a trigger only when the old row or related work is essential.
-
-## Supply writes through a SQLite view explicitly
-
-SQLite views do not automatically accept writes. An `INSTEAD OF` trigger can give a view a narrow update interface:
+A `BEFORE` trigger in PostgreSQL has to return the row that is to be written. If it returns `NULL`, the row is skipped, without any message. A colleague copies the function in order to protect books that are still in stock, and changes `UPDATE` to `DELETE`:
 
 ```sql
-CREATE VIEW trigger_product_prices AS
-SELECT product_id, title, price_cents FROM products;
-
-CREATE TRIGGER update_price_through_view
-INSTEAD OF UPDATE OF price_cents ON trigger_product_prices
-FOR EACH ROW
+CREATE FUNCTION keep_stock() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    UPDATE products
-    SET price_cents = NEW.price_cents
-    WHERE product_id = OLD.product_id;
-END;
+    IF old.stock > 0 THEN
+        RAISE EXCEPTION 'there are still % copies of book %', old.stock, old.product_id;
+    END IF;
+    RETURN new;
+END $$;
+CREATE TRIGGER keep_stock BEFORE DELETE ON products FOR EACH ROW EXECUTE FUNCTION keep_stock();
+
+DELETE FROM products WHERE product_id = 10;
+DELETE FROM products WHERE product_id = 30;
+SELECT product_id, stock FROM products WHERE product_id = 30;
+```
+```text
+CREATE FUNCTION
+CREATE TRIGGER
+ERROR:  there are still 5 copies of book 10
+CONTEXT:  PL/pgSQL function keep_stock() line 4 at RAISE
+DELETE 0
+ product_id | stock
+------------+-------
+         30 |     0
+(1 row)
+```
+
+Book 30 has no copies and no orders. Nothing speaks against deleting it, and yet the answer is `DELETE 0`, and the book is still there. In a `DELETE` there is no new row, so `new` is `NULL`, and `RETURN new` means "skip this row". It has to be `RETURN old` here. Nobody who looks at the `DELETE` alone will ever find out why it does not work. So if a statement in your database does something odd, look at `\d products` first. At the end it lists the triggers.
+
+## What a trigger does not see
+
+The shop wants to keep deleted reviews. In MySQL a trigger can be a single statement:
+
+<!-- run: mysql -->
+```sql
+CREATE TABLE reviews (
+    review_id  INTEGER PRIMARY KEY,
+    product_id INTEGER NOT NULL,
+    stars      INTEGER NOT NULL,
+    FOREIGN KEY (product_id) REFERENCES products (product_id) ON DELETE CASCADE
+);
+CREATE TABLE deleted_reviews (review_id INTEGER, stars INTEGER);
+CREATE TRIGGER keep_review AFTER DELETE ON reviews FOR EACH ROW
+    INSERT INTO deleted_reviews VALUES (old.review_id, old.stars);
+INSERT INTO reviews VALUES (1, 30, 5), (2, 30, 2);
+
+DELETE FROM reviews WHERE review_id = 1;
+DELETE FROM products WHERE product_id = 30;
+SELECT count(*) AS reviews_left FROM reviews;
+SELECT * FROM deleted_reviews;
+```
+```text
+Query OK, 0 rows affected
+
+Query OK, 0 rows affected
+
+Query OK, 0 rows affected
+
+Query OK, 2 rows affected
+Records: 2  Duplicates: 0  Warnings: 0
+
+Query OK, 1 row affected
+
+Query OK, 1 row affected
+
++--------------+
+| reviews_left |
++--------------+
+|            0 |
++--------------+
+1 row in set
+
++-----------+-------+
+| review_id | stars |
++-----------+-------+
+|         1 |     5 |
++-----------+-------+
+1 row in set
+```
+
+Both reviews are gone, and only the first one is in the archive. The second was removed by the foreign key, together with its book, and in MySQL [such deletions do not activate triggers](https://dev.mysql.com/doc/refman/9.7/en/create-trigger.html) unless the server is configured for it. In PostgreSQL and SQLite they do. But these two have gaps of their own. In PostgreSQL `TRUNCATE` empties a table without calling the row triggers. In SQLite `INSERT OR REPLACE` deletes the old row, and its delete trigger is silent unless [`recursive_triggers`](https://www.sqlite.org/pragma.html#pragma_recursive_triggers) is switched on. And the owner of a PostgreSQL table can [switch its triggers off](https://www.postgresql.org/docs/18/sql-altertable.html). If you rely on a history without gaps, try each of these ways once with your own database.
+
+## The row that everybody waits for
+
+The shop's front page shows how many orders there were today. Counting takes time, so a trigger keeps the number up to date:
+
+<!-- run: postgres -->
+```sql
+CREATE TABLE orders_per_day (day DATE PRIMARY KEY, orders INTEGER NOT NULL);
+INSERT INTO orders_per_day SELECT order_date, count(*) FROM orders GROUP BY order_date;
+
+CREATE FUNCTION count_order() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO orders_per_day VALUES (new.order_date, 1)
+    ON CONFLICT (day) DO UPDATE SET orders = orders_per_day.orders + 1;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER count_order AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION count_order();
+```
+
+Alice and Bob buy different books at the same moment. They have nothing to do with each other:
+
+```text
+A> BEGIN;
+BEGIN
+A> INSERT INTO orders VALUES (104, 1, '2025-01-12');
+INSERT 0 1
+B> INSERT INTO orders VALUES (105, 2, '2025-01-12');
+(B waits)
+A> COMMIT;
+COMMIT
+(B goes on)
+INSERT 0 1
+B> SELECT * FROM orders_per_day ORDER BY day;
+    day     | orders
+------------+--------
+ 2025-01-10 |      1
+ 2025-01-12 |      4
+(2 rows)
+```
+
+Bob had to wait for Alice. Both orders change the counter of 12 January, and a changed row is [locked until the commit](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/01_shared_vs_exclusive_locks.md). If a purchase takes 20 ms from the first order row to the commit, the shop can now sell at most 50 orders a second, however many processors it has. Nobody has written this limit into a program. It came with a small trigger for the front page. If you need such counters on a busy table, collect single rows and add them up later, or compute the number [now and then](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/04_materialized_views.md).
+
+## The price of one call per row
+
+A row trigger runs once per row. For a sale the shop changes the prices of 100,000 books, and `EXPLAIN ANALYZE` lists the triggers with their time:
+
+<!-- run: postgres varies: /time=\S+/ -->
+```sql
+INSERT INTO products SELECT 1000 + n, 'Book ' || n, 2000, 0 FROM generate_series(1, 100000) AS n;
 
 BEGIN;
-UPDATE trigger_product_prices SET price_cents = 1800 WHERE product_id = 10;
-SELECT product_id, price_cents FROM products WHERE product_id = 10;
-SELECT COUNT(*) AS change_count FROM product_price_changes;
+EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF, SUMMARY OFF) UPDATE products SET price_cents = price_cents - 100 WHERE product_id > 1000;
 ROLLBACK;
 ```
-
-Continuing the earlier price-history exercise, the first query returns:
-
-| product_id | price_cents |
-| ---: | ---: |
-| 10 | 1800 |
-
-The second query returns:
-
-| change_count |
-| ---: |
-| 2 |
-
-Updating the base table activates its existing audit trigger as well. The rollback returns the price to 1600 and count to 1. The view trigger chooses the old product ID as the target and only writes price; it is not a general-purpose implementation for every possible update to this view.
-
-These nested effects are why readers of schema code need to know which triggers exist. A single visible update may touch several objects, and an error in the additional work can reject the original statement.
-
-## Modify a new row using PostgreSQL's trigger function
-
-PostgreSQL defines the trigger's behavior in a function returning `trigger`. Unlike SQLite's syntax, a PostgreSQL before-row function can assign fields in `NEW`:
-
-```sql
--- PostgreSQL; independent setup
-CREATE TABLE trigger_pg_notes (
-    note_id INTEGER PRIMARY KEY,
-    body TEXT NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE FUNCTION trigger_pg_stamp_note()
-RETURNS trigger
-LANGUAGE plpgsql
-AS $$
+```text
+INSERT 0 100000
 BEGIN
-    NEW.updated_at := statement_timestamp();
-    RETURN NEW;
-END;
-$$;
+                                  QUERY PLAN
+-------------------------------------------------------------------------------
+ Update on products (actual time=662.016..662.017 rows=0.00 loops=1)
+   ->  Seq Scan on products (actual time=0.028..20.338 rows=100000.00 loops=1)
+         Filter: (product_id > 1000)
+         Rows Removed by Filter: 3
+ Trigger price_change: time=1515.714 calls=100000
+(5 rows)
 
-CREATE TRIGGER stamp_note_update
-BEFORE UPDATE ON trigger_pg_notes
-FOR EACH ROW EXECUTE FUNCTION trigger_pg_stamp_note();
-
-INSERT INTO trigger_pg_notes (note_id, body) VALUES (1, 'first draft');
-UPDATE trigger_pg_notes SET body = 'revised draft' WHERE note_id = 1;
-SELECT note_id, body, updated_at FROM trigger_pg_notes;
+ROLLBACK
 ```
 
-Initial input row:
-
-| note_id | body |
-| ---: | --- |
-| 1 | first draft |
-
-Result (timestamp varies with execution time):
-
-| note_id | body | updated_at |
-| ---: | --- | --- |
-| 1 | revised draft | statement timestamp |
-
-The exact timestamp depends on execution time. `RETURN NEW` supplies the row version to write. `CURRENT_TIMESTAMP` in PostgreSQL represents the transaction's start time; using `statement_timestamp()` here deliberately records the statement's start instead. Neither timestamp is automatically a precise commit time.
-
-A default handles the initial insert, while a trigger handles later updates. MySQL permits assignments with its own `SET NEW.column = ...` syntax in a before trigger. The same requirement can therefore have different executable forms across engines.
-
-## Handle all affected rows in SQL Server
-
-SQL Server DML triggers operate per statement. Its `inserted` and `deleted` tables can contain multiple rows. A trigger that picks one scalar value from them can miss changes during a bulk update. This independent example records every changed price with a set-based insert:
+There is another kind that runs once per *statement*. It gets the changed rows as two tables, whose names one can choose, and joins them:
 
 ```sql
--- SQL Server; use SSMS or sqlcmd for GO
-CREATE TABLE dbo.TriggerProducts (
-    ProductId INT PRIMARY KEY,
-    PriceCents INT NOT NULL
-);
-CREATE TABLE dbo.TriggerPriceHistory (
-    ProductId INT NOT NULL,
-    OldPriceCents INT NOT NULL,
-    NewPriceCents INT NOT NULL
-);
-INSERT INTO dbo.TriggerProducts VALUES (10, 1500), (20, 2500);
-GO
-CREATE TRIGGER dbo.RecordTriggerPrices
-ON dbo.TriggerProducts
-AFTER UPDATE
-AS
+DROP TRIGGER price_change ON products;
+
+CREATE FUNCTION note_price_changes() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    SET NOCOUNT ON;
-    INSERT INTO dbo.TriggerPriceHistory (ProductId, OldPriceCents, NewPriceCents)
-    SELECT i.ProductId, d.PriceCents, i.PriceCents
-    FROM inserted AS i
-    JOIN deleted AS d ON d.ProductId = i.ProductId
-    WHERE i.PriceCents <> d.PriceCents;
-END;
-GO
-UPDATE dbo.TriggerProducts SET PriceCents = PriceCents + 100;
-SELECT ProductId, OldPriceCents, NewPriceCents
-FROM dbo.TriggerPriceHistory ORDER BY ProductId;
-GO
+    INSERT INTO price_changes (product_id, old_cents, new_cents)
+    SELECT n.product_id, o.price_cents, n.price_cents
+    FROM old_rows AS o JOIN new_rows AS n ON n.product_id = o.product_id
+    WHERE n.price_cents <> o.price_cents;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER price_changes AFTER UPDATE ON products
+REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+FOR EACH STATEMENT EXECUTE FUNCTION note_price_changes();
+
+BEGIN;
+EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF, SUMMARY OFF) UPDATE products SET price_cents = price_cents - 100 WHERE product_id > 1000;
+SELECT count(*) FROM price_changes;
+ROLLBACK;
+```
+```text
+DROP TRIGGER
+CREATE FUNCTION
+CREATE TRIGGER
+BEGIN
+                                  QUERY PLAN
+-------------------------------------------------------------------------------
+ Update on products (actual time=844.806..844.807 rows=0.00 loops=1)
+   ->  Seq Scan on products (actual time=0.015..56.457 rows=100000.00 loops=1)
+         Filter: (product_id > 1000)
+         Rows Removed by Filter: 3
+ Trigger price_changes: time=542.025 calls=1
+(5 rows)
+
+ count
+--------
+ 100001
+(1 row)
+
+ROLLBACK
 ```
 
-Input (`dbo.TriggerProducts` before the update):
+![Time of the UPDATE itself and of the trigger, once with 100,000 calls and once with a single call. With one call per row the trigger takes longer than the UPDATE itself, with one call per statement it takes less](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/03_sql/08_triggers_cost.svg)
 
-| ProductId | PriceCents |
-| ---: | ---: |
-| 10 | 1500 |
-| 20 | 2500 |
+The same 100,000 entries were written (the one before them is from the 18 dollars at the beginning), but with one `INSERT` instead of 100,000, and in about a third of the time. In SQL Server this is the only kind. There the two tables are called [`deleted` and `inserted`](https://learn.microsoft.com/en-us/sql/relational-databases/triggers/use-the-inserted-and-deleted-tables), and the classic mistake is a trigger that reads one value from them and forgets that a statement [may have changed many rows](https://learn.microsoft.com/en-us/sql/relational-databases/triggers/create-dml-triggers-to-handle-multiple-rows-of-data).
 
-Result:
+## A trigger that calls itself
 
-| ProductId | OldPriceCents | NewPriceCents |
-| ---: | ---: | ---: |
-| 10 | 1500 | 1600 |
-| 20 | 2500 | 2600 |
-
-The join assumes product IDs are stable during the update. A mutable primary key requires a different matching policy. The trigger handles the statement's full set without a cursor.
-
-## Audit all write paths and side effects
-
-SQLite changes an existing trigger by dropping and recreating it. PostgreSQL and SQL Server provide different replace or alter mechanisms. For the SQLite practice rule, cleanup is:
+A trigger may change other tables, whose triggers then run as well. It can also hit its own table again. This one is meant to lower the price whenever something about a book changes:
 
 ```sql
--- SQLite
-DROP TRIGGER prevent_completed_order_reopening;
+CREATE FUNCTION a_bit_cheaper() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE products SET price_cents = price_cents - 1 WHERE product_id = new.product_id;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER a_bit_cheaper AFTER UPDATE ON products FOR EACH ROW EXECUTE FUNCTION a_bit_cheaper();
+
+\set SHOW_CONTEXT never
+UPDATE products SET stock = 9 WHERE product_id = 20;
+DROP TRIGGER a_bit_cheaper ON products;
+```
+```text
+CREATE FUNCTION
+CREATE TRIGGER
+ERROR:  stack depth limit exceeded
+HINT:  Increase the configuration parameter "max_stack_depth" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.
+DROP TRIGGER
 ```
 
-This removes the transition check, not the orders. Version that definition with the schema so every environment has the same behavior. Avoid assuming the firing order of several triggers supplies a reliable workflow unless the engine explicitly supports and defines that order.
+The change of the price is a change too, so the trigger calls itself until the memory for it is used up. (The hint to increase the limit is no help here. `SHOW_CONTEXT` only hides the list of the several hundred calls.) A trigger that wants to alter its *own* row should be a `BEFORE` trigger and set `new.price_cents`, without any `UPDATE`. MySQL refuses a trigger that writes to its own table right away. If several triggers wait for the same event, PostgreSQL runs them in the alphabetical order of their names, MySQL in the order in which they were created. A result that depends on that is a riddle for your successor.
 
-Triggers add work to the original statement. Audit inserts need space, indexes require maintenance, and cross-table updates acquire more locks. Recursive trigger behavior is also configurable or restricted by the engine. Test a multi-row change, a no-op update, a failure in the trigger body, and outer rollback. Long network calls and irreversible external effects are poor trigger responsibilities; recording an outbox row keeps the database-side intent transactional.
+## Writing to a view
 
-References: [PostgreSQL trigger functions](https://www.postgresql.org/docs/current/plpgsql-trigger.html) and [SQL Server multirow triggers](https://learn.microsoft.com/en-us/sql/relational-databases/triggers/create-dml-triggers-to-handle-multiple-rows-of-data).
+In SQLite [no view can be changed](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/06_joins_subqueries_and_views.md#a-name-for-a-query). An `INSTEAD OF` trigger can say what a change of the view should mean:
 
-## Check your understanding
+<!-- run: sqlite -->
+```sql
+CREATE VIEW price_list AS SELECT product_id, title, price_cents / 100.0 AS dollars FROM products;
+UPDATE price_list SET dollars = 16 WHERE product_id = 10;
 
-1. Why does `AFTER` not mean “after commit”?
-2. What do `OLD` and `NEW` refer to during a price update?
-3. Why does assigning the same price twice produce only one history row?
-4. Does this table preserve a price change that was rolled back?
-5. When would a default or constraint be clearer than a trigger?
+CREATE TRIGGER change_price_list INSTEAD OF UPDATE OF dollars ON price_list
+BEGIN
+    UPDATE products SET price_cents = CAST(round(new.dollars * 100) AS INTEGER) WHERE product_id = old.product_id;
+END;
+UPDATE price_list SET dollars = 16 WHERE product_id = 10;
+SELECT * FROM price_list;
+```
+```text
+Parse error: cannot modify price_list because it is a view
+╭────────────┬──────────────────────┬─────────╮
+│ product_id │        title         │ dollars │
+╞════════════╪══════════════════════╪═════════╡
+│         10 │ Database Basics      │    16.0 │
+│         20 │ SQL Practice         │    25.0 │
+│         30 │ History of Computing │    18.0 │
+╰────────────┴──────────────────────┴─────────╯
+```
 
-Next: [hierarchical data](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/09_hierarchical_data.md) extends the table model to trees.
+The staff can work with dollars, and the table keeps its cents. SQLite writes the body directly into the trigger and has only row triggers. PostgreSQL and [SQL Server](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-trigger-transact-sql) have `INSTEAD OF` as well, MySQL does not.
+
+## Is there something simpler?
+
+Before you write a trigger, look for a declaration that does the same. A value that must not be negative is a `CHECK`. A time of creation is a `DEFAULT`. A total of quantity times price in the same row is a generated column. All of these are visible in the table definition, cost next to nothing, and have no order in which they run. A trigger is worth it for what they cannot do: a history, a comparison of old and new, an entry in another table that must never be forgotten.
+
+If you use one, keep it short, let it do database work only, and write into the table's documentation that it exists. When you load a million rows into a table, think of it beforehand.
+
+## Questions
+
+<details>
+<summary>1. A price is changed from 1500 to 1600 and, in the same transaction, back to 1500. What is in the history after the commit, and is that right?</summary>
+
+Two rows, 1500 to 1600 and 1600 to 1500, with the same time, since `now()` is the beginning of the transaction. No customer has ever seen the price of 1600, so for the question "what did it cost at noon" they are superfluous. For the question "what has the program done" they are right. If only the committed result counts, read the history accordingly: per book and transaction take the first old price and the last new one, and leave out the pairs in which the two are equal.
+
+</details>
+
+<details>
+<summary>2. The column <code>phone</code> may be missing. A trigger should record changes of it with <code>WHEN (old.phone <> new.phone)</code>. Which changes does it miss?</summary>
+
+The first number that a customer gives, and the deletion of a number. In both cases one side is `NULL`, the comparison is unknown, and the trigger does not run. `WHEN (old.phone IS DISTINCT FROM new.phone)` treats a missing value like any other and catches all changes.
+
+</details>
+
+<details>
+<summary>3. Instead of the counter per day, somebody proposes a trigger that keeps the stock in <code>products</code> correct whenever a line is added to <code>order_items</code>. Does it have the same problem with waiting?</summary>
+
+Yes, but smaller. Purchases of the same book wait for each other, purchases of different books do not. And these purchases have to wait anyway, since somebody must decide who gets the last copy. A second danger is new, though. Two orders with the same two books in different order lock the rows crosswise, and one of them ends in a [deadlock](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/02_deadlocks.md). With a trigger, the order of the locks is the order in which the program inserts the lines, which is easy to overlook.
+
+</details>
+
+<details>
+<summary>4. After restoring a backup into a test database, the price history has twice as many rows. What could have happened?</summary>
+
+The rows of `products` and `price_changes` were loaded while the triggers were active, and some step of the restore updated prices, so that the trigger wrote its own rows besides those from the backup. `pg_dump` avoids this by creating the triggers after the data. Homemade import scripts often do not. Load into tables without triggers, or switch them off for the session that imports.
+
+</details>

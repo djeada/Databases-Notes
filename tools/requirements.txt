@@ -1,0 +1,21 @@
+# Python packages for the examples, the figures and the checks. Tried with these versions on Python 3.12.
+# The notes need the programs of the databases as well, see tools/engines.py and tools/engine_*.py.
+psycopg[binary]==3.3.11
+PyMySQL==1.2.4
+pymongo==4.20.3
+redis==8.2.1
+neo4j==6.4.1
+duckdb==2.0.1
+confluent-kafka==2.16.2
+deltalake==1.7.0
+fsspec==2026.9.0
+pyspark==4.3.0
+SQLAlchemy==2.1.10
+alembic==1.20.1
+Django==6.1.4
+peewee==4.5.5
+cryptography==51.0.1
+statsmodels==0.15.0
+numpy==2.5.5
+matplotlib==3.11.2
+ruff==0.17.8

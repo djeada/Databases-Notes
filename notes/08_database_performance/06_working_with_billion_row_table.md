@@ -1,391 +1,241 @@
 # Working with Billion-Row Tables
 
-A billion rows is not a magic threshold at which one architecture becomes mandatory. A narrow, well-indexed billion-row table with selective queries can be easier to operate than a much smaller table with wide rows, poor access patterns, heavy churn, or global scans. Start from data size, row width, query shape, write rate, retention, and maintenance windows rather than row count alone.
+A chain with a thousand shops wants to use the bookshop's software. Our shop has collected a million orders in three years, so the chain will have a billion. The first reaction in the meeting is that this needs a cluster, or at least another kind of database.
 
-At this scale, the important question is **how much data each operation touches**. The design goal is to keep ordinary requests local and bounded while moving genuinely analytical scans to systems built for them.
+Before anybody buys one, a small calculation. Three years have 95 million seconds. A billion orders in three years are eleven orders per second. One small server commits a thousand transactions per second without effort. The writing is not the problem. In this note we follow the table `orders` from a million rows to a billion. We calculate how large it gets, measure what becomes slow on the way and what does not, and make the two changes that are cheap today and very expensive later.
 
-## Challenges of Large Tables
+## How large is it?
 
-Working with extremely large tables can lead to several issues:
+An order in PostgreSQL takes [52 bytes](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/04_database_pages.md): 24 for the header of the row, 22 for the four columns, 2 to round up, and 4 for the entry in the page's directory. A page has 8,192 bytes, of which 24 are its own header, so
 
-- Queries may run slowly, impacting how responsive your application feels.
-- As data volume grows, memory, CPU, and I/O usage increase, potentially overloading system resources and leading to performance bottlenecks.
-- Routine operations such as backups, indexing, and updates become progressively slower and more resource-intensive, complicating database management.
-- A single relational server eventually has finite CPU, memory, and storage bandwidth, but relational systems can also use partitioning, replicas, distributed SQL, or sharding. Choose distribution only after measuring which resource or workload requires it.
-- Returning or materializing unbounded result sets can exhaust application memory even when the database itself is healthy; pagination, streaming, and bulk-export APIs are essential.
+$$
+\left\lfloor\frac{8168}{52}\right\rfloor=157\ \text{rows per page},\qquad
+\frac{10^9}{157}=6{,}369{,}427\ \text{pages}=52\ \text{GB} .
+$$
 
-## Scale decision ladder
+The index on `order_id` has 20 bytes for each row, 366 entries on a leaf and 285 on an inner page, as calculated in the note on [B-trees](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/06_btree_internals_and_page_splits.md). A billion rows need 2.7 million leaves, these need 9,587 inner pages, these 34, and those one root. That makes four levels and 22 GB.
 
-Before adding distributed complexity, work through cheaper options:
+Is this right? The program [`billion.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/08_database_performance/billion.py) does the same calculation, and it builds the table with one million and with ten million rows to compare. Then it measures five everyday operations on both and multiplies the times for ten million by a hundred.
 
-1. Verify the slow operation with an execution plan and representative parameters.
-2. Reduce rows and columns read.
-3. Add/adjust indexes only for demonstrated access patterns.
-4. Use keyset pagination and streaming for large result sets.
-5. Partition when pruning or lifecycle management justifies it.
-6. Archive cold data and precompute expensive repeated summaries.
-7. Add caching/read replicas when the consistency model permits it.
-8. Move broad analytics to OLAP/warehouse systems.
-9. Shard/distribute when one node cannot meet measured capacity requirements.
+<!-- run: postgres big varies: /[\d.]+ m?s\b/ /\d+ min/ / +/ -->
+```console
+$ python -m billion
+orders                      table pages   index pages   levels   together
+    1,000,000 calculated          6,370         2,744        3    0.07 GB
+    1,000,000 measured            6,370         2,745        3    0.07 GB
+   10,000,000 calculated         63,695        27,420        3    0.75 GB
+   10,000,000 measured           63,695        27,422        3    0.75 GB
+1,000,000,000 calculated      6,369,427     2,741,863        4   74.64 GB
 
-Each step introduces new maintenance and correctness trade-offs.
+                               1 million   10 million   a billion
+find one order                    0.4 ms       0.7 ms      0.7 ms
+count all orders                  0.05 s       0.54 s     54.23 s
+add a column with a default       1.7 ms       3.6 ms      3.6 ms
+index on the customer             0.51 s       5.60 s       9 min
+change order_id to BIGINT         1.37 s      13.06 s      22 min
+```
 
-## Techniques for Handling Billion-Row Tables
+The sizes agree to within two pages, so the last line of the first table deserves trust. The billion orders with their index need 75 GB. With the order lines, which are 1.8 times as many, and their index it is about 210 GB. That is a disk for a laptop.
 
-To address these challenges, several strategies can be employed:
+## What grows and what does not
 
-### Partitioning
+The second table is the important one. Its rows fall into two groups.
 
-Partitioning involves dividing a large table into smaller, more manageable pieces called partitions. This can improve performance and simplify maintenance tasks.
+![Time against the number of rows on double logarithmic axes, measured at one and ten million and continued to a billion: finding one order and adding a column stay flat at about a millisecond, counting, building an index and changing a type grow in proportion to minutes](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/08_database_performance/06_working_with_billion_row_table_growth.svg)
 
-- **Range Partitioning** organizes data into partitions based on a range of values, such as dates or numerical ranges.
-- **List Partitioning** creates partitions by grouping specific values into distinct partitions.
-- **Hash Partitioning** distributes data across partitions using a hash function, ensuring even distribution for load balancing.
-- **Composite Partitioning** combines multiple partitioning strategies, such as range and hash, to optimize for complex use cases.
+Finding one order costs the same with a million rows and with ten, and with a billion it is one more page, because the tree has one more level. The 9,622 inner pages are 79 MB and always in memory. So each search needs at most two pages from the disk, one leaf and one page of the table. The same holds for everything that goes through an index and wants a few rows: the page of an order, a customer's last twenty orders, the check of a stock. For the customer the shop is as fast as on the first day.
 
-**Example: Range Partitioning in PostgreSQL**
+Everything that touches *all* rows grows with the table. A `SELECT count(*)` that took a blink takes most of a minute, and this only if the 52 GB are in memory. From a disk that reads 2 GB per second it is 26 seconds more, and from a rented one limited to 200 MB per second more than four minutes. So the rule for a large table is a question to be asked of each statement: how many rows does it touch, and does this number grow with the table or only with the answer?
 
-Suppose you have a `transactions` table that you want to partition by year:
+Some habits that were harmless fail this test. A page number at the bottom of a list needs the total count and then [reads all pages before the wanted one](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/09_pagination_and_large_result_sets.md). `SELECT *` without a limit fills the memory of the program. And where somebody only wants to know roughly how many orders there are, the statistics know it for free:
+
+<!-- run: postgres big -->
+```sql
+SELECT reltuples::bigint AS about FROM pg_class WHERE relname = 'orders';
+```
+```text
+  about
+---------
+ 1000000
+(1 row)
+```
+
+The maintenance is hit as well. An index is built in minutes instead of half a second, and in the ordinary form nobody can write to the table meanwhile, so use [`CREATE INDEX CONCURRENTLY`](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/11_index_maintenance_bloat_and_online_operations.md). The automatic [vacuum](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/12_write_performance_vacuum_and_bloat.md) waits for a hundred million dead rows, unless it is told to come earlier. A [backup](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/01_backup_and_recovery_strategies.md) of 210 GB needs almost 18 minutes at 200 MB per second, in one direction and in the other.
+
+## The number that runs out
+
+The last line of the measurement looks like a curiosity. Who changes the type of a column? Everybody who has chosen `INTEGER` for the key of a table that grew:
 
 ```sql
--- Create partitioned table
-CREATE TABLE transactions (
-    id SERIAL PRIMARY KEY,
-    user_id INTEGER,
-    amount DECIMAL(10, 2),
-    transaction_date DATE
-) PARTITION BY RANGE (transaction_date);
-
--- Create partitions for each year
-CREATE TABLE transactions_2021 PARTITION OF transactions
-    FOR VALUES FROM ('2021-01-01') TO ('2022-01-01');
-
-CREATE TABLE transactions_2022 PARTITION OF transactions
-    FOR VALUES FROM ('2022-01-01') TO ('2023-01-01');
+INSERT INTO orders VALUES (2147483647, 1, '2026-01-01', 'open');
+INSERT INTO orders VALUES (2147483648, 1, '2026-01-01', 'open');
+```
+```text
+INSERT 0 1
+ERROR:  integer out of range
 ```
 
-- **Improved Query Performance** is achieved as queries can focus on specific partitions, reducing the overall data scanned.
-- **Simplified Maintenance** becomes possible by allowing maintenance operations like backups or repairs to be performed on individual partitions.
-- **Enhanced Scalability** is supported by distributing data across multiple disks or nodes, accommodating larger datasets efficiently.
+An `INTEGER` has 32 bits, one of them for the sign, and ends at $2^{31}-1$, a little over two billion. With a billion orders in three years the chain has used 47% of the numbers. If it keeps this pace, the shop stops selling after six and a half years, in the middle of a normal day. A sequence loses numbers with every transaction that is rolled back, so it may come sooner.
 
-### Indexing Strategies
+Changing the column to `BIGINT` writes the whole table and its indexes anew. In our calculation this takes about twenty minutes in memory, on a slow disk it can be hours, and during that time nobody can even read the orders. With a million rows it takes a second. This is the first of the two changes to make early. The larger number costs 8 bytes in each row, since the 4 additional bytes push the row over the next multiple of eight: 136 rows per page instead of 157. That is a modest price.
 
-Proper indexing is crucial for efficient data retrieval in large tables.
+If it is too late, one goes the long way: add a second column, which takes milliseconds as the table above shows, fill it in portions, keep it up to date with a trigger, and exchange the two at the end. The note on [migration](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/04_database_migration.md) treats such changes in a running shop.
 
-**B-tree Indexes**
+## Cutting it into years
 
-Ideal for columns frequently used in search conditions and range queries.
+The second change prepares the farewell. Ten years later nobody looks at the first year any more, and it should go. In one large table that means finding, deleting and cleaning up some 300 million rows. If each year is a separate piece, a **partition**, one drops the piece. How this works, and why the primary key must then contain the date, is described in the note on [partitioning](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/02_partitioning.md). Here we want to get there with a table that is already full, and without copying it.
+
+The old table becomes the first partition of a new one. We prepare what is needed while the shop is open: the new, empty table, a unique index with both columns, and the promise that all dates lie before 2026.
 
 ```sql
-CREATE INDEX idx_transactions_user_id ON transactions (user_id);
+DELETE FROM orders WHERE order_id = 2147483647;
+CREATE TABLE orders_new (LIKE orders INCLUDING DEFAULTS INCLUDING CONSTRAINTS, PRIMARY KEY (order_id, order_date))
+PARTITION BY RANGE (order_date);
+CREATE UNIQUE INDEX CONCURRENTLY orders_id_date ON orders (order_id, order_date);
+ALTER TABLE orders ADD CONSTRAINT until_2025 CHECK (order_date < '2026-01-01') NOT VALID;
+ALTER TABLE orders VALIDATE CONSTRAINT until_2025;
 ```
 
-**Bitmap Indexes**
+`NOT VALID` adds the condition for new rows at once and leaves the old ones unchecked. `VALIDATE` then reads the table once, while the shop goes on writing. Without this preparation, attaching would read all rows itself while the table is locked. Now the exchange is only a matter of names. It takes milliseconds, but it has to wait until every transaction that uses the table has ended, so choose a quiet hour:
 
-Effective for columns with low cardinality (few unique values), commonly used in data warehousing.
+<!-- run: postgres big varies: /\d+ m?s/ -->
+```sql
+SELECT now() AS start \gset
+BEGIN;
+ALTER TABLE order_items DROP CONSTRAINT order_items_order_id_fkey;
+ALTER TABLE orders DROP CONSTRAINT orders_pkey;
+ALTER TABLE orders ADD PRIMARY KEY USING INDEX orders_id_date;
+ALTER TABLE orders RENAME TO orders_until_2025;
+ALTER TABLE orders_new RENAME TO orders;
+ALTER TABLE orders ATTACH PARTITION orders_until_2025 FOR VALUES FROM (MINVALUE) TO ('2026-01-01');
+CREATE TABLE orders_2026 PARTITION OF orders FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+COMMIT;
+SELECT ceil(1000 * extract(epoch FROM clock_timestamp() - :'start')) || ' ms' AS duration;
+SELECT tableoid::regclass AS partition, count(*) FROM orders GROUP BY 1;
+```
+```text
+BEGIN
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+CREATE TABLE
+COMMIT
+ duration
+----------
+ 7 ms
+(1 row)
+
+     partition     |  count
+-------------------+---------
+ orders_until_2025 | 1000000
+(1 row)
+```
+
+A million rows have changed into a partition in the time of a single page view, and a billion would take no longer, since not one of them was touched. From here on every year gets a partition of its own, and a job has to create it [before the year begins](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/02_partitioning.md#the-year-that-is-missing).
+
+What have we paid? The key is now a pair, and nothing in the database guards the order number alone. For the same reason the foreign key of `order_items` had to go. It could only refer to both columns, and the order lines have no date. If you plan for a billion rows, copy the date into them early, and both tables can be cut in the same way.
+
+Partitions do not make the search for one order faster. The index was fast enough already, and now there is one per partition to look into. They pay when old data leave as a block, when vacuum and index builds should work on pieces, or when most queries [ask for a period](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/10_partitioning_sharding_and_data_locality.md). Choose the pieces so large that each fits into memory together with its indexes. With a billion orders in three years, one per month has 28 million rows and 2 GB.
+
+## Moving the past away
+
+If the table is not partitioned, the old orders have to be moved row by row into an archive, a second table or another server. It looks like two statements, a copy and a deletion. Let us move the finished orders of January 2023 out of a copy of this month, within one transaction, as one should. Meanwhile somebody completes the last open orders of that month:
 
 ```sql
--- Example in Oracle
-CREATE BITMAP INDEX idx_transactions_status ON transactions (status);
+CREATE TABLE january AS SELECT * FROM orders WHERE order_date < '2023-02-01';
+CREATE TABLE january_archive (LIKE january);
 ```
 
-- **Index Selective Columns** to optimize query performance by targeting columns frequently used in WHERE clauses, joins, and ORDER BY clauses.
-- **Monitor and Maintain Indexes** by periodically analyzing their usage and rebuilding them when fragmentation affects performance.
-- **Avoid Over-Indexing** to prevent degradation of write operations caused by excessive indexing.
+```text
+A> BEGIN;
+BEGIN
+A> INSERT INTO january_archive SELECT * FROM january WHERE status <> 'open';
+INSERT 0 17883
+B> UPDATE january SET status = 'completed' WHERE status = 'open';
+UPDATE 6
+A> DELETE FROM january WHERE status <> 'open';
+DELETE 17889
+A> COMMIT;
+COMMIT
+A> SELECT (SELECT count(*) FROM january) AS still_there, (SELECT count(*) FROM january_archive) AS archived;
+ still_there | archived
+-------------+----------
+           0 |    17883
+(1 row)
+```
 
-### Query Optimization
+![Two sessions: A copies the finished orders, B completes six open ones, A deletes all finished orders, including the six that were never copied](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/08_database_performance/06_working_with_billion_row_table_archive.svg)
 
-Optimizing SQL queries can significantly improve performance.
-
-**Tips for Optimization**
-
-- **Avoid SELECT \*** by retrieving only the columns required to minimize data transfer and improve query efficiency.
-- **Use Efficient Joins** by optimizing join conditions and evaluating the join order for better performance.
-- **Filter Early** in queries by applying WHERE clauses at the earliest stage to reduce the dataset size being processed.
-
-**Example**
-
-Inefficient query:
+Compare the numbers behind `INSERT` and `DELETE`. Six orders were deleted that had not been copied, and they are gone from both tables. No error was reported, and the transaction did not help, because at the default level [READ COMMITTED](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/05_serializable_vs_repeatable_read.md) every statement sees the newest state, and the two statements saw different ones. The cure is to have only one:
 
 ```sql
-SELECT * FROM transactions JOIN users ON transactions.user_id = users.id;
+INSERT INTO january SELECT * FROM january_archive;
+TRUNCATE january_archive;
+
+WITH moved AS (
+    DELETE FROM january WHERE status <> 'open' RETURNING *
+)
+INSERT INTO january_archive SELECT * FROM moved;
+```
+```text
+INSERT 0 17883
+TRUNCATE TABLE
+INSERT 0 17883
 ```
 
-Example input tables:
+`RETURNING` hands over exactly the rows that were deleted. What was not deleted is not copied, and the other way round.
 
-`transactions`
+The program [`archive_orders.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/08_database_performance/archive_orders.py) does this in a copy of the shop for the year 2023, with orders and order lines together and 10,000 orders at a time. Each batch is one statement and commits by itself. So no lock is held for long, a [replica](https://github.com/djeada/Databases-Notes/blob/main/notes/09_database_replication/02_master_standby_replication.md) can keep up, and if the program is stopped, it goes on later where it was.
 
-| id | user_id | amount | transaction_date |
-|---:|---:|---:|---|
-| 1 | 10 | 100.00 | 2022-01-10 |
-| 2 | 10 | 50.00 | 2022-01-20 |
-| 3 | 20 | 80.00 | 2021-12-31 |
-| 4 | 20 | 30.00 | 2019-05-01 |
-
-`users`
-
-| id | name |
-|---:|---|
-| 10 | Alice |
-| 20 | Bob |
-
-The unfiltered join returns:
-
-| transactions.id | transactions.user_id | amount | transaction_date | users.id | name |
-|---:|---:|---:|---|---:|---|
-| 1 | 10 | 100.00 | 2022-01-10 | 10 | Alice |
-| 2 | 10 | 50.00 | 2022-01-20 | 10 | Alice |
-| 3 | 20 | 80.00 | 2021-12-31 | 20 | Bob |
-| 4 | 20 | 30.00 | 2019-05-01 | 20 | Bob |
-
-Optimized query:
-
-```sql
-SELECT t.amount, t.transaction_date, u.name
-FROM transactions t
-INNER JOIN users u ON t.user_id = u.id
-WHERE t.transaction_date >= '2022-01-01';
+<!-- run: postgres big varies: /took [\d.]+/ -->
+```console
+$ python -m archive_orders
+                                         orders          order_items       orders_archive  order_items_archive
+before                        1,000,000   50 MB    1,820,490   91 MB            0    0 MB            0    0 MB
+after the last batch            736,468   50 MB    1,339,813   91 MB      263,532   13 MB      480,677   24 MB
+a year of new orders later    1,000,000   50 MB    1,820,490   91 MB      263,532   13 MB      480,677   24 MB
+27 transactions, the longest took 0.31 s
 ```
 
-Result of the filtered query:
+Look at the sizes. A quarter of the rows has left, and the files of the two tables are as large as before. The space inside them is free, but it lies at the front of the file, and a file can only be cut at its end. The third line shows what the work was good for all the same: a whole year of new orders fits into the holes, and the files have not grown by a page. Archiving regularly keeps a table at its size. Archiving once, when the disk is full, frees nothing, unless one can afford to [write the table anew](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/12_write_performance_vacuum_and_bloat.md) afterward.
 
-| amount | transaction_date | name |
-|---:|---|---|
-| 100.00 | 2022-01-10 | Alice |
-| 50.00 | 2022-01-20 | Alice |
+The 56 orders of 2023 that are still open have stayed where they were. And before any row goes, somebody should have asked how long the law wants the invoice kept, and whether the page "my orders" may forget it.
 
-### Materialized Views
+## Questions about everything
 
-Materialized views store the result of a query physically and can be refreshed periodically.
+The chain's managers want to know the sales by month and region, and this touches every row, whatever one does. There are three ways to answer, and they get more expensive in this order. Store the sums, as described in the note on [materialized views](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/04_materialized_views.md), so that a question reads thousands of rows and not a billion. Let a [replica](https://github.com/djeada/Databases-Notes/blob/main/notes/09_database_replication/01_intro_to_replication.md) do the reading, so that the shop does not suffer from it. Or copy the data into a [column store](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/02_row_based_vs_column_based_databases.md), which reads only the columns that a question needs. For questions that nobody knows in advance, only the last one helps. The tools for thousands of times more data, such as [Spark](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/03_spark_sql.md), are made for tables that do not fit on one machine, and 210 GB do.
 
-- **Precompute Complex Queries** by storing the results of resource-intensive operations to reduce repeated calculations.
-- **Improve Read Performance** by serving precomputed data quickly, minimizing query execution time.
+And the cluster? [Sharding](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/03_sharding.md) spreads a table over several servers, and with it every transaction, every backup and every change of the schema. It is right when one server can no longer bear the *writing*, or when the part of the data that is in constant use no longer fits into the memory of the largest machine one can buy. At eleven orders per second, or a few hundred in the week before Christmas, the chain is far away from both. The number of rows alone is never the reason.
 
-**Example in PostgreSQL**
+## Questions
 
-```sql
-CREATE MATERIALIZED VIEW monthly_sales AS
-SELECT DATE_TRUNC('month', transaction_date) AS month,
-       SUM(amount) AS total_amount
-FROM transactions
-GROUP BY month;
-```
+<details>
+<summary>1. A table of measurements gets 20,000 rows per second, each 60 bytes with its directory entry. When does it reach a billion rows, and what is different from the orders?</summary>
 
-Using the `transactions` input table above, the materialized view contains:
+After $10^9/20{,}000=50{,}000$ seconds, less than 14 hours. After a year it has 630 billion rows and 38 TB, without an index. Here the size really is a problem, and so is the writing. Such a table needs partitions by day or even hour from the start, a [BRIN index](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/10_specialized_index_structures.md) instead of a B-tree, and a decision about how many weeks of raw values one keeps before only the averages remain.
 
-| month | total_amount |
-|---|---:|
-| 2019-05-01 | 30.00 |
-| 2021-12-01 | 80.00 |
-| 2022-01-01 | 150.00 |
+</details>
 
-To refresh the materialized view:
+<details>
+<summary>2. Would the archiving with two statements be safe at the level REPEATABLE READ?</summary>
 
-```sql
-REFRESH MATERIALIZED VIEW monthly_sales;
-```
+No order would get lost. Both statements see the state of the beginning, in which the six orders were still open, so neither touches them. But if somebody changes one of the *finished* orders in between, the `DELETE` meets a row that has changed since, and the whole transaction ends with "could not serialize access due to concurrent update" and has to be repeated. The single statement does not need any of this.
 
-### Data Archiving
+</details>
 
-Archiving old or less frequently accessed data reduces the size of active tables.
+<details>
+<summary>3. Why does the program archive the order lines and the order in the same statement, and not first all lines and then all orders?</summary>
 
-- **Move Historical Data** to archive tables by transferring records older than a specific date to maintain database efficiency.
-- **Use Separate Storage** for archived data by leveraging cost-effective storage solutions to reduce primary database overhead.
+Between the two steps there would be orders without lines, and a customer who opens an old order would see an empty page or a sum of zero. If the program stopped there, it would stay like that. The foreign key only forbids the opposite, lines without an order.
 
-**Example**
+</details>
 
-```sql
--- Move transactions older than 2020 to an archive table
-INSERT INTO transactions_archive
-SELECT * FROM transactions WHERE transaction_date < '2020-01-01';
+<details>
+<summary>4. How many rows can the index on <code>order_id</code> hold before it needs a fifth level, and how much would a search then cost?</summary>
 
-DELETE FROM transactions WHERE transaction_date < '2020-01-01';
-```
+Four levels hold $366\cdot285^3=8.5$ billion entries. With eight bytes for the key instead of four the entry still takes 20 bytes, because it had been rounded up already, so the number stays. The fifth level makes a search one page more expensive, and that page is practically always in memory. The height of the tree is the last thing to worry about.
 
-Before archiving, the matching source row is:
-
-| id | user_id | amount | transaction_date |
-|---:|---:|---:|---|
-| 4 | 20 | 30.00 | 2019-05-01 |
-
-After both statements, `transactions_archive` contains that row and the active `transactions` table is:
-
-| id | user_id | amount | transaction_date |
-|---:|---:|---:|---|
-| 1 | 10 | 100.00 | 2022-01-10 |
-| 2 | 10 | 50.00 | 2022-01-20 |
-| 3 | 20 | 80.00 | 2021-12-31 |
-
-### Hardware Upgrades
-
-Upgrading hardware can provide immediate performance improvements.
-
-- **Solid-State Drives (SSDs)** enhance I/O performance with faster read and write speeds compared to traditional hard drives.
-- **Increase Memory** to allow for larger caches and buffers, reducing the need for frequent disk access.
-- **CPU Enhancements** with additional cores and higher clock speeds improve the processing capacity for database operations.
-
-### Distributed Systems and Sharding
-
-Distributing the database across multiple servers balances the load and enhances scalability.
-
-**Sharding**
-
-- Splitting a large database into smaller pieces, each hosted on a separate server.
-- **Shard Key** is a critical element that determines how data is distributed across the shards, impacting balance and query efficiency.
-
-**Example with MongoDB**
-
-```javascript
-// Enable sharding for the database
-sh.enableSharding("myDatabase");
-
-// Shard the 'transactions' collection on 'user_id'
-sh.shardCollection("myDatabase.transactions", { "user_id": 1 });
-```
-
-- **Horizontal Scalability** allows for adding more servers seamlessly to manage increasing data volumes and workloads.
-- **Fault Isolation** ensures that problems in one shard do not impact the performance or availability of other shards.
-
-### Utilizing Big Data Technologies
-
-Leverage big data frameworks designed for handling massive datasets.
-
-**Apache Hadoop and MapReduce**
-
-- Batch processing of large datasets across clusters.
-- Distributes data and computation across multiple nodes.
-
-**Apache Spark**
-
-- In-memory processing for faster computation.
-- Supports SQL queries, machine learning, and real-time data processing.
-
-#### Example with Spark (Python)
-
-```python
-from pyspark.sql import SparkSession
-
-# Initialize Spark session
-spark = SparkSession.builder.appName("DataProcessing").getOrCreate()
-
-# Load data from a CSV file
-df = spark.read.csv("transactions.csv", header=True, inferSchema=True)
-
-# Perform aggregation
-monthly_totals = df.groupBy("transaction_date").sum("amount")
-
-# Display results
-monthly_totals.show()
-```
-
-Using the sample `transactions` rows above, grouping by transaction date returns:
-
-| transaction_date | sum(amount) |
-|---|---:|
-| 2019-05-01 | 30.00 |
-| 2021-12-31 | 80.00 |
-| 2022-01-10 | 100.00 |
-| 2022-01-20 | 50.00 |
-
-### Caching Strategies
-
-Implementing caching mechanisms can reduce database load and improve response times.
-
-**In-Memory Caching**
-
-- **Tools** like Redis and Memcached are commonly used for in-memory data storage to improve access speeds.
-- Usage involves storing frequently accessed data in memory to reduce latency and improve application performance.
-
-**Example with Redis (Python)**
-
-```python
-import redis
-
-# Connect to Redis
-cache = redis.Redis(host='localhost', port=6379, db=0)
-
-# Set cache with expiration
-cache.set('user_123_data', user_data, ex=3600)  # Expires in 1 hour
-
-# Retrieve from cache
-cached_data = cache.get('user_123_data')
-```
-
-Example cache row before the read:
-
-| key | cached value |
-|---|---|
-| `user_123_data` | `{"user_id":123,"name":"Alice"}` |
-
-The `GET` result is the stored value (returned as bytes by the default Python Redis client):
-
-| key | result |
-|---|---|
-| `user_123_data` | `b'{"user_id":123,"name":"Alice"}'` |
-
-### Asynchronous Processing
-
-Offload time-consuming tasks to background processes to keep applications responsive.
-
-**Task Queues and Message Brokers**
-
-- **Tools** such as Celery with RabbitMQ or Redis and Apache Kafka are widely used for task queuing and message processing.
-- Usage involves queuing tasks to be executed asynchronously, improving system responsiveness and scalability.
-
-**Example with Celery (Python)**
-
-```python
-from celery import Celery
-
-app = Celery('tasks', broker='pyamqp://guest@localhost//')
-
-@app.task
-def process_large_dataset(data_chunk):
-    # Perform processing on data_chunk
-    pass
-
-# Asynchronously call the task
-process_large_dataset.delay(data_chunk)
-```
-
-## Comparison of Methods for Handling Large Tables
-
-| Method                           | Benefits                                                                                  | Challenges                                               | Assessment                                                                                  |
-|----------------------------------|-------------------------------------------------------------------------------------------|----------------------------------------------------------|---------------------------------------------------------------------------------------------|
-| **Brute Force Distributed Processing** | - Parallel processing reduces execution time<br>- Scalability through added resources  | - High resource requirements<br>- Complexity in management | Effective for large-scale batch processing; resource-intensive and complex to manage.       |
-| **Indexing**                     | - Speeds up query performance<br>- Reduces data scanned                                   | - Additional storage<br>- Affects write performance       | Essential for performance; must balance benefits against maintenance overhead.              |
-| **Partitioning**                 | - Improved query performance<br>- Easier maintenance                                      | - Complexity in partition management<br>- Potential data skew | Enhances performance and manageability; requires careful planning and management.           |
-| **Materialized Views**           | - Faster query response<br>- Offloads processing                                          | - Data staleness<br>- Storage overhead                    | Ideal for complex queries; must manage refresh strategies to keep data current.             |
-| **Sharding**                     | - Scalability and performance<br>- Reduces load per server                                | - Complexity in setup<br>- Query routing challenges        | Highly scalable; suitable for distributed systems; adds complexity to application logic.    |
-| **Distributed Caching**          | - Reduces database load<br>- Improves read performance                                    | - Cache invalidation<br>- Data consistency issues          | Effective for read-heavy workloads; requires robust cache management strategies.            |
-| **Asynchronous Processing**      | - Keeps application responsive<br>- Scalable background processing                        | - Complexity in task management<br>- Error handling        | Ideal for handling long-running tasks; adds complexity to application architecture.         |
-| **Reshuffling Design**           | - Simplifies data model<br>- Potential performance gains                                  | - Data redundancy<br>- Consistency management              | Can prevent the need for large tables; must handle denormalization trade-offs.              |
-| **Data Archiving**               | - Reduces active dataset size<br>- Improves performance                                   | - Accessibility of archived data<br>- Data migration effort | Effective for managing data growth; requires policies for data lifecycle management.        |
-| **Hardware Upgrades**            | - Immediate performance improvement                                                       | - High costs<br>- Limited scalability                      | Provides performance boost; may not be sufficient for massive datasets in the long term.    |
-
-## Additional Thoughts
-
-- **Transactional Consistency** is difficult to maintain in distributed environments, where preserving ACID properties can be challenging. Using databases with distributed transaction support can help when consistency is essential.
-- **Testing with Realistic Data Volumes** helps uncover performance issues that may only emerge at scale. Simulating actual data sizes during testing identifies bottlenecks early.
-- **Monitoring and Metrics** provide insight into performance, resource usage, and system health. Tools like Prometheus, Grafana, and database-specific monitoring utilities are helpful for tracking key metrics.
-- **NoSQL Databases** such as Cassandra, HBase, or MongoDB are designed for scalability and distributed data handling, making them effective for large datasets.
-- **Data Compression** techniques reduce storage demands and enhance I/O performance, with many databases offering built-in compression features.
-- **Message Queues and Event-Driven Architecture** decouple data ingestion from processing using tools like Apache Kafka or RabbitMQ, improving scalability and resilience.
-- **Cloud Services** such as Amazon Redshift or Google BigQuery are tailored for large-scale data warehousing and analytics, offering scalability and performance optimization.
-
-## Review questions
-
-- What are the primary challenges associated with managing billion-row tables, and how do they impact database performance and maintenance?
-- What partitioning strategies can be employed to handle large tables, and how does each strategy improve performance and scalability?
-- How do different indexing techniques, such as B-tree and bitmap indexes, enhance query performance in large datasets, and what are the best practices for their implementation?
-- What optimization methods, including query optimization and the use of materialized views, can be applied to efficiently manage and retrieve data from billion-row tables?
-- When should strategies like sharding, distributed caching, and utilizing big data technologies be implemented, and what benefits do they offer for handling massive datasets?
-
-## Related performance notes
-
-- [Execution plans, statistics, and cardinality](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/07_execution_plans_statistics_and_cardinality.md)
-- [Pagination and large result sets](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/09_pagination_and_large_result_sets.md)
-- [Partitioning, sharding, and data locality](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/10_partitioning_sharding_and_data_locality.md)
-- [Benchmarking, load testing, and capacity](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/11_benchmarking_load_testing_and_capacity.md)
-- [Write performance, vacuum, and bloat](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/12_write_performance_vacuum_and_bloat.md)
-- [Data warehousing](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/01_data_warehousing.md)
+</details>

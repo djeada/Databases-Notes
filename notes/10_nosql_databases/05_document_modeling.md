@@ -1,787 +1,339 @@
-# Document Modeling: Embedding, References, and Schema Evolution
+# Document Modeling
 
-A document database stores records as documents rather than normalized rows spread
-across many tables. The main modeling question is not "can this be JSON?" but:
+Alice opens the page "My orders". It shows seven orders with their dates, the titles of the books, quantities and prices. In the relational bookshop these facts lie in three tables, because [normalization](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/02_normalization.md) wants every fact stored in one place, and the page has to collect them. A document database allows you to store the page as it is read: one document per order, with everything in it.
 
-> Which data is read, written, and versioned together?
+So the main question of document modeling is not whether something *can* be put into a document. Nearly everything can. The question is where a document should end. This note measures what happens at both ends, when too little is inside and when too much is. The rule that comes out is to put together what is read together and changed together, and keep out what grows without limit or belongs to somebody else.
 
-A good document boundary follows application operations.
+## One page, two shapes
 
-## A bookstore example
+An order from the big shop, as a document:
 
-A product document might look like:
-
-```json
-{
-  "_id": "book-101",
-  "title": "Database Systems",
-  "price_cents": 4990,
-  "publisher": {
-    "name": "Example Press",
-    "country": "DE"
-  },
-  "tags": ["database", "systems"],
-  "dimensions": {
-    "pages": 720,
-    "format": "hardcover"
-  }
-}
+<!-- run: postgres big -->
+```sql
+SELECT count(*) AS orders FROM orders;
 ```
-
-The document groups fields that are commonly loaded together.
-
-A relational representation might use several tables:
-
 ```text
-products
-publishers
-product_tags
-product_dimensions
+ orders
+---------
+ 1000000
+(1 row)
 ```
 
-A document representation can retrieve one product without a join.
+<!-- run: mongo -->
+```console
+$ python -m big_shop csv
+$ python -m load_shop csv documents
+customers       50,000
+products           500
+orders       1,000,000
+```
 
-That is useful only if the embedded data has compatible ownership and update
-semantics.
-
-## Document boundary
-
-Think of one document as an aggregate boundary:
-
+```javascript
+db.orders.findOne({"customer.id": 1});
+```
 ```text
-product
-├── identity
-├── descriptive fields
-├── dimensions
-├── tags
-└── embedded publisher snapshot?
-```
-
-Ask:
-
-1. Is the nested data owned by the parent?
-2. Is it usually read with the parent?
-3. Does it change at roughly the same time?
-4. Can it grow without bound?
-5. Does another part of the system need independent access to it?
-
-These questions decide whether to embed or reference.
-
-## Embedding
-
-Embedding stores related data inside the parent document.
-
-Example:
-
-```json
 {
-  "_id": "order-1001",
-  "customer_id": "customer-42",
-  "placed_at": "2026-10-01T12:00:00Z",
-  "items": [
+  _id: 122249,
+  customer: { id: 1, name: 'Alice' },
+  order_date: ISODate('2023-07-16T00:00:00.000Z'),
+  status: 'completed',
+  items: [
     {
-      "product_id": "book-101",
-      "title_at_purchase": "Database Systems",
-      "unit_price_cents": 4990,
-      "quantity": 1
-    },
-    {
-      "product_id": "book-205",
-      "title_at_purchase": "Distributed Data",
-      "unit_price_cents": 3500,
-      "quantity": 2
+      product_id: 4620,
+      title: 'Networks Atlas, Second Edition',
+      quantity: 1,
+      unit_price_cents: 2900
     }
   ]
 }
 ```
 
-The line items belong to the order.
+The lines of the order are **embedded**: they are part of the document. The book and the customer are **referenced** by their numbers, `product_id` and `customer.id`, as with a foreign key. But the document also holds a copy of the title and of the name, so that the page needs nothing else.
 
-The order is normally read as one unit.
+PostgreSQL has the same million orders in tables. The program [`same_page.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/10_nosql_databases/same_page.py) does three jobs in both databases, with the same indexes, and counts how many rows or documents are fetched, how many pages of the cache are touched, and how large the answer is:
 
-Embedding is a natural fit.
+<!-- run: mongo varies: /(?<= )[\d,]+(?= +[\d,]+\Z)/ -->
+```console
+$ python -m same_page
+                                             PostgreSQL                       MongoDB
+                                rows     pages     bytes documents     pages     bytes
+all orders of Alice               33        77       747         7         8     2,042
+copies sold of one book        9,287     6,424         5     9,287     2,638        22
+a new title for this book          1                         9,288
+```
 
-## Why historical snapshots are different from duplication bugs
+![Rows or documents fetched for the three jobs. The page needs 33 rows but 7 documents, the count needs the same number in both, and the new title changes one row but more than 9,000 documents](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/10_nosql_databases/05_document_modeling_jobs.svg)
 
-The order stores:
+For Alice's page the document wins clearly. Seven documents replace 7 orders, 13 lines and 13 titles, and instead of 77 pages only eight are touched, because each row in PostgreSQL lies somewhere else and has to be looked up through an index. The answer is larger, though. Every document carries the names of its fields, and `unit_price_cents` alone takes 16 letters in every line.
 
+The second job asks across the orders: how many copies of *SQL Practice* have been sold? Now the documents have no advantage. The server has to open 9,287 orders and use one line of each. The third job turns the first one around. The title of the book is corrected. In the tables one row changes. Among the documents every order that contains the book holds a copy, and so 9,288 documents have to be written.
+
+This is the trade in one table. Embedding makes the one question cheap that the document was built for. It does nothing for the others, and every copy has to be paid for when the original changes.
+
+## Is the copy history or a shortcut?
+
+Must the title in old orders be corrected at all? That depends on what the copy means, and it helps to decide this for every copied field and to write it down.
+
+The *price* in an order is history. Alice paid 1,500 cents, and if the book costs 1,900 tomorrow, her order must still say 1,500. This is not even a copy but a fact of its own, which happens to have been equal to the price in the catalog on that day. The relational shop stores `unit_price_cents` in `order_items` for the same reason.
+
+The *title* and the customer's *name* are shortcuts. The truth is in `products` and `customers`, and the copies follow it, at once or later. If the title appears on an invoice, it may be history as well: the invoice shows what was printed on that day. The tax office wants the old name, and the parcel service wants the new one.
+
+The *average rating* of a book is a third kind, a result. It can be calculated again from the reviews at any time, and so it may be wrong for a while.
+
+If two places disagree and nobody can say which one is right, the design is broken. So name the owner of each fact, and for each shortcut the way in which it is refreshed. The refresh itself is an `updateMany` as in the program above. It is not atomic, so it must be [repeatable](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/04_crud_in_sql_vs_nosql.md#many-documents-and-an-error-in-the-middle). If the copy lies in another system, it needs a [reliable messenger](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/10_operating_nosql_and_polyglot_persistence.md).
+
+## A document that grows
+
+Reviews are read together with the book. Shall we put them into the product, in an array? For ten reviews that is convenient. The program [`growing_document.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/10_nosql_databases/growing_document.py) shows what it costs to add one more review of 160 letters when there are many already, and compares it with a collection where each review is a document of its own:
+
+<!-- run: mongo varies: number -->
+```console
+$ python -m growing_document
+            place of                 journal  data files   write    read
+reviews  the reviews  document bytes   bytes          KB      ms      ms
+     10  product               2,125     667         148     1.5     0.7
+     10  their own               237     659         140     2.1     1.2
+  1,000  product             208,945     669         632     4.4     1.4
+  1,000  their own               237     659         476     1.7     1.2
+ 10,000  product           2,098,945     670       2,740     8.1     5.0
+ 10,000  their own               237     659         204     1.6     1.0
+ 60,000  product          12,648,945     670      15,592    27.8    12.6
+ 60,000  their own               237     659         908     1.3     1.2
+```
+
+The journal receives the change alone, less than 700 bytes, no matter how large the product is. But the journal is only half of the story. At the next checkpoint, usually once per minute, the changed document goes to the data files, and WiredTiger, the storage engine of MongoDB, writes a document always as a whole. With 60,000 reviews that is 15 MB for a text of 160 letters. A review in its own collection costs between 100 KB and 1 MB at a checkpoint, for the last page of the collection and for the indexes. That sounds like much for one review as well, but it does not grow with their number, and the next hundred reviews share it. The server also has to load the whole document into memory to add something to it or to read the three newest reviews.
+
+![What the server writes to its data files for one more review, against the number of reviews. For reviews inside the product it rises from 150 KB to 15 MB, for reviews in their own collection it stays below 1 MB](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/10_nosql_databases/05_document_modeling_growth.svg)
+
+A little arithmetic shows why this is worse than it looks. Let a review have $s$ bytes. When review number $n$ arrives, about $s\cdot n$ bytes are written again, and until there are $n$ reviews the sum is
+
+$$
+s\cdot(1+2+\dots+n)\approx\frac{s\thinspace n^2}{2} .
+$$
+
+With $s=211$ and $n=10{,}000$ these are 10.5 GB, for reviews that take 2.1 MB in the end. If several reviews arrive between two checkpoints, they share one write, which makes the sum smaller, but the square remains.
+
+At some point it stops altogether. A document may have [16 MB](https://www.mongodb.com/docs/manual/reference/limits/), exactly 16,777,216 bytes. We can calculate when the product is full. A review has 204 bytes here. In an array each element also gets one byte for its type and its position as a *text* with a zero byte at the end: "0", "1" and so on up to "9999" and beyond. That makes $206+d$ bytes for a position with $d$ digits. The first 10,000 reviews together with the head of the document take the 2,098,945 bytes of the table above, and all later ones have five digits:
+
+$$
+10{,}000+\frac{16{,}777{,}216-2{,}098{,}945}{211}=79{,}565.3
+$$
+
+So 79,565 reviews should fit, and the next one should not:
+
+<!-- run: mongo -->
+```python
+import os
+from growing_document import review
+from pymongo import MongoClient
+
+books = MongoClient(os.environ["MONGODB_URL"]).shop.full
+books.insert_one({"_id": 10, "title": "Database Basics", "reviews": [review(n) for n in range(79_564)]})
+for number in (79_565, 79_566):
+    try:
+        books.update_one({"_id": 10}, {"$push": {"reviews": review(number)}})
+        print(f"review {number:,} has been added")
+    except Exception as error:
+        print(f"review {number:,}:", error.details["errmsg"])
+```
 ```text
-title_at_purchase
-unit_price_cents
+review 79,565 has been added
+review 79,566: Plan executor error during update :: caused by :: Resulting document after update is larger than 16777216
 ```
 
-even though the current product record already has a title and price.
+From now on nobody can review this book. The most successful product of the shop is the first that breaks, and in a test with ten reviews nobody will have noticed. For a book 80,000 reviews are many. For the page views of a product, the messages of a chat or the readings of a sensor they are the work of a day or two.
 
-That duplication is intentional because the values represent historical facts.
+## A few inside, all outside
 
-If the product price changes tomorrow, yesterday's order should not change.
-
-```text
-current product price
-        │
-        ├── may change
-        │
-order purchase price
-        └── historical fact
-```
-
-Document duplication is not automatically denormalization debt.
-
-The meaning of the copied field matters.
-
-## Reference instead of embed
-
-Suppose the same publisher record is used by 100,000 books and its legal name
-changes.
-
-Embedding the current publisher name in every product creates a large fan-out
-update.
-
-A reference may be better:
-
-```json
-{
-  "_id": "book-101",
-  "title": "Database Systems",
-  "publisher_id": "publisher-7"
-}
-```
-
-Separate document:
-
-```json
-{
-  "_id": "publisher-7",
-  "name": "Example Press GmbH",
-  "country": "DE"
-}
-```
-
-Now the publisher can change independently.
-
-## Embed or reference decision
-
-A useful decision table:
-
-| Question | Embed tends to fit | Reference tends to fit |
-| --- | --- | --- |
-| Read together? | usually | not always |
-| Updated together? | usually | independently |
-| Child has independent identity? | weak/no | strong |
-| Child shared by many parents? | rarely | often |
-| Child collection grows without bound? | no | possibly |
-| Need independent queries? | rarely | often |
-
-This is not a law. It is a way to reason about the access pattern.
-
-## One-to-few
-
-Embedding works especially well for bounded "one-to-few" relationships.
-
-Example:
-
-```text
-customer
-└── shipping_addresses
-    ├── home
-    └── office
-```
-
-The address count is naturally small.
-
-## One-to-many with a bound
-
-A product may embed:
-
-```text
-last 10 reviews
-```
-
-while all reviews live separately.
-
-This hybrid design can optimize a common read:
-
-```text
-product page
-  └── needs recent reviews immediately
-```
-
-The full review archive remains independently queryable.
-
-## Unbounded arrays are dangerous
-
-Bad model:
-
-```json
-{
-  "_id": "customer-42",
-  "events": [
-    "... millions more over years ..."
-  ]
-}
-```
-
-Problems include:
-
-- document growth,
-- expensive rewrites,
-- large network payloads,
-- update contention,
-- product-specific document-size limits.
-
-Instead, use independent event documents or buckets.
-
-## Bucket pattern
-
-Group time-series/event records into bounded buckets.
-
-Example key:
-
-```text
-customer-42 / 2026-10
-```
-
-Document:
-
-```json
-{
-  "_id": "customer-42:2026-10",
-  "customer_id": "customer-42",
-  "month": "2026-10",
-  "events": [
-    {"ts": "...", "type": "login"},
-    {"ts": "...", "type": "purchase"}
-  ]
-}
-```
-
-Now each bucket has a planned upper size.
-
-## Atomic document updates
-
-Document databases often provide atomicity at the document level.
-
-That makes document boundary a correctness decision.
-
-Suppose an inventory document stores:
-
-```json
-{
-  "_id": "sku-101",
-  "available": 7,
-  "reserved": 3
-}
-```
-
-Updating both fields in one document can preserve an invariant more simply than
-coordinating several independent records.
-
-But do not assume every product/database offers the same transaction scope.
-Check the exact engine.
-
-## Multi-document transactions
-
-Modern document databases may support multi-document transactions.
-
-That does not make document design irrelevant.
-
-A transaction spanning many documents can still increase:
-
-- coordination,
-- lock/transaction duration,
-- failure handling,
-- latency.
-
-Prefer natural aggregate boundaries first.
-
-Use multi-document transactions when the business rule genuinely spans them.
-
-## Denormalization
-
-Document models often duplicate derived/read-optimized data.
-
-Example:
-
-```text
-orders
-  ├── customer_id
-  └── customer_display_name_snapshot
-```
-
-Possible strategies:
-
-### Historical snapshot
-
-Value is intentionally frozen.
-
-No propagation required.
-
-### Current projection
-
-Value should track another source.
-
-Requires update propagation.
-
-### Rebuildable derived view
-
-Value can be regenerated from source data.
-
-The strategy must be explicit.
-
-## Source of truth
-
-When values appear in several places, define an authority.
-
-Example:
-
-```text
-customers.name = authoritative current display name
-
-orders.customer_name_at_purchase
-    = immutable historical snapshot
-
-search_index.customer_name
-    = rebuildable projection
-```
-
-Without this distinction, teams cannot tell which copy should win after a conflict.
-
-## Schema flexibility does not mean no schema
-
-Documents still have expectations.
-
-Example:
-
-```text
-orders
-├── _id
-├── customer_id
-├── placed_at
-└── items[]
-    ├── product_id
-    ├── quantity
-    └── unit_price_cents
-```
-
-Applications, indexes, validators, and analytics all depend on these fields.
-
-The schema may be:
-
-- application-enforced,
-- database-validated,
-- versioned,
-- partly optional.
-
-It still exists.
-
-## Validation
-
-MongoDB, for example, can apply collection validation rules.
-
-A simplified validation shape:
+The page of the book shows the three newest reviews and the average. So put exactly that into the product, and everything else into a collection of its own:
 
 ```javascript
+db.products.updateOne({_id: 10}, {$set: {reviews: 0, stars: 0, newest: []}}).modifiedCount;
+const addReview = (review) => {
+  db.reviews.insertOne(review);
+  db.products.updateOne({_id: review.product_id}, {
+    $inc: {reviews: 1, stars: review.stars},
+    $push: {newest: {$each: [review], $slice: -3}}
+  });
+};
+for (const [customer, stars] of [["Alice", 5], ["Bob", 3], ["Carol", 4], ["Alice", 4], ["Bob", 5]])
+  addReview({_id: db.reviews.countDocuments() + 1, product_id: 10, customer, stars});
+db.products.findOne({_id: 10}, {title: 1, reviews: 1, stars: 1, newest: 1});
+```
+```text
+1
+
+
 {
-  $jsonSchema: {
-    bsonType: "object",
-    required: ["customer_id", "placed_at", "items"]
+  _id: 10,
+  title: 'Database Basics',
+  newest: [
+    { _id: 3, product_id: 10, customer: 'Carol', stars: 4 },
+    { _id: 4, product_id: 10, customer: 'Alice', stars: 4 },
+    { _id: 5, product_id: 10, customer: 'Bob', stars: 5 }
+  ],
+  reviews: 5,
+  stars: 21
+}
+```
+
+`$slice: -3` cuts the array after each `$push`, so the product never grows beyond three reviews. The average is $21/5=4.2$ stars, and it is right without reading a single review. These are two writes, and the program may die between them. For a review that is no tragedy, since the numbers in the product can be calculated again from the collection. For money it would be one, and then both writes belong into a [transaction](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/04_crud_in_sql_vs_nosql.md#all-or-nothing).
+
+A third form lies between the two, the **bucket**. Page views of a book are never read one by one, but by the day or the week. So collect a hundred of them in one document:
+
+```javascript
+for (let view = 1; view <= 250; view++)
+  db.views.updateOne(
+    {product_id: 10, count: {$lt: 100}},
+    {$inc: {count: 1}, $push: {customers: view}},
+    {upsert: true}
+  ).modifiedCount;
+db.views.find({}, {_id: 0, product_id: 1, count: 1});
+```
+```text
+1
+[
+  { product_id: 10, count: 100 },
+  { product_id: 10, count: 100 },
+  { product_id: 10, count: 50 }
+]
+```
+
+The filter looks for a bucket with room. If there is none, `upsert` starts a new one. 250 views have become three documents, and an index on `product_id` needs three entries instead of 250. The size of a bucket is a decision: here at most a hundred views are written again for each new one. Buckets by month, as one often sees them, have no such limit, and the month before Christmas will show it. For measurements over time MongoDB can do this by itself in [time series collections](https://www.mongodb.com/docs/manual/core/timeseries-collections/).
+
+## The schema is still there
+
+"Schemaless" means only that the *database* does not ask. Every program that reads `items[0].quantity` relies on a schema. In the note on [CRUD](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/04_crud_in_sql_vs_nosql.md) a book with a stock of "five" was accepted without a word and stopped a delivery later. A **validator** makes the database look:
+
+```javascript
+const book = {
+  bsonType: "object",
+  required: ["title", "price_cents", "stock"],
+  properties: {
+    title: {bsonType: "string"},
+    price_cents: {bsonType: "int", minimum: 0},
+    stock: {bsonType: "int", minimum: 0}
   }
+};
+db.products.insertOne({_id: 6000, title: "Graph Theory", price_cents: 2900, stock: "five"});
+db.runCommand({collMod: "products", validator: {$jsonSchema: book}, validationLevel: "moderate"}).ok;
+try {
+  db.products.insertOne({_id: 6010, title: "Compilers", price_cents: 3100, stock: -1});
+} catch (error) {
+  print(error.message);
+  error.errInfo.details.schemaRulesNotSatisfied[0].propertiesNotSatisfied[0].details;
 }
 ```
-
-Validation reduces accidental malformed documents.
-
-It does not replace business validation.
-
-## Missing versus null
-
-Document systems often distinguish:
-
 ```text
-field missing
+{ acknowledged: true, insertedId: 6000 }
+1
+Document failed validation
+[
+  {
+    operatorName: 'minimum',
+    specifiedAs: { minimum: 0 },
+    reason: 'comparison failed',
+    consideredValue: -1
+  }
+]
 ```
 
-from:
-
-```json
-{"field": null}
-```
-
-These may mean different things.
-
-For example:
-
-```text
-middle_name missing -> not collected
-middle_name null    -> explicitly no value
-```
-
-The repository already contains a MongoDB demonstration:
-
-[`scripts/mongo/null_vs_missing_fields.py`](https://github.com/djeada/Databases-Notes/blob/main/scripts/mongo/null_vs_missing_fields.py)
-
-Use it to inspect how those cases behave in queries.
-
-## Replacement versus partial update
-
-Document databases often support both:
-
-- replacing the whole document,
-- updating selected fields.
-
-Those operations have different risks.
-
-Repository demo:
-
-[`scripts/mongo/replace_one_vs_update_one.py`](https://github.com/djeada/Databases-Notes/blob/main/scripts/mongo/replace_one_vs_update_one.py)
-
-A replacement can accidentally remove fields the caller did not include.
-
-A partial update can preserve unrelated fields.
-
-Choose based on ownership semantics.
-
-## Schema evolution
-
-Suppose version 1 stores:
-
-```json
-{
-  "name": "Alice"
-}
-```
-
-Version 2 wants:
-
-```json
-{
-  "first_name": "Alice",
-  "last_name": null
-}
-```
-
-A rolling migration may temporarily need to read both shapes.
-
-```text
-old app -> old shape
-new app -> understands old + new
-migration -> rewrites records
-new app -> writes new only
-cleanup -> remove old compatibility
-```
-
-This is an expand-and-contract pattern.
-
-## Version field
-
-Some systems include an explicit schema version:
-
-```json
-{
-  "_id": "customer-42",
-  "schema_version": 3,
-  ...
-}
-```
-
-This can help application migration logic.
-
-Do not add version fields mechanically. Use them when records genuinely need
-version-dependent interpretation.
-
-## Lazy migration
-
-Instead of rewriting every document at deployment time, the application can
-upgrade a document when it is read or changed.
-
-Advantages:
-
-- lower migration burst,
-- easier gradual rollout.
-
-Risks:
-
-- old shapes persist for a long time,
-- reads become more complex,
-- rare records may never migrate.
-
-## Eager migration
-
-Rewrite all matching documents in a controlled job.
-
-Advantages:
-
-- consistent final state,
-- simpler application after completion.
-
-Risks:
-
-- high write volume,
-- large replication load,
-- long-running backfill,
-- rollback complexity.
-
-Measure on production-scale data.
-
-## Indexes follow access patterns
-
-Suppose the application loads:
-
-```text
-all open orders for customer 42
-ordered newest first
-```
-
-The index should reflect the filter/sort pattern.
-
-In MongoDB-style notation:
+The negative stock is refused, with a reason. *Graph Theory* had been there before, and existing documents are not checked. You find them with the same schema turned around:
 
 ```javascript
-{ customer_id: 1, status: 1, placed_at: -1 }
+db.products.find({$nor: [{$jsonSchema: book}]}, {title: 1, stock: 1});
 ```
-
-Do not create indexes just because fields exist.
-
-Each index costs:
-
-- disk,
-- memory,
-- write amplification.
-
-## Array indexes
-
-An array field can create multiple index entries per document.
-
-Example:
-
-```json
-{
-  "tags": ["database", "distributed", "sql"]
-}
-```
-
-Indexing `tags` supports membership queries.
-
-But large arrays increase index size and write cost.
-
-## Compound index order
-
-Index field order matters.
-
-A typical reasoning sequence is:
-
-1. equality filters,
-2. range filters,
-3. sort requirements.
-
-Always verify with the engine's query planner rather than applying a formula blindly.
-
-## Projection
-
-Return only needed fields.
-
-Instead of fetching a full product document containing:
-
-- large description,
-- images metadata,
-- supplier history,
-- reviews,
-
-a listing page may need only:
-
 ```text
-_id
-title
-price
-thumbnail
+[ { _id: 6000, title: 'Graph Theory', stock: 'five' } ]
 ```
 
-Projection reduces network and deserialization work.
+With the level [`moderate`](https://www.mongodb.com/docs/manual/core/schema-validation/specify-validation-level/) such old documents can still be changed even if they stay wrong. With `strict`, the default, every change of them must also repair them, and a harmless `$set` on the title would fail because of the stock. So begin with `moderate`, repair what the search finds, and switch to `strict`.
 
-## Pagination
+A validator sees one document at a time. It cannot check whether the product of an order exists or whether an e-mail address is used twice. For the second there is the unique index, for the first there is nothing.
 
-Offset pagination can become expensive for deep pages.
+## When the shape changes
 
-Keyset-style pagination can use a stable sort key:
+The shop wants to greet customers by their first name, and so `name` shall become `first_name` and `last_name`. In a collection you can start tomorrow, because old and new documents may live side by side. But then every program must understand both. This is the usual order: first the programs learn to read both forms, then they write only the new one, then the old documents are converted, and at last the old form is removed from the code. The same steps for tables are described in the note on [live migrations](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/04_database_migration.md).
 
+It is tempting to leave out the third step. A program could convert each customer when it changes the document anyway. How long would that take? Say that a customer is converted with his next order:
+
+<!-- run: postgres -->
+```sql
+SELECT count(*) AS customers,
+       count(*) FILTER (WHERE last < '2025-07-01' OR last IS NULL) AS not_seen_for_half_a_year,
+       count(*) FILTER (WHERE last < '2025-01-01' OR last IS NULL) AS not_seen_for_a_year
+FROM customers LEFT JOIN (SELECT customer_id, max(order_date) AS last FROM orders GROUP BY customer_id) AS seen
+    USING (customer_id);
+```
 ```text
-placed_at DESC, _id DESC
+ customers | not_seen_for_half_a_year | not_seen_for_a_year
+-----------+--------------------------+---------------------
+     50000 |                     5524 |                2684
+(1 row)
 ```
 
-Then request records after the last seen pair.
+After half a year every ninth customer still has the old form, and after a whole year one in twenty. The programs would have to carry both along forever. So let a job convert the rest. It needs no Python, because an update can contain a small pipeline that calculates with the fields of the document:
 
-The exact syntax depends on the database.
-
-## Duplicate data and write amplification
-
-Suppose product title appears in:
-
-- product document,
-- open cart items,
-- search index,
-- recommendation projection.
-
-Changing the title may require several updates.
-
-A document design should list all derived copies and define:
-
-- update mechanism,
-- tolerated staleness,
-- rebuild procedure.
-
-## Event-driven propagation
-
-One pattern:
-
+<!-- run: mongo -->
+```javascript
+db.customers.updateMany({name: {$exists: true}}, [
+  {$set: {words: {$split: ["$name", " "]}}},
+  {$set: {first_name: {$first: "$words"}, last_name: {$arrayElemAt: ["$words", 1]}}},
+  {$unset: ["name", "words"]}
+]).modifiedCount;
+db.customers.find({_id: {$in: [1, 4]}});
+```
 ```text
-product update
-    │
-    ▼
-database commit
-    │
-    ▼
-event / CDC
-    │
-    ├──► search projection
-    └──► recommendation projection
+50000
+[
+  { _id: 1, email: 'alice@example.com', first_name: 'Alice' },
+  {
+    _id: 4,
+    email: 'noah.brown.4@example.com',
+    first_name: 'Noah',
+    last_name: 'Brown'
+  }
+]
 ```
 
-Derived copies become eventually consistent.
+The filter `{name: {$exists: true}}` makes the job repeatable. If it is interrupted, it goes on where it stopped. Alice shows the usual surprise of such a job: she has never given a last name, and so the new field is missing in her document. Real names have more forms than any rule of two words, which is one more reason to look at the result before the old field is deleted.
 
-That may be acceptable for search but not for payment totals.
+## Where to put it
 
-## Optimistic concurrency
+The measurements lead to a few questions for every pair of things. Does the smaller one belong to the larger one and die with it, like the lines of an order? Then embed it. Can there be thousands? Then it gets its own collection, and the larger one keeps at most the few that are always shown. Is it looked up by itself, or shared by many, like a publisher or a book? Then refer to it, and copy only the fields that the page needs and that hardly ever change.
 
-A version field can detect lost updates.
+If both sides have many of the other, as books and authors do, store the list of numbers on the side where it stays short. A book has three authors, and an author may have written three hundred books. An index on the array `author_ids` finds the books of an author as well.
 
-Document:
+And where must something be correct at every moment? What belongs together by a rule should be in one document, because there it changes in one step. The number of copies that are free and the number that are reserved are such a pair.
 
-```json
-{
-  "_id": "product-101",
-  "version": 7,
-  "price_cents": 4990
-}
-```
+Sometimes the answers contradict each other for every shape that you try. The warehouse asks by book, the customer by order, the accountant by month, and all of them change the data. Then the facts have no natural owner, and that is precisely the situation for which tables were invented. If you see yourself building many copies with jobs that keep them in line, a join is cheaper.
 
-Update condition:
+## Questions
 
-```text
-_id = product-101
-AND version = 7
-```
+<details>
+<summary>1. An online atlas stores each country with the list of its cities embedded. Is that dangerous?</summary>
 
-Update:
+Not because of growth: a country has thousands of cities, not millions, and new ones are rare. With 200 bytes per city, 10,000 cities take about 2 MB, far from the limit. But a page that shows only the name and the flag of the country should not carry 2 MB along. The server has to load the whole document even if the answer leaves the cities out. And if the cities are also searched by name across all countries, each hit opens a whole country. A collection of its own for the cities is the better choice, though for a different reason than size.
 
-```text
-price = 5190
-version = 8
-```
+</details>
 
-If zero documents match, another writer changed the record first.
+<details>
+<summary>2. The shop puts the last three reviews into the product. Now Bob corrects the text of his review. What has to happen?</summary>
 
-## Idempotent writes
+Two places may hold it, the collection of the reviews, which owns the text, and the copy in the product, if it is among the newest three. `updateOne({_id: 10, "newest._id": 5}, ...)` with `"newest.$.text"` changes the copy and matches nothing if the review has fallen out of the list. If Bob *deletes* his review, it is harder: a fourth review has to move up, and it must be read from the collection. Deleting is the case that designs with copies most often forget.
 
-Retries happen in distributed systems.
+</details>
 
-A create operation can include a business idempotency key:
+<details>
+<summary>3. A product receives 600 reviews per hour, spread evenly, and has 10,000 of them embedded. How much does the server write to its data files per hour for them?</summary>
 
-```text
-checkout_request_id = 6f...
-```
+Not 600 times two megabytes. A checkpoint comes once per minute, and all ten reviews of that minute share it. So the document of 2.1 MB is written 60 times, which is at least 126 MB per hour for $600\cdot211$ bytes, or 127 kB, of new text. That is a factor of a thousand. On a set of three servers each of them does this.
 
-The database/application can reject duplicate processing.
+</details>
 
-Do not rely on "the client only sends once."
+<details>
+<summary>4. For which of the three jobs in the table would a <a href="https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/08_covering_partial_and_expression_indexes.md">covering index</a> change the result, and for whom?</summary>
 
-## Sharding implications
+For the second. With an index on `(product_id, quantity)` PostgreSQL finds both numbers in the index and need not fetch the 9,287 rows at all. MongoDB cannot do the same: an index over fields of an array contains one entry per element, and [such an index cannot cover a query](https://www.mongodb.com/docs/manual/reference/limits/) on the array. The server must open the documents. Questions that go across the documents are the weak side of this shape, also with the best index.
 
-Document key design matters when the database is sharded.
-
-A shard key affects:
-
-- distribution,
-- query routing,
-- hotspots,
-- resharding complexity.
-
-Bad keys can concentrate writes.
-
-Example:
-
-```text
-created_at increasing forever
-```
-
-may route all newest writes to one range/shard depending on the engine.
-
-Choose from actual workload and engine behavior.
-
-## Document modeling workflow
-
-For each feature:
-
-1. List the exact reads.
-2. List the exact writes.
-3. Identify data that changes together.
-4. Identify unbounded relationships.
-5. Mark historical snapshots versus current projections.
-6. Decide embed versus reference.
-7. Define validation.
-8. Design required indexes.
-9. Define schema-evolution strategy.
-10. Test concurrency and retry behavior.
-11. Estimate maximum document size/growth.
-12. Check sharding implications if distributed.
-
-## Common mistakes
-
-### "Documents remove joins, so embed everything"
-
-Unbounded/shared data becomes painful.
-
-### "Schema-less means migration-less"
-
-Applications still depend on structure.
-
-### Current values copied as if they were historical
-
-Updates become inconsistent.
-
-### Unbounded arrays
-
-Documents grow indefinitely.
-
-### Whole-document replacement from partial input
-
-Fields disappear unexpectedly.
-
-### Index every field
-
-Write and memory cost grows.
-
-### No source-of-truth definition
-
-Conflicting copies cannot be reconciled.
-
-## When a relational model may be simpler
-
-Prefer a relational design when:
-
-- many entities change independently,
-- joins are central,
-- constraints across records matter,
-- ad-hoc query patterns evolve frequently,
-- transactional rules span several entities.
-
-A document database is not a default replacement for normalized relational
-models.
-
-## Related notes
-
-- [NoSQL introduction](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/01_nosql_databases_intro.md)
-- [Types of NoSQL databases](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/02_types_of_nosql_databases.md)
-- [Querying NoSQL databases](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/03_querying_nosql_databases.md)
-- [CRUD in SQL vs NoSQL](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/04_crud_in_sql_vs_nosql.md)
-- [MongoDB engine note](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/04_mongodb.md)
-- [Consistency, transactions, and replication](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/09_consistency_transactions_and_replication.md)
+</details>

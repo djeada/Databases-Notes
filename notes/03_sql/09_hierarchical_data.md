@@ -1,657 +1,415 @@
-# Hierarchical Data: Represent and Query a Tree
+# Hierarchical Data: Trees in Tables
 
-A category hierarchy is a set of parent–child relationships. **Adjacency lists** store only the immediate parent, while recursive queries reconstruct ancestors or descendants. Later representations cache more traversal information in return for harder updates. The critical invariant is not just a valid parent reference: a tree must also have **no cycles**, and any single-root requirement must be explicit. The **root** has no parent, **leaves** have no children, **ancestors** lead toward the root, and **descendants** lie beneath a node.
+The bookshop sorts its books into categories. Under "Books" there are "Computing" and "Fiction", under "Computing" there are "Databases" and "Programming", and "Databases" has a corner for "SQL". Alice clicks on "Computing" and expects to see everything, the SQL book included. Bob is looking at the SQL book and wants to see at the top of the page where he is: Books, Computing, Databases, SQL.
 
-Relational tables can represent trees. The main question is which relationships to store directly and which to calculate when querying. Start with [joins](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/06_joins_subqueries_and_views.md); this note introduces recursion through a complete SQLite example.
+Such a structure is a **tree**. It has one **root**, here "Books". Every other node has exactly one **parent**. Nodes without **children** are called **leaves**. Tables have rows and columns and no branches, so how does one store a tree in a table, and how does one ask for "everything below"?
 
-## Store each node's immediate parent
+## Every row knows its parent
 
-An **adjacency list** gives each row a reference to its parent in the same table. Run this standalone setup in a fresh SQLite database:
+The usual answer needs one additional column, a [foreign key](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/02_data_definition_language_ddl.md) that points to another row of the same table:
 
+<!-- run: sqlite -->
 ```sql
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE categories (
     category_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    parent_id INTEGER REFERENCES categories(category_id),
-    CHECK (parent_id IS NULL OR parent_id <> category_id)
+    name        TEXT NOT NULL,
+    parent_id   INTEGER REFERENCES categories (category_id)
 );
-
-CREATE INDEX idx_categories_parent ON categories(parent_id);
-
+CREATE INDEX categories_by_parent ON categories (parent_id);
 INSERT INTO categories VALUES
-    (1, 'Books', NULL),
-    (2, 'Computing', 1),
-    (3, 'Fiction', 1),
-    (4, 'Databases', 2),
-    (5, 'Programming', 2),
-    (6, 'SQL', 4);
+    (1, 'Books', NULL), (2, 'Computing', 1), (3, 'Fiction', 1),
+    (4, 'Databases', 2), (5, 'Programming', 2), (6, 'SQL', 4);
+
+ALTER TABLE products ADD COLUMN category_id INTEGER REFERENCES categories (category_id);
+UPDATE products SET category_id = CASE product_id WHEN 10 THEN 4 WHEN 20 THEN 6 ELSE 2 END;
+SELECT product_id, title, category_id FROM products;
 ```
-
-The table's input rows are:
-
-| category_id | name | parent_id |
-| ---: | --- | ---: |
-| 1 | Books | NULL |
-| 2 | Computing | 1 |
-| 3 | Fiction | 1 |
-| 4 | Databases | 2 |
-| 5 | Programming | 2 |
-| 6 | SQL | 4 |
-
 ```text
-Books (1)
-├── Computing (2)
-│   ├── Databases (4)
-│   │   └── SQL (6)
-│   └── Programming (5)
-└── Fiction (3)
+╭────────────┬──────────────────────┬─────────────╮
+│ product_id │        title         │ category_id │
+╞════════════╪══════════════════════╪═════════════╡
+│         10 │ Database Basics      │           4 │
+│         20 │ SQL Practice         │           6 │
+│         30 │ History of Computing │           2 │
+╰────────────┴──────────────────────┴─────────────╯
 ```
 
-The foreign key prevents a reference to a missing parent. The check prevents a node from being its own immediate parent. Neither prevents a longer cycle, such as making Computing a child of SQL. We return to that issue after learning the queries.
-
-## Find children with an ordinary filter
+This form is called an **adjacency list**. What lies directly below Computing?
 
 ```sql
-SELECT category_id, name
-FROM categories
-WHERE parent_id = 2
-ORDER BY category_id;
+SELECT category_id, name FROM categories WHERE parent_id = 2;
+```
+```text
+╭─────────────┬─────────────╮
+│ category_id │    name     │
+╞═════════════╪═════════════╡
+│           4 │ Databases   │
+│           5 │ Programming │
+╰─────────────┴─────────────╯
 ```
 
-| category_id | name |
-|---|---|
-| 4 | Databases |
-| 5 | Programming |
+SQL is missing, because its parent is Databases and not Computing. We could join the table with itself to get the grandchildren, and once more for the level below them. But how many joins do we need? That depends on the data, and tomorrow somebody may open a new corner within the corner. We need a query that goes on until there is nothing left.
 
-This returns Computing's **immediate children**. It does not include SQL, which is two levels below Computing.
+## A query that feeds itself
 
-## Name an intermediate result with a CTE
-
-A **common table expression (CTE)** names a query result for use within one SQL statement. An ordinary CTE makes steps easier to read:
-
+<!-- run: sqlite -->
 ```sql
-WITH computing_children AS (
-    SELECT category_id, name
-    FROM categories
-    WHERE parent_id = 2
-)
-SELECT name FROM computing_children ORDER BY category_id;
-```
-
-Result:
-
-| name |
-| --- |
-| Databases |
-| Programming |
-
-The name does not create a permanent table or view. A CTE also does not guarantee a particular physical execution strategy.
-
-## Extend the result one level at a time
-
-A **recursive CTE** repeatedly uses rows found so far to find more rows. This query starts with Computing and walks downward:
-
-```sql
-WITH RECURSIVE subtree(category_id, name, depth) AS (
-    SELECT category_id, name, 0
+WITH RECURSIVE below AS (
+    SELECT category_id, name, 0 AS depth
     FROM categories
     WHERE category_id = 2
 
     UNION ALL
 
-    SELECT child.category_id, child.name, parent.depth + 1
-    FROM categories AS child
-    JOIN subtree AS parent ON child.parent_id = parent.category_id
+    SELECT c.category_id, c.name, b.depth + 1
+    FROM below AS b
+    JOIN categories AS c ON c.parent_id = b.category_id
 )
-SELECT category_id, name, depth
-FROM subtree
-ORDER BY depth, category_id;
+SELECT * FROM below;
+```
+```text
+╭─────────────┬─────────────┬───────╮
+│ category_id │    name     │ depth │
+╞═════════════╪═════════════╪═══════╡
+│           2 │ Computing   │     0 │
+│           4 │ Databases   │     1 │
+│           5 │ Programming │     1 │
+│           6 │ SQL         │     2 │
+╰─────────────┴─────────────┴───────╯
 ```
 
-| category_id | name | depth |
-|---|---|---|
-| 2 | Computing | 0 |
-| 4 | Databases | 1 |
-| 5 | Programming | 1 |
-| 6 | SQL | 2 |
+`WITH` gives a [name to an intermediate result](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/06_joins_subqueries_and_views.md). The new thing is that the query called `below` has two parts, and the second one uses `below` itself. The first part gives the rows to start with, here Computing alone. The second part takes the rows that were just found and looks for their children. Then it takes *those* children and looks for theirs:
 
-The first query is the **anchor**: it supplies the starting row. The second is the **recursive step**: it finds children of previously found rows and adds one to their depth. `UNION ALL` combines those rows without removing duplicates. In this tree, expansion ends when there are no more children.
+![The tree of the categories next to the four rounds of the query. Round 0 finds Computing. Round 1 joins it with the table and finds Databases and Programming. Round 2 finds SQL. Round 3 finds nothing, and the query ends](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/03_sql/09_hierarchical_data_rounds.svg)
 
-This result includes the starting node. To return only its descendants, add `WHERE depth > 0` to the final query. `ORDER BY` determines display order; do not rely on the engine's internal traversal order. See SQLite's official [WITH documentation](https://www.sqlite.org/lang_with.html) for recursion rules and limits.
+In each round `below` means the rows of the round before, not everything so far. When a round finds nothing, the query is finished, and the result is the rows of all rounds together. Despite its name it is more a loop than a recursion.
 
-## Walk upward for a breadcrumb
-
-To find SQL's ancestors, reverse the relationship: each current node points to its parent.
+Now Alice gets her page. All books in Computing and below:
 
 ```sql
-WITH RECURSIVE ancestors(category_id, name, parent_id, distance) AS (
-    SELECT category_id, name, parent_id, 0
-    FROM categories
-    WHERE category_id = 6
-
+WITH RECURSIVE below AS (
+    SELECT category_id FROM categories WHERE category_id = 2
     UNION ALL
-
-    SELECT parent.category_id, parent.name, parent.parent_id,
-           child.distance + 1
-    FROM categories AS parent
-    JOIN ancestors AS child ON parent.category_id = child.parent_id
+    SELECT c.category_id FROM below AS b JOIN categories AS c ON c.parent_id = b.category_id
 )
-SELECT name, distance
-FROM ancestors
-ORDER BY distance DESC;
+SELECT product_id, title FROM products WHERE category_id IN (SELECT category_id FROM below);
+```
+```text
+╭────────────┬──────────────────────╮
+│ product_id │        title         │
+╞════════════╪══════════════════════╡
+│         10 │ Database Basics      │
+│         20 │ SQL Practice         │
+│         30 │ History of Computing │
+╰────────────┴──────────────────────╯
 ```
 
-| name | distance |
-|---|---|
-| Books | 3 |
-| Computing | 2 |
-| Databases | 1 |
-| SQL | 0 |
+## Upwards
 
-Ordering largest distance first produces the path from root to selected category.
-
-## Find leaves and carry a readable path
-
-A leaf is a node with no children, not necessarily a node at the deepest level. The adjacency setup can answer that directly:
+For the line at the top of Bob's page we go in the other direction. We start at SQL and look for the parent of what was just found:
 
 ```sql
-SELECT c.category_id, c.name
-FROM categories AS c
-WHERE NOT EXISTS (
-    SELECT 1 FROM categories AS child WHERE child.parent_id = c.category_id
+WITH RECURSIVE way_up AS (
+    SELECT category_id, name, parent_id, 0 AS steps FROM categories WHERE category_id = 6
+    UNION ALL
+    SELECT c.category_id, c.name, c.parent_id, w.steps + 1
+    FROM way_up AS w
+    JOIN categories AS c ON c.category_id = w.parent_id
 )
+SELECT name, steps FROM way_up ORDER BY steps DESC;
+```
+```text
+╭───────────┬───────╮
+│   name    │ steps │
+╞═══════════╪═══════╡
+│ Books     │     3 │
+│ Computing │     2 │
+│ Databases │     1 │
+│ SQL       │     0 │
+╰───────────┴───────╯
+```
+
+Only the join condition has changed sides. The column `steps` counts the rounds, and thanks to it the root can be printed first. Without an `ORDER BY` the order of a recursive query is no more guaranteed than that of any other.
+
+## The whole tree on one page
+
+A query can also collect something on its way. This one starts at the root and carries the names along:
+
+```sql
+WITH RECURSIVE tree AS (
+    SELECT category_id, name, name AS path, 0 AS depth FROM categories WHERE parent_id IS NULL
+    UNION ALL
+    SELECT c.category_id, c.name, t.path || ' > ' || c.name, t.depth + 1
+    FROM tree AS t JOIN categories AS c ON c.parent_id = t.category_id
+)
+SELECT printf('%*s', 4 * depth, '') || name AS category, path FROM tree ORDER BY path;
+```
+```text
+╭─────────────────────┬─────────────────────────────────────╮
+│      category       │                path                 │
+╞═════════════════════╪═════════════════════════════════════╡
+│ Books               │ Books                               │
+│     Computing       │ Books > Computing                   │
+│         Databases   │ Books > Computing > Databases       │
+│             SQL     │ Books > Computing > Databases > SQL │
+│         Programming │ Books > Computing > Programming     │
+│     Fiction         │ Books > Fiction                     │
+╰─────────────────────┴─────────────────────────────────────╯
+```
+
+Sorting by the path puts every category directly under its parent, and the depth gives the indentation. In MySQL there is a trap here. The first part of the query decides how long a text column may be, and the paths that grow longer than that fail with "Data too long". There you write `CAST(name AS CHAR(500)) AS path` in the first part.
+
+## How many books are in each category?
+
+A simple `GROUP BY` counts the books that lie directly in a category. The shop wants to print "Computing (3)", with everything below. For that we need to know, for *each* category, what is below it. So let the query start at all of them at once and remember where it started:
+
+```sql
+WITH RECURSIVE reach AS (
+    SELECT category_id AS above, category_id AS below FROM categories
+    UNION ALL
+    SELECT r.above, c.category_id
+    FROM reach AS r JOIN categories AS c ON c.parent_id = r.below
+)
+SELECT c.category_id, c.name,
+       (SELECT count(*) FROM products AS p WHERE p.category_id = c.category_id) AS here,
+       count(p.product_id) AS here_and_below
+FROM categories AS c
+JOIN reach AS r ON r.above = c.category_id
+LEFT JOIN products AS p ON p.category_id = r.below
+GROUP BY c.category_id, c.name
 ORDER BY c.category_id;
 ```
-
-The leaf query returns:
-
-| category_id | name |
-| ---: | --- |
-| 3 | Fiction |
-| 5 | Programming |
-| 6 | SQL |
-
-Fiction is close to the root but still a leaf. To display a path while traversing, carry a value into each recursive step:
-
-```sql
-WITH RECURSIVE category_paths(category_id, name, path) AS (
-    SELECT category_id, name, name FROM categories WHERE parent_id IS NULL
-    UNION ALL
-    SELECT c.category_id, c.name, p.path || ' / ' || c.name
-    FROM categories AS c
-    JOIN category_paths AS p ON c.parent_id = p.category_id
-)
-SELECT category_id, path FROM category_paths ORDER BY category_id;
+```text
+╭─────────────┬─────────────┬──────┬────────────────╮
+│ category_id │    name     │ here │ here_and_below │
+╞═════════════╪═════════════╪══════╪════════════════╡
+│           1 │ Books       │    0 │              3 │
+│           2 │ Computing   │    1 │              3 │
+│           3 │ Fiction     │    0 │              0 │
+│           4 │ Databases   │    1 │              2 │
+│           5 │ Programming │    0 │              0 │
+│           6 │ SQL         │    1 │              1 │
+╰─────────────┴─────────────┴──────┴────────────────╯
 ```
 
-Result:
+The query `reach` gives a pair for every two categories of which one lies above the other, and also a pair of each category with itself. We shall meet these pairs again.
 
-| category_id | path |
-| ---: | --- |
-| 1 | Books |
-| 2 | Books / Computing |
-| 3 | Books / Fiction |
-| 4 | Books / Computing / Databases |
-| 5 | Books / Computing / Programming |
-| 6 | Books / Computing / Databases / SQL |
+## The branch that disappears
 
-This calculates a display path; it does not store another copy of every ancestor's name. A rename is reflected on the next query. If names contain the chosen separator, a UI should format a structured list of nodes rather than treat this string as an unambiguous identifier encoding.
+Somebody at the shop drags "Computing" with the mouse and drops it on "SQL", by accident. The program sends:
 
-## Enforce acyclicity, not just a valid parent identifier
-
-To move a branch, an adjacency list often changes only the moved node's parent. But the new parent must not be that node or one of its descendants. Otherwise the move creates a cycle.
-
-For example, setting Computing's parent to SQL would create `Computing → Databases → SQL → Computing`. The foreign key still points to existing rows, and the immediate-self-parent check still passes. A recursive query using `UNION ALL` can then keep expanding instead of terminating normally.
-
-**Incorrect tree move (do not execute against the teaching data):**
-
+<!-- run: sqlite -->
 ```sql
--- Would introduce a cycle: 2 -> 4 -> 6 -> 2.
 UPDATE categories SET parent_id = 6 WHERE category_id = 2;
-```
 
-**Valid move for this sample:** SQL (node 6) can instead move from Databases to Programming (node 5). Demonstrate it inside a rollback so later examples still use the original tree:
-
-```sql
-BEGIN;
-UPDATE categories SET parent_id = 5 WHERE category_id = 6;
-SELECT category_id, parent_id FROM categories WHERE category_id = 6;
-ROLLBACK;
-```
-
-| category_id | parent_id |
-|---:|---:|
-| 6 | 5 |
-
-The example is valid because Programming is not a descendant of SQL. **A successful SQL update alone is not proof** that an arbitrary move is safe: actual applications must prevent cycles under concurrent moves too.
-
-A production design needs cycle prevention or detection, an appropriate traversal bound, and transaction logic that handles concurrent moves. A “check, then update” sequence can race with another move. Do not assume replacing `UNION ALL` with `UNION` always solves cycles: if a changing depth or path is included, repeated visits can still produce distinct rows.
-
-This schema also allows more than one root, which represents a **forest**. If the business requires exactly one root, that is an additional rule.
-
-## Detect cycles instead of trusting a depth counter
-
-A maximum depth is useful for limiting work, but it does not identify which node was revisited. For diagnostic traversal in SQLite, carry a delimited list of visited IDs and reject a repeated ID:
-
-```sql
-WITH RECURSIVE safe_walk(category_id, name, visited) AS (
-    SELECT category_id, name, ',' || category_id || ','
-    FROM categories WHERE category_id = 2
+WITH RECURSIVE tree AS (
+    SELECT category_id, name FROM categories WHERE parent_id IS NULL
     UNION ALL
-    SELECT c.category_id, c.name, p.visited || c.category_id || ','
-    FROM categories AS c
-    JOIN safe_walk AS p ON c.parent_id = p.category_id
-    WHERE instr(p.visited, ',' || c.category_id || ',') = 0
+    SELECT c.category_id, c.name FROM tree AS t JOIN categories AS c ON c.parent_id = t.category_id
 )
-SELECT category_id, name FROM safe_walk ORDER BY category_id;
+SELECT * FROM tree;
+```
+```text
+╭─────────────┬─────────╮
+│ category_id │  name   │
+╞═════════════╪═════════╡
+│           1 │ Books   │
+│           3 │ Fiction │
+╰─────────────┴─────────╯
 ```
 
-On the valid setup it returns:
+No error. The category 6 exists, so the foreign key is content. But SQL is below Databases, Databases is below Computing, and Computing is now below SQL. The three hold each other in a **cycle**, no way leads there from the root any more, and all books about computers have disappeared from the shop.
 
-| category_id | name |
-| ---: | --- |
-| 2 | Computing |
-| 4 | Databases |
-| 5 | Programming |
-| 6 | SQL |
-
-This avoids revisiting a node along a path; it does not repair invalid parent relationships or make a cycle-producing update acceptable. A production traversal should also consider the size of the reachable set and whether the structure is actually a tree or a graph with multiple paths to a node.
-
-References: [SQLite recursive CTEs](https://www.sqlite.org/lang_with.html) and [PostgreSQL ltree](https://www.postgresql.org/docs/current/ltree.html).
-
-## Compare traversal work with maintenance cost
-
-| Model | What is stored | Useful property | Maintenance cost |
-|---|---|---|---|
-| Adjacency list | Immediate parent on each node | Simple direct-child lookup and branch move | Full branches need recursive traversal |
-| Materialized path / path enumeration | An ancestor path, such as `/1/2/4/6/` | Descendants can be found by a path prefix | A move changes paths throughout the branch |
-| Nested set | Left and right positions marking a node's subtree interval | Descendants can be found by an interval | Inserts and moves can require many position updates |
-| Closure table | Ancestor–descendant pairs, often with depth | Direct queries for transitive relationships | Extra rows must be maintained with the base tree |
-
-Path encodings need unambiguous delimiters so `/1/2/` cannot accidentally match an unrelated identifier. Prefix-query indexing depends on the engine and representation. A closure table often includes each node's self-pair with depth zero; for a long chain, its number of relationships can grow quadratically.
-
-Choose based on actual operations: are branches frequently moved, are whole subtrees read, or are ancestor checks dominant? Start with adjacency unless another model's benefits justify maintaining additional structure.
-
-## Materialized paths store the traversal result
-
-A **materialized path** encodes each node's location directly. This independent SQLite table uses delimited IDs rather than names, so renaming Computing does not change descendant identifiers:
+It gets worse if somebody opens the old link to Computing. The `LIMIT` is there for a good reason:
 
 ```sql
-CREATE TABLE hier_paths (
-    category_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    path TEXT NOT NULL UNIQUE
-);
-INSERT INTO hier_paths VALUES
-    (1, 'Books', '/1/'),
-    (2, 'Computing', '/1/2/'),
-    (3, 'Fiction', '/1/3/'),
-    (4, 'Databases', '/1/2/4/'),
-    (5, 'Programming', '/1/2/5/'),
-    (6, 'SQL', '/1/2/4/6/');
-
-SELECT category_id, name, path
-FROM hier_paths
-WHERE path LIKE '/1/2/%'
-ORDER BY category_id;
+WITH RECURSIVE below AS (
+    SELECT category_id, name, 0 AS depth FROM categories WHERE category_id = 2
+    UNION ALL
+    SELECT c.category_id, c.name, b.depth + 1 FROM below AS b JOIN categories AS c ON c.parent_id = b.category_id
+)
+SELECT * FROM below LIMIT 9;
+```
+```text
+╭─────────────┬─────────────┬───────╮
+│ category_id │    name     │ depth │
+╞═════════════╪═════════════╪═══════╡
+│           2 │ Computing   │     0 │
+│           4 │ Databases   │     1 │
+│           5 │ Programming │     1 │
+│           6 │ SQL         │     2 │
+│           2 │ Computing   │     3 │
+│           4 │ Databases   │     4 │
+│           5 │ Programming │     4 │
+│           6 │ SQL         │     5 │
+│           2 │ Computing   │     6 │
+╰─────────────┴─────────────┴───────╯
 ```
 
-The input table is:
+Every round finds something, so the query never ends. Without the limit, SQLite and PostgreSQL go on until they are stopped or run out of space. MySQL gives up after 1,000 rounds:
 
-| category_id | name | path |
-| ---: | --- | --- |
-| 1 | Books | /1/ |
-| 2 | Computing | /1/2/ |
-| 3 | Fiction | /1/3/ |
-| 4 | Databases | /1/2/4/ |
-| 5 | Programming | /1/2/5/ |
-| 6 | SQL | /1/2/4/6/ |
-
-Result:
-
-| category_id | name | path |
-| ---: | --- | --- |
-| 2 | Computing | /1/2/ |
-| 4 | Databases | /1/2/4/ |
-| 5 | Programming | /1/2/5/ |
-| 6 | SQL | /1/2/4/6/ |
-
-The trailing delimiter makes `/1/2/` different from `/1/20/`. This query includes the starting node. To exclude it, add `category_id <> 2`.
-
-Moving SQL from Databases to Programming changes its prefix. If SQL had children, they would need the same prefix replacement:
-
+<!-- run: mysql -->
 ```sql
-BEGIN;
-UPDATE hier_paths
-SET path = '/1/2/5/6/' || substr(path, length('/1/2/4/6/') + 1)
-WHERE path LIKE '/1/2/4/6/%';
-SELECT path FROM hier_paths WHERE category_id = 6;
-ROLLBACK;
+CREATE TABLE categories (category_id INTEGER PRIMARY KEY, name VARCHAR(50) NOT NULL, parent_id INTEGER);
+INSERT INTO categories VALUES
+    (1, 'Books', NULL), (2, 'Computing', 6), (3, 'Fiction', 1), (4, 'Databases', 2), (5, 'Programming', 2), (6, 'SQL', 4);
+
+WITH RECURSIVE below AS (
+    SELECT category_id FROM categories WHERE category_id = 2
+    UNION ALL
+    SELECT c.category_id FROM below AS b JOIN categories AS c ON c.parent_id = b.category_id
+)
+SELECT count(*) FROM below;
+```
+```text
+Query OK, 0 rows affected
+
+Query OK, 6 rows affected
+Records: 6  Duplicates: 0  Warnings: 0
+
+ERROR 3636 (HY000): Recursive query aborted after 1001 iterations. Try increasing @@cte_max_recursion_depth to a larger value.
 ```
 
-Input (`hier_paths` before the update):
+A query can protect itself. With `UNION` instead of `UNION ALL` a row that was found before is thrown away, and the circle ends by itself. But this works only if the whole row is the same. A column such as `depth` is different in each round, and the query runs forever again. The reliable way is to carry the visited nodes along. PostgreSQL has a [clause](https://www.postgresql.org/docs/18/queries-with.html#QUERIES-WITH-CYCLE) for that:
 
-| category_id | name | path |
-| ---: | --- | --- |
-| 6 | SQL | /1/2/4/6/ |
-
-The intermediate query result is:
-
-| path |
-| --- |
-| /1/2/5/6/ |
-
-Rollback restores the old path. `substr` preserves any suffix below the moved root. The update must run only after validating that the proposed parent is outside the moved subtree. A string path alone does not guarantee that every encoded ancestor exists or that concurrent moves cannot conflict.
-
-An index can sometimes accelerate prefix lookup, but the details depend on collation, operator, and engine. PostgreSQL's `ltree` extension provides a dedicated path type and tree operators, rather than asking ordinary text to handle every operation. Materialized paths favor frequent subtree reads when branch moves are relatively rare.
-
-## Nested sets replace traversal with an interval
-
-A **nested set** stores a left and right traversal position. Imagine entering a node, numbering its left boundary, visiting its children, and numbering its right boundary on exit. A descendant's whole interval lies inside its ancestor's interval:
-
+<!-- run: postgres -->
 ```sql
-CREATE TABLE hier_nested (
-    category_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    lft INTEGER NOT NULL,
-    rgt INTEGER NOT NULL,
-    CHECK (lft < rgt)
-);
-INSERT INTO hier_nested VALUES
-    (1, 'Books', 1, 12),
-    (2, 'Computing', 2, 9),
-    (3, 'Fiction', 10, 11),
-    (4, 'Databases', 3, 6),
-    (5, 'Programming', 7, 8),
-    (6, 'SQL', 4, 5);
+CREATE TABLE categories (category_id INTEGER PRIMARY KEY, name TEXT NOT NULL, parent_id INTEGER);
+INSERT INTO categories VALUES
+    (1, 'Books', NULL), (2, 'Computing', 6), (3, 'Fiction', 1), (4, 'Databases', 2), (5, 'Programming', 2), (6, 'SQL', 4);
 
-SELECT child.name
-FROM hier_nested AS parent
-JOIN hier_nested AS child
-  ON child.lft >= parent.lft AND child.rgt <= parent.rgt
-WHERE parent.category_id = 2
-ORDER BY child.lft;
+WITH RECURSIVE below AS (
+    SELECT category_id, name FROM categories WHERE category_id = 2
+    UNION ALL
+    SELECT c.category_id, c.name FROM below AS b JOIN categories AS c ON c.parent_id = b.category_id
+) CYCLE category_id SET is_cycle USING visited
+SELECT * FROM below;
+```
+```text
+CREATE TABLE
+INSERT 0 6
+ category_id |    name     | is_cycle |      visited
+-------------+-------------+----------+-------------------
+           2 | Computing   | f        | {(2)}
+           4 | Databases   | f        | {(2),(4)}
+           5 | Programming | f        | {(2),(5)}
+           6 | SQL         | f        | {(2),(4),(6)}
+           2 | Computing   | t        | {(2),(4),(6),(2)}
+(5 rows)
 ```
 
-Input (`hier_nested`):
+The last row has reached Computing for the second time, is marked, and is not followed any further.
 
-| category_id | name | lft | rgt |
-| ---: | --- | ---: | ---: |
-| 1 | Books | 1 | 12 |
-| 2 | Computing | 2 | 9 |
-| 3 | Fiction | 10 | 11 |
-| 4 | Databases | 3 | 6 |
-| 5 | Programming | 7 | 8 |
-| 6 | SQL | 4 | 5 |
+It is better to refuse such a move in the first place. A category may be moved to any place that is not below itself. In other words, the moved node must not lie on the way from the new parent up to the root. A [trigger](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/08_triggers.md) can check this:
 
-Result:
-
-| name |
-| --- |
-| Computing |
-| Databases |
-| SQL |
-| Programming |
-
-Strict inequalities would exclude Computing itself. SQL's breadcrumb can reverse the containment test:
-
+<!-- run: sqlite -->
 ```sql
-SELECT ancestor.name
-FROM hier_nested AS node
-JOIN hier_nested AS ancestor
-  ON ancestor.lft <= node.lft AND ancestor.rgt >= node.rgt
-WHERE node.category_id = 6
-ORDER BY ancestor.lft;
+UPDATE categories SET parent_id = 1 WHERE category_id = 2;
+
+CREATE TRIGGER no_cycle BEFORE UPDATE OF parent_id ON categories
+WHEN new.category_id IN (
+    WITH RECURSIVE way_up AS (
+        SELECT new.parent_id AS category_id
+        UNION
+        SELECT c.parent_id FROM way_up AS w JOIN categories AS c ON c.category_id = w.category_id
+    )
+    SELECT category_id FROM way_up WHERE category_id IS NOT NULL
+)
+BEGIN
+    SELECT RAISE(ABORT, 'a category cannot be moved below itself');
+END;
+
+UPDATE categories SET parent_id = 6 WHERE category_id = 2;
+UPDATE categories SET parent_id = 5 WHERE category_id = 6;
+SELECT * FROM categories ORDER BY category_id;
+```
+```text
+Error: a category cannot be moved below itself
+╭─────────────┬─────────────┬───────────╮
+│ category_id │    name     │ parent_id │
+╞═════════════╪═════════════╪═══════════╡
+│           1 │ Books       │ NULL      │
+│           2 │ Computing   │         1 │
+│           3 │ Fiction     │         1 │
+│           4 │ Databases   │         2 │
+│           5 │ Programming │         2 │
+│           6 │ SQL         │         5 │
+╰─────────────┴─────────────┴───────────╯
 ```
 
-Result:
+Computing stays where it is, and the harmless move of SQL below Programming goes through. (The `UNION` makes sure that the check itself ends, even if there is an old cycle in the table.) In a database in which several people write at the same time there is still a gap, to which question 3 returns.
 
-| name |
-| --- |
-| Books |
-| Computing |
-| Databases |
-| SQL |
+## Three other shapes
 
-Both queries avoid recursive expansion because the stored interval already encodes transitive containment.
+The adjacency list stores the least, and each question about the depth of the tree needs a loop. One can store the answers instead.
 
-## Make room before inserting into a nested set
+![The same tree in three shapes. Each node carries its path such as /1/2/4/, or two numbers such as 3 and 6 that enclose the numbers of everything below it, or the tree is written out as a list of 15 pairs of a node and something below it](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/03_sql/09_hierarchical_data_shapes.svg)
 
-Fiction's current right boundary is 11. To insert a child there, shift later positions and enclosing right boundaries by two:
+With a **materialized path** each node stores the way from the root, `/1/2/4/6/` for SQL. Everything below Computing starts with `/1/2/`, and an index on the path finds it as one contiguous piece. The slash at the end matters. Without it `/1/2` would also find `/1/20`. PostgreSQL has an extension with a type for such paths, [`ltree`](https://www.postgresql.org/docs/18/ltree.html).
 
+With **nested sets** we walk once around the tree and count. A node gets a number when we enter it and another one when we leave it. Computing has 2 and 9, and everything below it has numbers in between.
+
+A **closure table** stores all the pairs that the query `reach` has worked out above, usually with their distance. "Below 2" is then an ordinary `WHERE above = 2`, and "above 6" is `WHERE below = 6`.
+
+All three make reading simple. What do they cost? The program [tree_shapes.py](https://github.com/djeada/Databases-Notes/blob/main/examples/03_sql/tree_shapes.py) stores a tree of 87,381 nodes in every shape, adds one leaf, and moves a branch of 1,365 nodes to another parent. It counts the rows that have to be written, and the time to read the branch:
+
+<!-- run: python varies: /\b\d+\.\d\d\b/ -->
+```console
+$ python -m tree_shapes
+shape        MB  add a leaf  move a branch  read the branch
+                 rows written  rows written  rows      ms
+parent      2.0             1             1  1,365    1.08
+path        7.8             1         1,365  1,365    0.42
+interval    2.5        49,849        76,459  1,365    0.41
+pairs      19.8            11         8,190  1,365    0.40
+```
+
+![Rows written in each shape, on a logarithmic scale. To add a leaf: parent 1, path 1, interval 49,849, pairs 11. To move a branch: parent 1, path 1,365, interval 76,459, pairs 8,190](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/03_sql/09_hierarchical_data_cost.svg)
+
+The path is written anew for every node of the branch. The pairs grow with the depth: each of the 1,365 nodes loses its pairs with the three nodes that were above the branch and gets three new ones, $1{,}365 \cdot (3 + 3) = 8{,}190$ rows. For a chain of $N$ nodes, in which each hangs below the one before, there are $N(N+1)/2$ pairs. And with nested sets a single new leaf shifts the numbers of all nodes to its right, more than half of the tree. While that happens, nobody else can change the tree.
+
+The loop, on the other hand, needed about a millisecond for the 1,365 nodes. The other shapes are two or three times faster, which hardly anybody will notice.
+
+## Which one?
+
+Start with `parent_id`. It is the only shape in which nothing can contradict itself, a move is one row, and recursive queries are fast enough for menus, organization charts and discussions with some thousand entries. Take the path in addition if you often read whole branches and seldom move them, or if you want to sort by it. A closure table is worth its space if you constantly ask whether one node lies above another, for instance for [permissions](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/08_identity_authentication_and_access_control.md) that are inherited from folder to folder. Nested sets suit trees that are loaded once and then only read.
+
+If you store one of the three, keep `parent_id` as the truth and treat the rest as a copy that can be built again from it. And if a node may have several parents, as with a part that is used in many machines, you have no tree but a graph. The recursive queries still work, but the same node can be found on several ways, and then `UNION ALL` counts it several times.
+
+## Questions
+
+<details>
+<summary>1. Which categories are leaves, and how do you find them without recursion?</summary>
+
+Those that are nobody's parent:
+
+<!-- run: sqlite -->
 ```sql
-BEGIN;
-UPDATE hier_nested SET rgt = rgt + 2 WHERE rgt >= 11;
-UPDATE hier_nested SET lft = lft + 2 WHERE lft >= 11;
-INSERT INTO hier_nested VALUES (7, 'Mysteries', 11, 12);
-SELECT category_id, name, lft, rgt
-FROM hier_nested
-WHERE category_id IN (1, 3, 7)
-ORDER BY category_id;
-ROLLBACK;
+SELECT name FROM categories AS c
+WHERE NOT EXISTS (SELECT 1 FROM categories AS child WHERE child.parent_id = c.category_id);
 ```
 
-The input rows in `hier_nested` are shown above. The intermediate query returns:
+In the first tree of this note these are Fiction, Programming and SQL. Fiction is a leaf although it lies directly below the root. The version with `NOT IN (SELECT parent_id ...)` returns nothing at all, because the root has a `NULL` there.
 
-| category_id | name | lft | rgt |
-| ---: | --- | ---: | ---: |
-| 1 | Books | 1 | 14 |
-| 3 | Fiction | 10 | 13 |
-| 7 | Mysteries | 11 | 12 |
+</details>
 
-The transaction keeps the position changes and new node together. Rollback restores the original tree.
+<details>
+<summary>2. "Databases" is to be deleted. What happens, and what should happen?</summary>
 
-This exercise has no unique boundary indexes. Naively adding uniqueness and using bulk increments can cause transient collisions under some update strategies; maintenance algorithms must account for the constraints actually declared. The row check only guarantees `lft < rgt`, not a valid tree's entire interval structure. Concurrent insertions and moves require coordination across the affected tree. Nested sets are attractive for relatively static reporting hierarchies, while frequent changes can rewrite many rows.
+With foreign keys switched on, the database refuses, because SQL points to it as its parent and book 10 points to it as its category. That is a good default, since only the shop can say what it wants. Either the children and books move up to Computing (two updates and the delete, in one transaction), or the whole branch goes, or only empty categories may be deleted. `ON DELETE CASCADE` on `parent_id` would remove the branch without a question, and with a cascade on `products` the books as well.
 
-## Closure tables store each reachable pair
+</details>
 
-A **closure table** materializes the relation “ancestor reaches descendant.” Nodes remain separate from their transitive relationships:
+<details>
+<summary>3. In PostgreSQL two employees move at the same time. One puts Programming below Fiction, the other puts Fiction below Programming. Both moves are checked by the trigger. What is the result?</summary>
 
-```sql
-CREATE TABLE hier_closure_nodes (
-    category_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL
-);
-CREATE TABLE hier_closure (
-    ancestor_id INTEGER NOT NULL REFERENCES hier_closure_nodes(category_id),
-    descendant_id INTEGER NOT NULL REFERENCES hier_closure_nodes(category_id),
-    depth INTEGER NOT NULL CHECK (depth >= 0),
-    PRIMARY KEY (ancestor_id, descendant_id)
-);
-CREATE INDEX hier_closure_by_descendant
-ON hier_closure(descendant_id, depth);
+A cycle of the two. Each check sees the tree as it was before the other move, finds nothing wrong, and each changes a different row, so nobody waits. This is [write skew](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/05_serializable_vs_repeatable_read.md). Let all moves lock the same thing first, for example the root row with `FOR UPDATE`, or run them as `SERIALIZABLE`. SQLite has only one writer at a time, so there the trigger is enough.
 
-INSERT INTO hier_closure_nodes VALUES
-    (1, 'Books'), (2, 'Computing'), (3, 'Fiction'),
-    (4, 'Databases'), (5, 'Programming'), (6, 'SQL');
-INSERT INTO hier_closure VALUES
-    (1, 1, 0), (2, 2, 0), (3, 3, 0),
-    (4, 4, 0), (5, 5, 0), (6, 6, 0),
-    (1, 2, 1), (1, 3, 1), (1, 4, 2), (1, 5, 2), (1, 6, 3),
-    (2, 4, 1), (2, 5, 1), (2, 6, 2), (4, 6, 1);
+</details>
 
-SELECT n.name, c.depth
-FROM hier_closure AS c
-JOIN hier_closure_nodes AS n ON n.category_id = c.descendant_id
-WHERE c.ancestor_id = 2
-ORDER BY c.depth, n.category_id;
-```
+<details>
+<summary>4. Somebody suggests protecting all recursive queries with <code>WHERE depth < 20</code>. What does that achieve?</summary>
 
-The closure input rows include the self-pairs and transitive pairs declared in the setup above. The query returns:
+The query ends, which is useful as a safety belt. But the result is still wrong. In our cycle, Computing would appear seven times, in rounds 0, 3, 6 and so on up to 18, and the books would be counted as often. And in an honest tree with more than 20 levels the lower ones would be missing without a message. The limit hides the damage; the visited list finds it.
 
-| name | depth |
-| --- | ---: |
-| Computing | 0 |
-| Databases | 1 |
-| Programming | 1 |
-| SQL | 2 |
-
-Each node's self-pair has depth zero. Looking up a breadcrumb instead filters `descendant_id` and joins node names through `ancestor_id`; order by depth descending to put the root first.
-
-The primary key prevents duplicate pairs; it does not prove the pairs describe one correct tree. The maintenance code must insert all required paths and remove obsolete ones. Foreign keys only verify that referenced nodes exist.
-
-## Insert and move a leaf in the closure model
-
-To put Indexes beneath Databases, copy all of Databases' ancestors and increase their distances by one, then add Indexes' self-pair:
-
-```sql
-BEGIN;
-INSERT INTO hier_closure_nodes VALUES (7, 'Indexes');
-INSERT INTO hier_closure VALUES (7, 7, 0);
-INSERT INTO hier_closure (ancestor_id, descendant_id, depth)
-SELECT ancestor_id, 7, depth + 1
-FROM hier_closure WHERE descendant_id = 4;
-
-SELECT n.name, c.depth
-FROM hier_closure AS c
-JOIN hier_closure_nodes AS n ON n.category_id = c.ancestor_id
-WHERE c.descendant_id = 7
-ORDER BY c.depth DESC;
-ROLLBACK;
-```
-
-The breadcrumb result is:
-
-| name | depth |
-| --- | ---: |
-| Books | 3 |
-| Computing | 2 |
-| Databases | 1 |
-| Indexes | 0 |
-
-Three ancestor rows and one self-pair are added. A long chain needs more pairs for each new node than a shallow tree does.
-
-For the existing leaf SQL, a move beneath Programming removes its old external ancestor paths and builds new ones:
-
-```sql
-BEGIN;
-DELETE FROM hier_closure WHERE descendant_id = 6 AND ancestor_id <> 6;
-INSERT INTO hier_closure (ancestor_id, descendant_id, depth)
-SELECT ancestor_id, 6, depth + 1
-FROM hier_closure WHERE descendant_id = 5;
-
-SELECT n.name
-FROM hier_closure AS c
-JOIN hier_closure_nodes AS n ON n.category_id = c.ancestor_id
-WHERE c.descendant_id = 6
-ORDER BY c.depth DESC;
-ROLLBACK;
-```
-
-The temporary breadcrumb result is:
-
-| name |
-| --- |
-| Books |
-| Computing |
-| Programming |
-| SQL |
-
-This algorithm is specifically for a **leaf**. Moving a non-leaf branch must preserve paths inside that branch, remove paths from old external ancestors to every descendant, and add combinations of new ancestors with branch descendants. New depth is the new ancestor-to-parent distance plus one plus the moved-root-to-descendant distance. Merely replacing the moved root's paths would leave its children attached to obsolete ancestors.
-
-Validate a move's cycle rule and coordinate competing mutations in the same transaction. Some designs retain an adjacency `parent_id` as the direct relationship and maintain the closure table as a derived structure. Then both must be updated together, and a rebuild procedure should be able to regenerate the closure from valid parents.
-
-## Delete a subtree according to the representation
-
-Deleting a category raises a business question before it raises a SQL question: should its books be reassigned, should only an empty branch be removable, or should the whole branch disappear? None of these practice schemas models book assignments. Their deletion exercises demonstrate structural changes only, inside transactions that are rolled back.
-
-For the materialized-path table, the branch prefix identifies all affected nodes:
-
-```sql
-BEGIN;
-DELETE FROM hier_paths WHERE path LIKE '/1/2/4/%';
-SELECT category_id, name FROM hier_paths ORDER BY category_id;
-ROLLBACK;
-```
-
-Input (`hier_paths` before deletion):
-
-| category_id | name | path |
-| ---: | --- | --- |
-| 1 | Books | /1/ |
-| 2 | Computing | /1/2/ |
-| 3 | Fiction | /1/3/ |
-| 4 | Databases | /1/2/4/ |
-| 5 | Programming | /1/2/5/ |
-| 6 | SQL | /1/2/4/6/ |
-
-The query result inside the transaction is:
-
-| category_id | name |
-| ---: | --- |
-| 1 | Books |
-| 2 | Computing |
-| 3 | Fiction |
-| 5 | Programming |
-
-With adjacency, deleting only node 4 would fail its incoming foreign key because SQL still references it. A `CASCADE` policy would be a separate deliberate choice. A safe adjacency deletion can identify the full subtree first and remove it according to the engine's reference rules.
-
-In the closure representation, delete the pairs involving a branch's nodes before deleting those nodes. Capture the target IDs before changing the closure, so later commands do not lose the traversal they depend on:
-
-```sql
-BEGIN;
-CREATE TEMP TABLE hier_delete_targets AS
-SELECT descendant_id AS category_id
-FROM hier_closure WHERE ancestor_id = 4;
-DELETE FROM hier_closure
-WHERE ancestor_id IN (SELECT category_id FROM hier_delete_targets)
-   OR descendant_id IN (SELECT category_id FROM hier_delete_targets);
-DELETE FROM hier_closure_nodes
-WHERE category_id IN (SELECT category_id FROM hier_delete_targets);
-DROP TABLE hier_delete_targets;
-SELECT category_id, name FROM hier_closure_nodes ORDER BY category_id;
-ROLLBACK;
-```
-
-The query result inside the transaction is:
-
-| category_id | name |
-| ---: | --- |
-| 1 | Books |
-| 2 | Computing |
-| 3 | Fiction |
-| 5 | Programming |
-
-Removing merely the pair `(4, 6)` would not delete SQL or its other ancestor relationships. The closure's transitive rows are facts that must remain consistent with the chosen tree.
-
-For nested sets, subtree deletion also leaves a gap in traversal positions. Removing Databases' interval `[3, 6]` frees four positions:
-
-```sql
-BEGIN;
-DELETE FROM hier_nested WHERE lft >= 3 AND rgt <= 6;
-UPDATE hier_nested SET lft = lft - 4 WHERE lft > 6;
-UPDATE hier_nested SET rgt = rgt - 4 WHERE rgt > 6;
-SELECT category_id, name, lft, rgt FROM hier_nested ORDER BY lft;
-ROLLBACK;
-```
-
-The query result inside the transaction is:
-
-| category_id | name | lft | rgt |
-| ---: | --- | ---: | ---: |
-| 1 | Books | 1 | 8 |
-| 2 | Computing | 2 | 5 |
-| 5 | Programming | 3 | 4 |
-| 3 | Fiction | 6 | 7 |
-
-This algorithm uses the example's unconstrained boundary columns and one coordinated writer. A production implementation must handle concurrent structural writes and any additional uniqueness rules.
-
-## Choose representation and verify subtree updates
-
-For an organizational chart with frequent reporting-line changes, adjacency keeps a move small, and recursive queries can calculate reporting chains. For a largely static category taxonomy with frequent subtree reports, nested sets can make reads simple. For breadcrumb and ancestor checks that dominate traffic, closure tables precompute exactly those relationships. Materialized paths fit prefix-based navigation, especially when paths are supported by a dedicated type such as PostgreSQL `ltree`.
-
-These are workload choices, not a ranking from primitive to advanced. A chain of N nodes needs N(N+1)/2 closure pairs when self-pairs are included. A wide shallow tree can need far fewer. Materialized paths can grow with depth, and nested-set edits can affect unrelated nodes whose traversal positions follow the edited branch.
-
-Useful validation includes detecting cycles, checking parent existence, checking path prefixes against actual ancestors, checking that nested intervals are nested or disjoint rather than crossing, and comparing closure depths with an adjacency traversal. Preserve a rebuild path when extra structures are derived. A graph allowing several parents needs different maintenance rules from this tree: deleting one edge may leave a node reachable through another path, and one closure pair cannot necessarily represent every path's distinct length.
-
-## Check your understanding
-
-1. Why does the immediate-child query omit SQL?
-2. What does the recursive query's anchor contribute?
-3. Why does the descendant query include Computing itself?
-4. Which invalid structure can pass the schema's foreign key and check?
-5. Why can moving a branch be more expensive with materialized paths?
-
-Next: [aggregate functions](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/10_aggregate_functions.md) summarize groups; [window functions](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/11_window_functions.md) retain rows while calculating across related records.
+</details>

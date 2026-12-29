@@ -1,793 +1,290 @@
 # Apache Cassandra
 
-Apache Cassandra is a distributed wide-column database designed for high write throughput, horizontal scale, multi-node availability, and predictable key-oriented access.
+The bookshop has three products, number 10, 20 and 30. Somebody corrects the stock of number 77, which does not exist:
 
-It is not a relational database with fewer features. Cassandra's data model is built around a different rule:
-
-> Design tables from the queries you need to execute.
-
-Cassandra deliberately avoids cross-partition joins, foreign keys, and general multi-partition transactions because those operations require expensive coordination across the cluster.
-
-Official documentation:
-
-- [Cassandra architecture overview](https://cassandra.apache.org/doc/latest/cassandra/architecture/overview.html)
-- [Cassandra quickstart](https://cassandra.apache.org/doc/latest/cassandra/getting-started/cassandra-quickstart.html)
-- [CQL data definition](https://cassandra.apache.org/doc/latest/cassandra/developing/cql/ddl.html)
-
-## Where Cassandra is used
-
-Common workloads include:
-
-- very large write-heavy event datasets,
-- time-series-style records,
-- IoT telemetry,
-- per-user activity history,
-- geographically replicated application data,
-- high-throughput keyed lookups,
-- systems where adding nodes should increase capacity.
-
-It is a poor fit when the application depends heavily on:
-
-- arbitrary joins,
-- frequent ad-hoc query patterns,
-- cross-row relational constraints,
-- multi-table transactions,
-- global aggregates without a separate analytics layer.
-
-## Architecture
-
-Cassandra is decentralized: there is no single permanent primary node for the whole database.
-
+<!-- run: cassandra -->
+```sql
+UPDATE products SET stock = 7 WHERE product_id = 77;
+SELECT * FROM products;
+```
 ```text
-                 client
-                   │
-                   ▼
-            any Cassandra node
-              coordinator
-             /     |      \
-            /      |       \
-           ▼       ▼        ▼
-        node A   node B    node C
-          │        │         │
-       replicas for the partition
+ product_id | price_cents | stock | title
+------------+-------------+-------+----------------------
+         10 |        1500 |     5 |      Database Basics
+         30 |        1800 |     0 | History of Computing
+         20 |        2500 |     1 |         SQL Practice
+         77 |        null |     7 |                 null
+
+(4 rows)
 ```
 
-A client can contact a node, which acts as the **coordinator** for that request.
+There was no error and no "0 rows". There is a new row instead, and it has only a stock. Cassandra has not overlooked the problem. It has not looked at all. A write is accepted without reading what was there before, and this is the idea from which nearly everything about this database follows. It makes writing equally cheap for a small table and for a huge one, and it lets any of a hundred servers accept a write without asking the others. The work that is saved at writing returns later, when reading, when tidying up, and when deleting. This note follows it, with real files from Cassandra 5.0.9.
 
-The coordinator:
+How to choose tables and keys is told in [wide-column modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/07_wide_column_modeling.md). Here it is enough to know that the primary key begins with the partition key, which decides on which servers a row lives.
 
-1. hashes the partition key,
-2. determines which nodes own the token range,
-3. contacts replicas,
-4. waits for enough responses to satisfy the requested consistency level.
+## The last one wins
 
-## Partitioning
-
-Every Cassandra table has a partition key.
-
-Example:
+If nobody looks, `INSERT` and `UPDATE` are the same thing: they put values into cells. And if two clients write the same cell, something else has to decide. That is the clock. Each value carries the time at which it was written, in microseconds, and when two meet, the later one counts:
 
 ```sql
-CREATE TABLE messages_by_user (
-    user_id uuid,
-    sent_at timestamp,
-    message_id uuid,
-    body text,
-    PRIMARY KEY ((user_id), sent_at, message_id)
-) WITH CLUSTERING ORDER BY (sent_at DESC);
+UPDATE products USING TIMESTAMP 1000 SET price_cents = 1 WHERE product_id = 20;
+SELECT price_cents FROM products WHERE product_id = 20;
+UPDATE products SET stock = stock - 1 WHERE product_id = 20;
 ```
-
-The primary key contains:
-
 ```text
-PRIMARY KEY (
-  (user_id),             <- partition key
-  sent_at, message_id    <- clustering columns
-)
+ price_cents
+-------------
+        2500
+
+(1 rows)
+InvalidRequest: Error from server: code=2200 [Invalid query] message="Invalid operation (stock = stock - 1) for non counter column stock"
 ```
 
-Rows for one `user_id` are colocated logically in one partition and ordered by the clustering columns.
+The first `UPDATE` claims to come from the year 1970. It was accepted without an error and has no effect, because a younger price is there. The same thing happens when the clock of one server is five seconds behind. Its changes then lose, silently, against those that others made up to five seconds earlier. So the clocks of the servers [must be synchronized](https://cassandra.apache.org/doc/5.0/cassandra/architecture/dynamo.html).
 
-```text
-user_id = A
-┌─────────────────────────────────────┐
-│ newest message                      │
-│ older message                       │
-│ older message                       │
-└─────────────────────────────────────┘
+The last statement is refused, since `stock - 1` would need the old value. Such a [lost update](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/04_double_booking_problem.md) cannot be avoided with ordinary writes. For counting there is a special column type, `counter`, and for conditions there is `IF`, which we shall come to.
 
-user_id = B
-┌─────────────────────────────────────┐
-│ newest message                      │
-│ older message                       │
-└─────────────────────────────────────┘
+## Files that are never changed
+
+A write goes to two places. It is appended to the **commit log**, and it is put into the **memtable**, a sorted table in memory. When the memtable has grown large enough, it is written to disk as a whole, as an **SSTable**, a file that is sorted by partition and never changed again. This is called a flush. Let us change the price of *SQL Practice* three times and flush each time:
+
+<!-- run: cassandra varies: /ts=-?\d+/ -->
+```console
+$ nodetool disableautocompaction shop
+$ for price in 2600 2700 2800; do
+>   nodetool flush shop products
+>   cqlsh -k shop -e "UPDATE products SET price_cents = $price WHERE product_id = 20"
+> done; nodetool flush shop products
+$ for file in $CASSANDRA_DATA/shop/products-*/*-Data.db; do
+>   echo "$(basename $file): $(sstabledump -d $file | grep '^\[20\]' | cut -d'|' -f2-)"
+> done
+nb-1-big-Data.db:  [price_cents=2500 ts=1798545404838027], [stock=1 ts=1798545404838027], [title=SQL Practice ts=1798545404838027]
+nb-2-big-Data.db:  [price_cents=2600 ts=1798545409325882]
+nb-3-big-Data.db:  [price_cents=2700 ts=1798545411669478]
+nb-4-big-Data.db:  [price_cents=2800 ts=1798545414398540]
 ```
 
-The partition key determines where data lives.
+There are four files, and the book is in all of them. The first has the whole row, the others only the new price with its time. Writing a file from beginning to end is what disks do best, and nothing has to be searched for. It is a **log-structured merge tree**, LSM tree for short.
 
-## Why query-first modeling matters
+What about a crash? The memtable is lost and is built again from the commit log. But as delivered, Cassandra confirms a write at once and brings the commit log to the disk [only every ten seconds](https://cassandra.apache.org/doc/5.0/cassandra/architecture/storage-engine.html). If the power fails, the last ten seconds of this server are missing. The idea is that two other servers have them too. If you run a single server, set `commitlog_sync` to `batch`, or better, use another database.
 
-This query is efficient because it supplies the partition key:
+## Reading means putting together
+
+Now somebody wants to see the price. The memtable may have a part of the row and each of the four files as well. Tracing shows how many files were opened, before and after the files are merged by hand:
+
+<!-- run: cassandra -->
+```console
+$ cat > files_read.sh <<'END'
+> cqlsh -k shop -e "TRACING ON; SELECT * FROM products WHERE product_id = $1" | grep -cE 'found for sstable|hit for sstable'
+> END
+$ bash files_read.sh 20
+4
+$ nodetool compact shop products
+$ bash files_read.sh 20
+1
+```
+
+![The four files hold the prices 2500, 2600, 2700 and 2800, and only the first has stock and title. A read takes the newest value of each cell](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/12_database_engines/11_cassandra_cells.svg)
+
+With forty files it would be forty. So a read is dearer than a write here, the opposite of what one is used to. Two things help. The first is a **Bloom filter** for each file, a field of bits in memory that knows with certainty that a key is *not* in the file, or else says "perhaps". For a share $p$ of false alarms it needs
+
+$$
+\frac{\ln(1/p)}{(\ln 2)^2}
+$$
+
+bits per key. The default is $p=0.01$, which gives $4.61/0.48=9.6$ bits. In exchange for little more than a byte per key, 99 of 100 useless files are not opened. The second is compaction.
+
+## Tidying up, and what it costs
+
+Four files of about the same size are merged into one. If there are four of the larger ones, they are merged as well, and so on. This is **size-tiered compaction**, the default. The program [`compaction_steps.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/12_database_engines/compaction_steps.py) writes 5,000 rows, flushes, and looks at the files, sixteen times:
+
+```console
+$ python -m compaction_steps
+flush  files afterwards (MB)
+    1  0.6
+    2  0.6 0.6
+    3  0.6 0.6 0.6
+    4  2.3
+    5  2.3 0.6
+    6  2.3 0.6 0.6
+    7  2.3 0.6 0.6 0.6
+    8  2.3 2.3
+    9  2.3 2.3 0.6
+   10  2.3 2.3 0.6 0.6
+   11  2.3 2.3 0.6 0.6 0.6
+   12  2.3 2.3 2.3
+   13  2.3 2.3 2.3 0.6
+   14  2.3 2.3 2.3 0.6 0.6
+   15  2.3 2.3 2.3 0.6 0.6 0.6
+   16  9.1
+written by flushes: 9.0 MB, by compaction: 18.2 MB
+$ stat -c '%s bytes for the Bloom filter' $CASSANDRA_DATA/shop/visits-*/*-Filter.db
+94688 bytes for the Bloom filter
+```
+
+(80,000 keys with 94,688 bytes are 9.5 bits per key, as calculated.)
+
+Read the left column like an odometer that counts in fours. After 15 flushes there are three large and three small files, and the sixteenth sets off two compactions in a row and leaves a single file. Every byte was written once by its flush, once into a file of four and once into the file of sixteen: 9.0 MB came in and $9.0+18.2=27.2$ MB were written. This factor is the **write amplification**. With $n$ flushes and four files per step it is
+
+$$
+W=1+\log_4 n .
+$$
+
+Here that is $1+\log_4 16=3$. A server with 1 TB of data and flushes of 100 MB has $n=10{,}000$ and $W\approx7.6$. If 20 MB of new data arrive per second, the disk writes about 150 MB per second, and most of this has nothing to do with what is arriving now. That sounds like a lot. But a B-tree that changes a row of 100 bytes in a page of 8 kB writes this page back, 80 times as much, unless several changes happen to hit the same page.
+
+![File sizes after each of the sixteen flushes: small files pile up to three, the fourth merges them into a larger one, and the sixteenth merges everything](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/12_database_engines/11_cassandra_compaction.svg)
+
+Two more costs are hidden here. While the files are being merged, the old ones must stay until the new one is complete, so the largest compaction needs as much free space again as its input. A disk with this strategy should never be more than half full. And between the compactions the reads pay, for up to three files on each level. One can shift the balance. *Leveled* compaction merges sooner, so that a read finds the row in fewer files, and writes several times as much in exchange. Since version 5.0 there is the [unified strategy](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/compaction/ucs.html), which can be set to behave like either of them. The documentation recommends it for most tables.
+
+## Deleting is writing
+
+If files are never changed, how is something deleted? By writing down that it is gone. This note is called a **tombstone**. The warehouse keeps a list of orders to pack and deletes each one when it has been packed. A pretty design, one would think, since the list is always short:
 
 ```sql
-SELECT *
-FROM messages_by_user
-WHERE user_id = ?
-LIMIT 50;
+CREATE TABLE to_pack (warehouse int, order_id int, note text, PRIMARY KEY (warehouse, order_id));
+```
+```text
 ```
 
-Example input rows in `messages_by_user`:
+<!-- run: cassandra -->
+```console
+$ python - <<'END'
+> with open("orders.csv", "w") as orders, open("packed.cql", "w") as packed:
+>     for number in range(1, 2001):
+>         print(f"1,{number},gift", file=orders)
+>         if number < 2000:
+>             print(f"DELETE FROM to_pack WHERE warehouse = 1 AND order_id = {number};", file=packed)
+> END
+$ cqlsh -k shop -e "COPY to_pack (warehouse, order_id, note) FROM 'orders.csv'" > /dev/null
+$ cqlsh -k shop -f packed.cql
+$ cqlsh -k shop -e "SELECT * FROM to_pack WHERE warehouse = 1 LIMIT 1"
+ warehouse | order_id | note
+-----------+----------+------
+         1 |     2000 | gift
 
-| user_id | sent_at | message_id | body |
-|---|---|---|---|
-| user-42 | 2026-09-30 20:05:00 | `22222222-2222-2222-2222-222222222222` | Check the database notes |
-| user-42 | 2026-09-30 20:00:00 | `11111111-1111-1111-1111-111111111111` | Welcome |
-| user-99 | 2026-09-30 20:07:00 | `33333333-3333-3333-3333-333333333333` | Hello |
+(1 rows)
 
-With `user_id = 'user-42'`, the result is:
+Warnings :
+Read 1 live rows and 1999 tombstone cells for query SELECT * FROM shop.to_pack WHERE warehouse = 1 LIMIT 1 ALLOW FILTERING; token -4069959284402364209 (see tombstone_warn_threshold)
+```
 
-| user_id | sent_at | message_id | body |
-|---|---|---|---|
-| user-42 | 2026-09-30 20:05:00 | `22222222-2222-2222-2222-222222222222` | Check the database notes |
-| user-42 | 2026-09-30 20:00:00 | `11111111-1111-1111-1111-111111111111` | Welcome |
+To show the one order that is left, Cassandra had to go past 1,999 tombstones. It warns from 1,000 on, and at 100,000 it gives up and returns an error. A list that is worked through from the front collects its dead exactly where the reading begins. That is why a queue is the classic thing *not* to build with Cassandra. Rows that expire by themselves, with `USING TTL`, become tombstones in the same way.
 
-Cassandra can route directly to the replicas that own that user's partition.
+Why not remove them at the next compaction? They are kept for ten days, `gc_grace_seconds`, and the reason lies in the other servers. Suppose that three of them hold the row and one is switched off while it is deleted. If the other two forgot the matter completely, the third would come back, find that it has a row which the others are missing, and helpfully pass it on. The deleted order would be alive again. The tombstone prevents this, and it can only be thrown away when it has certainly reached everybody. What makes sure of that is the [repair](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/repair.html), a comparison of all copies that the operator has to run, for every table, more often than every ten days. On our single server there is nobody to wait for, and we can set the time to zero:
 
-A query such as:
+<!-- run: cassandra varies: /size: \S+ \S+/ -->
+```console
+$ nodetool flush shop to_pack; nodetool compact shop to_pack
+$ sstablepartitions --min-size 1 $CASSANDRA_DATA/shop/to_pack-*/*-Data.db | grep -oE 'size: .*tombstones: [0-9]+'
+size: 26.415 KiB, rows: 2000, cells: 1, tombstones: 1999
+$ cqlsh -k shop -e "ALTER TABLE to_pack WITH gc_grace_seconds = 0"; sleep 2; nodetool compact shop to_pack
+$ sstablepartitions --min-size 1 $CASSANDRA_DATA/shop/to_pack-*/*-Data.db | grep -oE 'size: .*tombstones: [0-9]+'
+size: 34 B, rows: 1, cells: 1, tombstones: 0
+```
+
+## When it has to look after all
+
+One copy of *SQL Practice* is left, and Alice and Bob both want it. Now "the last one wins" is not good enough. An `IF` makes the write a **lightweight transaction**:
+
+<!-- run: cassandra -->
+```sql
+UPDATE products SET stock = 0 WHERE product_id = 20 IF stock = 1;
+UPDATE products SET stock = 0 WHERE product_id = 20 IF stock = 1;
+INSERT INTO products (product_id, title) VALUES (20, 'Another book') IF NOT EXISTS;
+```
+```text
+ [applied]
+-----------
+      True
+
+ [applied] | stock
+-----------+-------
+     False |     0
+
+ [applied] | product_id | price_cents | stock | title
+-----------+------------+-------------+-------+--------------
+     False |         20 |        2800 |     0 | SQL Practice
+```
+
+The first is Alice's, and it was applied. Bob gets `False` together with the value that was in his way. For this the servers with this partition have to agree among themselves, with the Paxos protocol. That takes several rounds of messages instead of one, so use it where it is needed: to take the last copy, or to claim a user name. A condition covers a single partition. "Take one book from the stock and one from the voucher" is not possible if they are in two. And do not mix it with ordinary writes to the same column, which go past the agreement and win or lose by the clock.
+
+## Many equal servers
+
+So far one server has done all this. Cassandra is made for many, and none of them is special. A client can talk to any one, which then acts as the coordinator. It calculates the token of the partition key, a hash that points to a place on a [ring](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/05_consistent_hashing.md), and passes the request to the servers that are responsible for this place. How many there are is the **replication factor**, a property of the keyspace. How many of them have to answer is up to each request, its **consistency level**. We have only one server, and we can see what happens if we ask for more:
 
 ```sql
-SELECT *
-FROM messages_by_user
-WHERE body LIKE '%database%';
+CREATE KEYSPACE careful WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3};
+CREATE TABLE careful.notes (id int PRIMARY KEY, note text);
+CONSISTENCY ONE
+INSERT INTO careful.notes (id, note) VALUES (1, 'one answer is enough');
+CONSISTENCY QUORUM
+INSERT INTO careful.notes (id, note) VALUES (2, 'two of three must answer');
+CONSISTENCY ONE
 ```
-
-Using the same three input rows, this is an anti-pattern rather than a runnable result example: Cassandra normally rejects the query because it has no partition-key restriction and `body` has no supporting index. It returns no result table unless the schema and query are redesigned.
-
-does not match the table's access pattern.
-
-In Cassandra, the normal solution is not "let the database scan everything." It is often:
-
-- create another table for another query,
-- use a secondary/indexing feature if appropriate,
-- send search workloads to a search system,
-- send global analytics to Spark/ClickHouse/a warehouse.
-
-## Denormalization
-
-Relational design often avoids duplicated data.
-
-Cassandra frequently duplicates data intentionally so each query can read one well-designed table.
-
-For example:
-
 ```text
-messages_by_user
-messages_by_conversation
-recent_messages_by_team
+Warnings :
+Your replication factor 3 for keyspace careful is higher than the number of nodes 1
+
+Consistency level set to ONE.
+Consistency level set to QUORUM.
+NoHostAvailable: ('Unable to complete the operation against any hosts', {<Host: 127.0.0.1:9042 datacenter1>: Unavailable('Error from server: code=1000 [Unavailable exception] message="Cannot achieve consistency level QUORUM" info={\'consistency\': \'QUORUM\', \'required_replicas\': 2, \'alive_replicas\': 1}')})
+Consistency level set to ONE.
 ```
 
-One logical message can be written to several tables.
+There should be three copies, and one server is alive. With `ONE` the write is accepted. `QUORUM` wants $\lfloor3/2\rfloor+1=2$ answers, and the coordinator knows in advance that it will not get them, so it refuses. With three servers, both `QUORUM` for writing and `QUORUM` for reading would survive the loss of one, and each read would meet at least one server that has the newest write, as $2+2>3$. Why this works and what it does not promise is told in the [note on CAP and quorums](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/06_cap_theorem.md).
 
-This moves complexity from reads to writes.
+A write at `ONE` still goes to all three. The coordinator only does not wait for the others. If one of them is away for a short time, it keeps a note for it, a **hint**, for up to three hours. If it is away for longer, only the repair brings it up to date.
 
-```text
-relational:
-write once -> join at read time
+For real use the documentation recommends [`NetworkTopologyStrategy`](https://cassandra.apache.org/doc/5.0/cassandra/architecture/dynamo.html) instead of the `SimpleStrategy` above. It sets the number of copies for each data center, for example three in Frankfurt and three in Virginia. The level `LOCAL_QUORUM` then waits only for two of the three nearby, so that no request has to cross the ocean, and the other side follows a little later. These parts cannot be shown with one server and were not run here.
 
-Cassandra:
-write multiple query-shaped copies -> simple keyed reads
+## A copy that costs nothing
+
+Files that never change have a pleasant side. To keep the state of this moment, it is enough to keep the files, and a second name for each of them will do:
+
+<!-- run: cassandra varies: /^\d{4,}/ -->
+```console
+$ nodetool snapshot -t before_sale shop > /dev/null
+$ cd $CASSANDRA_DATA/shop/products-*/; stat -c '%i  %h names  %n' *-Data.db snapshots/before_sale/*-Data.db
+1310761  2 names  nb-5-big-Data.db
+1316739  2 names  nb-6-big-Data.db
+1310761  2 names  snapshots/before_sale/nb-5-big-Data.db
+1316739  2 names  snapshots/before_sale/nb-6-big-Data.db
 ```
 
-## Local setup
+The number in front is the same, so it is the same file. The snapshot is taken in an instant and needs no space until compaction would have deleted the originals. But it lies on the same disk, so it becomes a [backup](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/01_backup_and_recovery_strategies.md) only when it has been copied away, from every server and together with the table definitions. Three copies on three servers are no substitute. A mistaken `DELETE` reaches all three.
 
-The repository includes:
+## Who should use it?
 
-[`scripts/cassandra/docker-compose.yml`](https://github.com/djeada/Databases-Notes/blob/main/scripts/cassandra/docker-compose.yml)
+Cassandra is right when more is written than one machine can take, when the service has to go on although a machine or a data center is gone, and when the questions are known beforehand. It asks for people who watch over it. They look at the compactions that are waiting (`nodetool compactionstats`), at the tombstones and partition sizes (`nodetool tablestats`), at the free half of the disk and at the calendar of the repairs. Amazon's DynamoDB has a similar model, with a [partition key and a sort key](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.CoreComponents.html), and takes this work off your hands in exchange for a bill per request and for being tied to one provider.
 
-Start the local node:
+It is wrong for data that hangs together. There are no joins, no foreign keys, and no transactions over arbitrary rows. A new question may need a new table with all the data in it. A shop with a million orders in three years should take PostgreSQL, and with a hundred million as well. "We have a lot of data" is not a reason yet. "One server cannot take the writes, and standing still is not allowed" is one.
 
-```bash
-cd scripts/cassandra
-docker compose up -d
-docker compose ps
-```
+## Questions
 
-Wait until Cassandra is ready:
+<details>
+<summary>1. A program stores the profile of a customer by writing all ten fields each time, though only the address has changed. Two employees edit the same customer, one the address, the other the telephone number. What happens?</summary>
 
-```bash
-docker logs -f cassandra-notes
-```
+The one who saves last wins for all ten fields, because all of them carry the newer time. The other's change is gone. If each had written only the changed column, both changes would have survived, since Cassandra decides for each cell separately. So here it is not only more economical but more correct to write only what has changed.
 
-Open CQL shell:
+</details>
 
-```bash
-docker exec -it cassandra-notes cqlsh
-```
+<details>
+<summary>2. In the experiment all rows were different. How large would the write amplification be if the sixteen flushes contained the same 5,000 rows again and again?</summary>
 
-Stop the demo:
+Smaller. The first compaction merges four files of 0.56 MB, and only the newest version of each row survives, so 0.56 MB are written instead of 2.3. The result is again as small as a fresh file. Compaction is a burden for data that is only added, and a relief for data that is overwritten often.
 
-```bash
-docker compose down
-```
+</details>
 
-## Runnable CQL demo
+<details>
+<summary>3. A server was broken for two weeks and has been repaired. May it simply be switched on again?</summary>
 
-The repository also includes:
+No. The tombstones of the first days have been thrown away on the other servers after ten days, and this server still has the deleted rows. It would bring them back to life. Its data has to be deleted, and it has to join as a new server and fetch everything from the others.
 
-[`scripts/cassandra/demo.cql`](https://github.com/djeada/Databases-Notes/blob/main/scripts/cassandra/demo.cql)
+</details>
 
-Load it:
+<details>
+<summary>4. Why is <code>SELECT ... WHERE product_id = 78</code>, for a product that nobody has ever stored, cheap although Cassandra would have to look into every file?</summary>
 
-```bash
-docker exec -i cassandra-notes cqlsh < demo.cql
-```
+Because of the Bloom filters. For each file the answer in memory is "certainly not" with a probability of 99%. With 20 files, on average 0.2 are opened for nothing. For a product that exists and was changed in all 20 files the filters do not help, and all 20 are read.
 
-Then query:
-
-```bash
-docker exec -it cassandra-notes   cqlsh   -e "SELECT * FROM notes.events_by_user WHERE user_id = 'user-42';"
-```
-
-The demo starts with these event rows:
-
-| user_id | event_time | event_id | event_type | payload |
-|---|---|---|---|---|
-| user-42 | 2026-09-30 20:00:00 | `11111111-1111-1111-1111-111111111111` | login | `{"device":"web"}` |
-| user-42 | 2026-09-30 20:05:00 | `22222222-2222-2222-2222-222222222222` | view_product | `{"sku":"DB-101"}` |
-| user-99 | 2026-09-30 20:07:00 | `33333333-3333-3333-3333-333333333333` | login | `{"device":"mobile"}` |
-
-The command selects the `user-42` rows, newest first:
-
-| user_id | event_time | event_id | event_type | payload |
-|---|---|---|---|---|
-| user-42 | 2026-09-30 20:05:00 | `22222222-2222-2222-2222-222222222222` | view_product | `{"sku":"DB-101"}` |
-| user-42 | 2026-09-30 20:00:00 | `11111111-1111-1111-1111-111111111111` | login | `{"device":"web"}` |
-
-The demo uses replication factor 1 because it is a single-node learning environment.
-
-That is not a production topology.
-
-## Keyspaces
-
-A keyspace is the top-level namespace and replication configuration.
-
-Development example:
-
-```sql
-CREATE KEYSPACE notes
-WITH replication = {
-  'class': 'SimpleStrategy',
-  'replication_factor': 1
-};
-```
-
-For production, Cassandra's documentation recommends topology-aware replication rather than `SimpleStrategy`.
-
-A typical multi-datacenter shape is:
-
-```sql
-CREATE KEYSPACE app
-WITH replication = {
-  'class': 'NetworkTopologyStrategy',
-  'dc1': 3,
-  'dc2': 3
-};
-```
-
-This describes how many replicas should exist in each datacenter.
-
-## Token ring
-
-Cassandra hashes partition keys into tokens.
-
-```text
-                   token space
-
-              node A       node B
-                             /
-                            /
-                           /
-             ----- ring -----
-                  /         \
-                 /           \
-              node D       node C
-```
-
-Modern Cassandra commonly uses virtual nodes so each physical node owns many token ranges.
-
-When a node is added, ranges can be redistributed rather than manually assigning one huge contiguous section.
-
-## Replication factor
-
-Replication factor is the number of copies of a partition.
-
-For:
-
-```text
-RF = 3
-```
-
-a partition is stored on three replicas.
-
-```text
-partition P
-   │
-   ├── replica on node A
-   ├── replica on node C
-   └── replica on node F
-```
-
-Replication improves availability and durability.
-
-It also increases storage and network cost.
-
-## Consistency levels
-
-Cassandra supports tunable consistency per request.
-
-Common levels include:
-
-- `ONE`,
-- `LOCAL_ONE`,
-- `QUORUM`,
-- `LOCAL_QUORUM`,
-- `ALL`.
-
-Suppose:
-
-```text
-replication factor = 3
-```
-
-A quorum requires two replicas.
-
-```text
-write at QUORUM:
-replica A  ACK
-replica B  ACK
-replica C  slow
-
-client can succeed after A+B
-```
-
-Using quorum reads and writes creates overlapping replica sets, which provides stronger read-after-write behavior than using one replica for both.
-
-The right consistency level depends on latency, availability, topology, and business correctness.
-
-## Multi-datacenter consistency
-
-For globally distributed deployments, `LOCAL_QUORUM` is often important because it requires a majority only inside the local datacenter rather than waiting across long inter-region links.
-
-Conceptually:
-
-```text
-Europe application
-      │
-      ▼
-EU Cassandra DC
-  local quorum
-      │
-      └──── async replication ───► US Cassandra DC
-```
-
-This can give local-region latency while maintaining copies in multiple locations.
-
-The exact guarantees must be evaluated carefully for the application's read/write patterns.
-
-## Storage engine
-
-Cassandra uses an LSM-tree-style storage design.
-
-Writes roughly flow through:
-
-```text
-write
- │
- ├──► commit log
- │
- └──► memtable
-        │
-        ▼ flush
-      SSTable
-        │
-        ▼
-    compaction
-```
-
-### Commit log
-
-Sequential durable write record.
-
-### Memtable
-
-In-memory sorted structure.
-
-### SSTable
-
-Immutable on-disk sorted table.
-
-New writes do not update an old SSTable in place.
-
-Instead, newer values are written into newer structures and resolved during reads/compaction.
-
-## Compaction
-
-Over time, many SSTables accumulate.
-
-Compaction merges them:
-
-```text
-SSTable 1 ─┐
-SSTable 2 ─┼──► merged SSTable
-SSTable 3 ─┘
-```
-
-Compaction:
-
-- removes obsolete values,
-- consolidates files,
-- affects read amplification,
-- consumes CPU and disk I/O.
-
-Different workloads can benefit from different compaction strategies.
-
-Do not tune compaction without measuring actual data shape and read/write behavior.
-
-## Tombstones
-
-Cassandra does not immediately erase deleted data from every replica.
-
-A delete creates a tombstone.
-
-```text
-old value
-   │
-DELETE
-   ▼
-tombstone
-   │
-   ▼
-eventual compaction removes old data
-```
-
-Tombstones are required because an offline replica might otherwise later reintroduce deleted data.
-
-Too many tombstones can make reads expensive.
-
-Common causes:
-
-- heavy TTL use,
-- repeated deletes,
-- poorly bounded partitions,
-- modeling frequently changing data as append/delete patterns.
-
-## TTL
-
-Rows or columns can expire:
-
-```sql
-INSERT INTO notes.sessions (
-    session_id,
-    user_id,
-    payload
-)
-VALUES (
-    'abc',
-    'user-42',
-    '...'
-)
-USING TTL 3600;
-```
-
-Example starting state: there is no row for session `abc`. Immediately after the insert, the table contains:
-
-| session_id | user_id | payload | remaining TTL |
-|---|---|---|---:|
-| abc | user-42 | `...` | about 3600 seconds |
-
-TTL is useful for expiring:
-
-- sessions,
-- telemetry,
-- event retention,
-- temporary state.
-
-Expiration creates tombstone/compaction implications, so very high-volume TTL workloads require deliberate design.
-
-## Clustering columns
-
-Clustering columns define order inside a partition.
-
-```sql
-PRIMARY KEY ((device_id), event_time)
-```
-
-This makes queries such as:
-
-```sql
-SELECT *
-FROM readings_by_device
-WHERE device_id = ?
-  AND event_time >= ?
-  AND event_time < ?
-ORDER BY event_time DESC;
-```
-
-Example `readings_by_device` input rows:
-
-| device_id | event_time | reading |
-|---|---|---:|
-| sensor-7 | 2026-09-30 10:00:00 | 21.4 |
-| sensor-7 | 2026-09-30 09:00:00 | 20.8 |
-| sensor-8 | 2026-09-30 09:30:00 | 18.2 |
-
-For `device_id = 'sensor-7'` and a range covering both rows, the result is:
-
-| device_id | event_time | reading |
-|---|---|---:|
-| sensor-7 | 2026-09-30 10:00:00 | 21.4 |
-| sensor-7 | 2026-09-30 09:00:00 | 20.8 |
-
-natural and efficient.
-
-The table is designed for that exact query family.
-
-## Bucketed partitions
-
-An unbounded partition can become too large.
-
-Bad design:
-
-```text
-partition key = customer_id
-customer has 10 years of billions of events
-```
-
-Better:
-
-```text
-partition key = (customer_id, month)
-```
-
-Example:
-
-```sql
-PRIMARY KEY ((customer_id, bucket_month), event_time, event_id)
-```
-
-Now data is split:
-
-```text
-(customer 42, 2026-08)
-(customer 42, 2026-09)
-(customer 42, 2026-10)
-```
-
-Bucket size should follow expected partition size and query windows.
-
-## Lightweight transactions
-
-Cassandra supports compare-and-set style operations for single-partition coordination.
-
-Example:
-
-```sql
-UPDATE usernames
-SET user_id = ?
-WHERE username = ?
-IF user_id = null;
-```
-
-Example input table (bind `username = 'alice'` and `user_id = 'user-42'`):
-
-| username | user_id |
-|---|---|
-| *(no rows)* |  |
-
-If the condition succeeds, the result is:
-
-| username | user_id |
-|---|---|
-| alice | user-42 |
-
-The conditional write reports `[applied] = true`; if another row already had that username, `[applied]` would be `false` and the table would stay unchanged.
-
-Lightweight transactions require consensus and are more expensive than normal Cassandra writes.
-
-Use them for specific correctness requirements, not every write.
-
-## Secondary indexing
-
-Cassandra offers secondary-index mechanisms, including Storage-Attached Indexing in modern versions.
-
-Indexes can be useful, but they do not turn Cassandra into a general relational/ad-hoc query system.
-
-Start from primary access patterns.
-
-Use indexes only after understanding:
-
-- selectivity,
-- data distribution,
-- query fan-out,
-- operational cost.
-
-## Joins
-
-Cassandra does not provide relational distributed joins.
-
-Instead of:
-
-```sql
-SELECT *
-FROM orders
-JOIN customers ...
-```
-
-For example, relational input tables might be:
-
-`orders`
-
-| order_id | customer_id | total |
-|---:|---:|---:|
-| 501 | 42 | 49.90 |
-
-`customers`
-
-| customer_id | name |
-|---:|---|
-| 42 | Alice |
-
-A relational join would return:
-
-| order_id | customer_id | total | name |
-|---:|---:|---:|---|
-| 501 | 42 | 49.90 | Alice |
-
-Cassandra does not execute this join; the result illustrates the row the query-shaped table should store.
-
-model the read directly:
-
-```text
-orders_by_customer
-┌─────────────────────────────────┐
-│ customer fields needed by query │
-│ order fields                    │
-└─────────────────────────────────┘
-```
-
-Duplicating a customer display name into a query table can be normal Cassandra modeling.
-
-## Repair
-
-Replicas can temporarily diverge.
-
-Cassandra uses mechanisms such as:
-
-- hinted handoff,
-- read repair behavior,
-- anti-entropy repair.
-
-Operational repair is important for replica convergence.
-
-A cluster that "looks healthy" but is never repaired can accumulate consistency risk depending on failures and workload.
-
-## Backups
-
-Snapshots capture SSTables at a point in time.
-
-Backups must include:
-
-- data,
-- schema,
-- recovery procedures,
-- off-cluster storage.
-
-Replication is not a backup.
-
-An accidental application delete can be replicated to every replica.
-
-## Monitoring
-
-Important Cassandra signals include:
-
-- read/write latency,
-- pending compactions,
-- dropped messages,
-- disk utilization,
-- heap/GC pressure,
-- tombstone warnings,
-- partition size,
-- repair status,
-- coordinator timeouts,
-- node availability.
-
-Cassandra operations require cluster awareness; adding more nodes is not a substitute for monitoring.
-
-## Cassandra versus DynamoDB
-
-Both are commonly used for key-oriented, horizontally scalable workloads, but they differ operationally.
-
-Cassandra:
-- self-managed or managed through various providers,
-- CQL data model,
-- tunable consistency,
-- explicit cluster operations.
-
-DynamoDB:
-- AWS-managed service,
-- capacity/billing/service limits controlled by AWS,
-- different API/index/transaction model.
-
-The choice often comes down to cloud strategy, operational ownership, API requirements, and existing expertise.
-
-## Cassandra versus PostgreSQL
-
-Choose PostgreSQL when:
-
-- joins matter,
-- transactions span many related rows,
-- constraints are important,
-- query patterns evolve frequently,
-- one relational model serves the workload well.
-
-Choose Cassandra when:
-
-- data and request volume justify distribution,
-- query patterns are known in advance,
-- keyed/partitioned access dominates,
-- high write throughput and multi-node availability matter.
-
-Do not choose Cassandra merely because the dataset is "big."
-
-## Common mistakes
-
-### Modeling like a relational database
-
-Normalization and join-dependent schemas work against Cassandra's strengths.
-
-### Poor partition key
-
-A bad key creates hot nodes or huge partitions.
-
-### Unbounded partitions
-
-Partitions should have a planned upper size.
-
-### `ALLOW FILTERING` as a design strategy
-
-If a query needs filtering across large unrelated data ranges, the table model is probably wrong.
-
-### Using lightweight transactions everywhere
-
-Consensus has a cost.
-
-### Ignoring repair
-
-Replication systems require operational maintenance.
-
-### One-node production cluster
-
-The architecture assumes redundancy.
-
-## Practical design workflow
-
-For every feature:
-
-1. Write the exact query.
-2. Identify the partition key.
-3. Determine desired ordering inside the partition.
-4. Estimate partition size over time.
-5. Decide whether bucketing is required.
-6. Choose replication topology.
-7. Choose consistency levels.
-8. Estimate write amplification from denormalized tables.
-9. Define TTL/tombstone behavior.
-10. Test failure and recovery.
-
-## Related notes
-
-- [Redis](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/10_redis.md)
-- [Choosing a database](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/07_choosing_database.md)
-- [Distributed SQL](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/14_distributed_sql.md)
-- [Partitioning](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/02_partitioning.md)
-- [Eventual consistency](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/07_eventual_consistency.md)
+</details>

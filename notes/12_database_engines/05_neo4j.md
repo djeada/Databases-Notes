@@ -1,376 +1,362 @@
 # Neo4j
 
-Neo4j is a leading open-source graph database management system that specializes in handling data with complex and interconnected relationships. Unlike traditional relational databases that use tables and rows, Neo4j stores data in nodes and relationships, allowing for more natural and efficient modeling of real-world scenarios. Its property graph model enables you to represent entities and their relationships richly, making it ideal for applications that require deep data connections and sophisticated querying capabilities.
+Which books are in Alice's orders? PostgreSQL answers by searching: it looks for customer 1 in one index, and then for each order number it finds in another, which has 1.8 million entries. Each search is quick, a few steps from the root of a tree to a leaf. But why search at all? An order never changes its books. The place where they are stored could be written down in the order itself, and then one would only have to go there.
 
-## Features
+This is the idea behind Neo4j, the best-known graph database. Data is stored as **nodes** and as **relationships** between them, and every node leads directly to its relationships. This note looks at what that saves and what it costs, with the Community Edition 2026.11 and the million orders of the large example shop. How to turn a shop into nodes and relationships, and for which questions this is worth it, is told in [graph modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/08_graph_modeling.md).
 
-Neo4j is equipped with a range of features designed to simplify the management and querying of graph data, ensuring high performance, flexibility, and scalability.
+## Every node knows its neighbors
 
-### Nodes and Relationships in Neo4j
+The language of Neo4j is called Cypher. A pattern in it looks like what it means: a customer in parentheses, an arrow, an order, an arrow, a book. If you put `PROFILE` in front, you get the plan along with the answer:
 
-At the heart of **Neo4j**, the graph database, are **nodes** and **relationships**:
-
-- Nodes serve as the fundamental units in a graph database, representing objects like users, products, or locations.
-- Relationships define the connections between nodes, illustrating interactions such as "WORKS_FOR," "OWNS," or "VISITED."
-- Properties store metadata within nodes and relationships, including attributes like age, price, or timestamps.
-- Labels categorize nodes into types, making it easier to query and manage entities like "CUSTOMER," "ORDER," or "CITY."
-- Directed edges in relationships indicate a one-way connection, such as "SENT_MESSAGE," while undirected edges represent bidirectional associations like "MARRIED_TO."
-
-#### Simple Graph Structure
-
-Here’s an example of a simple graph structure:
-
+<!-- run: neo4j big -->
+```sql
+PROFILE MATCH (:Customer {customer_id: 1})-[:PLACED]->()-[:CONTAINS]->(book)
+RETURN count(book.title) AS books;
 ```
-          +---------+
-          |  Alice  |
-          +---------+
-            |
-  [:KNOWS]  |
-            v
-          +---------+
-          |   Bob   |
-          +---------+
-            |
-  [:LIKES]  |
-            v
-          +---------+
-          | Charlie |
-          +---------+
+```text
++-------+
+| books |
++-------+
+| 13    |
++-------+
+
++----------------------+----+--------------------------------------------------------------------+----------------+------+---------+
+| Operator             | Id | Details                                                            | Estimated Rows | Rows | DB Hits |
++----------------------+----+--------------------------------------------------------------------+----------------+------+---------+
+| +ProduceResults      |  0 | books                                                              |              1 |    1 |       0 |
+| +EagerAggregation    |  1 | count(book.title) AS books                                         |              1 |    1 |      13 |
+| +Expand(All)         |  2 | (anon_2)-[:CONTAINS]->(book)                                       |             35 |   13 |      20 |
+| +Expand(All)         |  3 | (anon_0)-[:PLACED]->(anon_2)                                       |             20 |    7 |       8 |
+| +NodeUniqueIndexSeek |  4 | UNIQUE anon_0:Customer(customer_id) WHERE customer_id = $autoint_0 |              1 |    1 |       2 |
++----------------------+----+--------------------------------------------------------------------+----------------+------+---------+
+
+Total database accesses: 43
+
+1 row
 ```
 
-- Nodes are displayed as labeled boxes containing names, such as `(Alice)`, `(Bob)`, and `(Charlie)`, representing distinct entities in the graph.
-- Relationships are depicted using arrows with descriptive labels like `[:KNOWS]` and `[:LIKES]`, clarifying the nature of the connection between nodes.
-- Directed edges define the flow of relationships, ensuring clarity in cases where one node acts upon another, such as Alice knowing Bob but not necessarily vice versa.
-- Multiple relationships can exist between nodes, meaning Alice could theoretically both `[:KNOWS]` and `[:WORKS_WITH]` Bob without conflict.
+(The columns for memory and the page cache are left out here.) Read it from the bottom up. The number of the customer is looked up in an index, because the start has to be found somehow. From then on nothing is searched. `Expand` goes from a node along its relationships. A **db hit** is one access to the storage, and the numbers can be predicted: one for each node that is left, and one for each relationship that is followed. One customer with 7 orders makes $1+7=8$. Seven orders with 13 lines make $7+13=20$. Then the titles of 13 books are read.
 
-#### Complex Relationship Example
+![In PostgreSQL the way from an order to its lines leads through three levels of an index to a page of the table. In Neo4j the order leads directly to its relationships and over them to the books](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/12_database_engines/05_neo4j_walk.svg)
 
-Let’s look at a more complex graph with multiple relationships:
+Nothing in this calculation depends on the size of the shop. If it had a hundred times as many customers, these steps would still cost 8, 20 and 13. This is called **index-free adjacency**. Here is the same question in PostgreSQL, with an index on the customer of an order:
 
+<!-- run: postgres big varies: /(hit|read)=\d+/ -->
+```sql
+CREATE INDEX ON orders (customer_id);
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(title) FROM orders JOIN order_items USING (order_id) JOIN products USING (product_id)
+WHERE customer_id = 1;
 ```
-          +---------+
-          |  Alice  |
-          +---------+
-           /    \
-  [:WORKS_WITH]  [:MANAGES]
-         /          \
-    +---------+    +---------+
-    |   Bob   |    |  TeamX  |
-    +---------+    +---------+
-```
-
-- Nodes represent distinct entities, with Alice, Bob, and TeamX serving as individual units in the graph.
-- Relationships define interactions, with Alice being connected to Bob through `[:WORKS_WITH]` and to TeamX through `[:MANAGES]`.
-- Directed edges indicate the direction of association, showing that Alice is the one managing TeamX rather than the other way around.
-- Multiple relationships from a single node illustrate that entities can have different types of interactions, such as collaboration and authority.
-
-### Properties
-
-Both nodes and relationships can have properties in the form of key-value pairs. This means you can store detailed information directly within your graph elements. For example, a `Person` node might have properties like `name` and `age`, while a `KNOWS` relationship could have a `since` property indicating when two people became friends. This enriches your data model and allows for more precise and meaningful queries.
-
-### Indexing and Constraints
-
-To ensure efficient data retrieval and maintain data integrity, Neo4j supports indexing and constraints. **Indexing** speeds up query performance by allowing quick lookups of nodes and relationships based on their properties. **Constraints** enforce rules on your data, such as uniqueness constraints that prevent duplicate entries for specific properties, ensuring the consistency and reliability of your data.
-
-### Cypher Query Language
-
-Neo4j utilizes **Cypher**, a powerful and expressive declarative query language specifically designed for graph databases. Cypher's syntax is intuitive and visually resembles the structure of the graph itself, making it easier to write and understand complex queries. With Cypher, you can perform sophisticated graph traversals and data manipulations efficiently, enabling you to extract valuable insights from your data.
-
-### ACID Transactions
-
-Data consistency and reliability are critical in any database system. Neo4j provides full **ACID (Atomicity, Consistency, Isolation, Durability)** transaction support, ensuring that all database operations are processed reliably. This means that even in the event of system failures or concurrent data access, your data remains consistent and the integrity of the database is maintained.
-
-### High Availability
-
-For applications requiring continuous uptime and resilience, Neo4j offers support for clustering and replication. By deploying Neo4j in a clustered configuration, you can achieve fault tolerance and high availability. This ensures that your database can handle failovers gracefully, maintaining service continuity and data consistency across multiple nodes.
-
-## Neo4j Commands
-
-Interacting with Neo4j involves using the Cypher query language to create, read, update, and delete data within your graph database. Below are fundamental commands along with examples, outputs, and interpretations to help you get started.
-
-### Creating Nodes
-
-To create a node with a label and properties, you use the `CREATE` statement:
-
-Input graph has no `Person` nodes yet:
-
-| label | name | age |
-|---|---|---:|
-| *(no nodes)* |  |  |
-
-```cypher
-CREATE (n:Person {name: 'Alice', age: 30});
+```text
+CREATE INDEX
+                                           QUERY PLAN
+------------------------------------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   Buffers: shared hit=61 read=16
+   ->  Nested Loop (actual rows=13.00 loops=1)
+         Buffers: shared hit=61 read=16
+         ->  Nested Loop (actual rows=13.00 loops=1)
+               Buffers: shared hit=22 read=16
+               ->  Bitmap Heap Scan on orders (actual rows=7.00 loops=1)
+                     Recheck Cond: (customer_id = 1)
+                     Heap Blocks: exact=7
+                     Buffers: shared hit=1 read=9
+                     ->  Bitmap Index Scan on orders_customer_id_idx (actual rows=7.00 loops=1)
+                           Index Cond: (customer_id = 1)
+                           Index Searches: 1
+                           Buffers: shared read=3
+               ->  Index Scan using order_items_pkey on order_items (actual rows=1.86 loops=7)
+                     Index Cond: (order_id = orders.order_id)
+                     Index Searches: 7
+                     Buffers: shared hit=21 read=7
+         ->  Index Scan using products_pkey on products (actual rows=1.00 loops=13)
+               Index Cond: (product_id = order_items.product_id)
+               Index Searches: 13
+               Buffers: shared hit=39
+ Planning:
+   Buffers: shared hit=238 read=1
+(24 rows)
 ```
 
-The new node is:
+For each of the seven orders the index of `order_items` is searched from the root. That is 28 pages, four per order: three levels of the tree and the page with the lines. It is more work, and it grows, but how slowly! A tree whose nodes have some 300 entries needs three levels for up to $300^3=27$ million rows and four for 8 billion. A hundred times as many customers mean one more page per search. So for a few steps the difference is small, and only walks with very many steps make something of it. The note on modeling measures where that begins.
 
-| label | name | age |
-| --- | --- | ---: |
-| Person | Alice | 30 |
+## Finding the start
 
-*Example Output:*
+The walk is cheap, but it has to start somewhere, and there Neo4j needs an index as much as anyone. For the number of the customer there is one. For the name there is none yet:
 
+<!-- run: neo4j big -->
+```sql
+PROFILE MATCH (c:Customer) WHERE c.name = 'Alice' RETURN c.customer_id;
+CREATE INDEX customer_name FOR (c:Customer) ON (c.name);
+CALL db.awaitIndexes(60);
+PROFILE MATCH (c:Customer) WHERE c.name = 'Alice' RETURN c.customer_id;
 ```
-Added 1 nodes, created 1 labels, set 2 properties.
-```
+```text
++---------------+
+| c.customer_id |
++---------------+
+| 1             |
++---------------+
 
-- A new node labeled `Person` has been added to the database.
-- The node has two properties: `name` set to 'Alice' and `age` set to 30.
-- The output confirms the creation of one node, one label, and the setting of two properties.
++------------------+----+----------------------------------+----------------+-------+---------+
+| Operator         | Id | Details                          | Estimated Rows | Rows  | DB Hits |
++------------------+----+----------------------------------+----------------+-------+---------+
+| +ProduceResults  |  0 | `c.customer_id`                  |           2500 |     1 |       0 |
+| +Projection      |  1 | c.customer_id AS `c.customer_id` |           2500 |     1 |       1 |
+| +Filter          |  2 | c.name = $autostring_0           |           2500 |     1 |   50000 |
+| +NodeByLabelScan |  3 | c:Customer                       |          50000 | 50000 |   50001 |
++------------------+----+----------------------------------+----------------+-------+---------+
 
-### Creating Relationships
+Total database accesses: 100002
 
-To establish a relationship between two existing nodes, you first match them and then create the relationship:
+1 row
+0 rows
+Added 1 index
+0 rows
++---------------+
+| c.customer_id |
++---------------+
+| 1             |
++---------------+
 
-Input before adding Bob:
++-----------------+----+---------------------------------------------------------+----------------+------+---------+
+| Operator        | Id | Details                                                 | Estimated Rows | Rows | DB Hits |
++-----------------+----+---------------------------------------------------------+----------------+------+---------+
+| +ProduceResults |  0 | `c.customer_id`                                         |             20 |    1 |       0 |
+| +Projection     |  1 | c.customer_id AS `c.customer_id`                        |             20 |    1 |       1 |
+| +NodeIndexSeek  |  2 | RANGE INDEX c:Customer(name) WHERE name = $autostring_0 |             20 |    1 |       2 |
++-----------------+----+---------------------------------------------------------+----------------+------+---------+
 
-| label | name | age |
-|---|---|---:|
-| Person | Alice | 30 |
+Total database accesses: 3
 
-Add Bob so both matched nodes exist:
-
-```cypher
-CREATE (:Person {name: 'Bob', age: 31});
-```
-
-Resulting nodes:
-
-| label | name | age |
-|---|---|---:|
-| Person | Alice | 30 |
-| Person | Bob | 31 |
-
-The input nodes are:
-
-| name | age |
-| --- | ---: |
-| Alice | 30 |
-| Bob | 31 |
-
-```cypher
-MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Bob'})
-CREATE (a)-[:KNOWS]->(b);
-```
-
-The resulting relationship is:
-
-| from | relationship | to |
-| --- | --- | --- |
-| Alice | KNOWS | Bob |
-
-*Example Output:*
-
-```
-Created 1 relationships.
+1 row
 ```
 
-- The command matches two `Person` nodes where one has the name 'Alice' and the other 'Bob'.
-- A `KNOWS` relationship is created from 'Alice' to 'Bob'.
-- The output confirms the creation of one relationship.
+`NodeByLabelScan` fetches all 50,000 customers and `Filter` reads the name of each, 100,002 accesses in total. With the index there are 3. The word to look for in a plan is therefore `Scan`, and at the start of a walk there should be a `Seek`.
 
-### Querying Data
+There is an even more expensive way, and it is a matter of eight letters. Whoever forgets the label asks for any node at all with this number, whether customer, book or order:
 
-To retrieve nodes or relationships from the database, you use the `MATCH` and `RETURN` clauses:
+```sql
+PROFILE MATCH (c {customer_id: 1}) RETURN c.name;
+```
+```text
++---------+
+| c.name  |
++---------+
+| "Alice" |
++---------+
 
-```cypher
-MATCH (n:Person)
-WHERE n.name = 'Alice'
-RETURN n;
++-----------------+----+----------------------------+----------------+---------+---------+
+| Operator        | Id | Details                    | Estimated Rows | Rows    | DB Hits |
++-----------------+----+----------------------------+----------------+---------+---------+
+| +ProduceResults |  0 | `c.name`                   |          52525 |       1 |       0 |
+| +Projection     |  1 | c.name AS `c.name`         |          52525 |       1 |       1 |
+| +Filter         |  2 | c.customer_id = $autoint_0 |          52525 |       1 | 1050500 |
+| +AllNodesScan   |  3 | c                          |        1050500 | 1050500 | 1050501 |
++-----------------+----+----------------------------+----------------+---------+---------+
+
+Total database accesses: 2101002
+
+1 row
 ```
 
-Input graph: Alice (age 30) and Bob (age 31) are connected by `Alice-[:KNOWS]->Bob`.
+Now two million accesses are needed, although an index on `customer_id` exists. It belongs to the label `Customer`, and without the label Neo4j may not use it.
 
-Result:
+The plan also shows the estimated rows next to the real ones. With them the planner decides where to begin and in which direction to go. For the bestseller it is quite wrong:
 
-| name | age |
-| --- | ---: |
-| Alice | 30 |
+```sql
+PROFILE MATCH (:Product {product_id: 1090})<-[:CONTAINS]-(o) RETURN count(o);
+PROFILE MATCH (:Order {order_id: 769903})-[c:CONTAINS]->(:Product {product_id: 1090}) RETURN count(c);
+```
+```text
++----------+
+| count(o) |
++----------+
+| 110495   |
++----------+
 
-- The query searches for nodes labeled `Person` with the `name` property 'Alice'.
-- It returns the matched node along with its properties.
-- The output displays Alice's node showing her name and age.
++----------------------+----+-----------------------------------------------------------------+----------------+--------+---------+
+| Operator             | Id | Details                                                         | Estimated Rows | Rows   | DB Hits |
++----------------------+----+-----------------------------------------------------------------+----------------+--------+---------+
+| +ProduceResults      |  0 | `count(o)`                                                      |              1 |      1 |       0 |
+| +EagerAggregation    |  1 | count(o) AS `count(o)`                                          |              1 |      1 |       0 |
+| +Expand(All)         |  2 | (anon_0)<-[:CONTAINS]-(o)                                       |           3641 | 110495 |  110496 |
+| +NodeUniqueIndexSeek |  3 | UNIQUE anon_0:Product(product_id) WHERE product_id = $autoint_0 |              1 |      1 |       2 |
++----------------------+----+-----------------------------------------------------------------+----------------+--------+---------+
 
-### Updating Data
+Total database accesses: 110498
 
-To modify properties of existing nodes, you use the `SET` clause:
+1 row
++----------+
+| count(c) |
++----------+
+| 1        |
++----------+
 
-```cypher
-MATCH (n:Person)
-WHERE n.name = 'Alice'
-SET n.age = 31;
++----------------------+----+-----------------------------------------------------------+----------------+------+---------+
+| Operator             | Id | Details                                                   | Estimated Rows | Rows | DB Hits |
++----------------------+----+-----------------------------------------------------------+----------------+------+---------+
+| +ProduceResults      |  0 | `count(c)`                                                |              1 |    1 |       0 |
+| +EagerAggregation    |  1 | count(c) AS `count(c)`                                    |              1 |    1 |       0 |
+| +Filter              |  2 | anon_1.product_id = $autoint_1 AND anon_1:Product         |              0 |    1 |       5 |
+| +Expand(All)         |  3 | (anon_0)-[c:CONTAINS]->(anon_1)                           |              2 |    4 |       5 |
+| +NodeUniqueIndexSeek |  4 | UNIQUE anon_0:Order(order_id) WHERE order_id = $autoint_0 |              1 |    1 |       2 |
++----------------------+----+-----------------------------------------------------------+----------------+------+---------+
+
+Total database accesses: 12
+
+1 row
 ```
 
-Input:
+It expects 3,641 orders, the average of all books, and there are 110,495. An average is all it knows about the number of relationships. In the second query this did no harm. The planner had two possible starts, compared the averages, and went from the order to its four books, 12 accesses instead of 110,000. Check this in your own plans when a node with very many relationships is involved.
 
-| name | age |
-| --- | ---: |
-| Alice | 30 |
+![Database accesses for five small questions on a logarithmic scale: 3 for a name with an index, 12 from an order to the bestseller, 100,002 for a name without an index, 110,498 from the bestseller to its orders, and 2.1 million without a label](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/12_database_engines/05_neo4j_hits.svg)
 
-Result:
+## MERGE means the whole pattern
 
-| name | age |
-| --- | ---: |
-| Alice | 31 |
+`CREATE` always creates. `MERGE` creates only what is not there yet, which is what you want when data arrives twice. But the unit it looks at is the whole pattern. An author is already in the graph, and now her book is added:
 
-Mutation summary: `Properties set: 1.`
+```sql
+CREATE (:Author {name: 'Ada'});
+MERGE (:Author {name: 'Ada'})-[:WROTE]->(:Book {title: 'Notes'});
+MATCH (a:Author) RETURN a.name, COUNT { (a)-[:WROTE]->() } AS books;
+```
+```text
+0 rows
+Created 1 node, set 1 property, added 1 label
+0 rows
+Created 2 nodes, created 1 relationship, set 2 properties, added 2 labels
++----------------+
+| a.name | books |
++----------------+
+| "Ada"  | 0     |
+| "Ada"  | 1     |
++----------------+
 
-- The command matches the `Person` node where `name` is 'Alice'.
-- The `age` property is updated from 30 to 31.
-- The output indicates that one property was updated.
-
-### Deleting Data
-
-To remove nodes and their relationships from the database, you use the `DETACH DELETE` command:
-
-```cypher
-MATCH (n:Person)
-WHERE n.name = 'Alice'
-DETACH DELETE n;
+2 rows
 ```
 
-Input graph:
+There are two Adas. An Ada *who has written these Notes* did not exist, so Neo4j created everything in the pattern, including a second author. The right way is one `MERGE` for each node and then one for the relationship between the two you have found. And a constraint makes sure of it. On the number of a customer there is one in our shop, and the same mistake gets an error there:
 
-| start node | relationship | end node |
-| --- | --- | --- |
-| Alice (age 31) | KNOWS | Bob (age 31) |
-
-Remaining node:
-
-| name | age |
-| --- | ---: |
-| Bob | 31 |
-
-Remaining relationships: none. Mutation summary: `Deleted 1 nodes, deleted 1 relationships.`
-
-- The command finds the `Person` node with `name` 'Alice'.
-- `DETACH DELETE` removes the node and any relationships connected to it.
-- The output confirms that one node and one relationship were deleted.
-
-## Administration and Management
-
-Managing a Neo4j database effectively requires understanding the tools and practices that ensure its optimal performance and reliability.
-
-### Neo4j Browser
-
-The Neo4j Browser is a web-based interface that allows you to interact with your database visually. You can execute Cypher queries, visualize the graph data, and explore the structure of your database intuitively. This tool is particularly helpful for beginners and for debugging complex queries, as it provides immediate visual feedback on the operations performed.
-
-### Command-Line Client
-
-For command-line enthusiasts, Neo4j offers tools like `cypher-shell` that enable you to execute Cypher queries directly from the terminal. This is useful for scripting, automation, and when working on servers without a graphical interface. The command-line client provides a straightforward way to manage your database and perform administrative tasks efficiently.
-
-### Performance Tuning
-
-Optimizing Neo4j's performance involves configuring settings related to memory management, cache sizes, and query optimization. Adjusting parameters like the page cache size can significantly impact how quickly the database can retrieve data from disk. Additionally, analyzing query execution plans helps identify and resolve performance bottlenecks, ensuring your database runs smoothly under load.
-
-### Backup and Recovery
-
-Data protection is crucial, and Neo4j provides tools like `neo4j-admin` for performing backups and restores. Regular backups safeguard your data against corruption or loss, allowing you to recover the database to a consistent state if necessary. Neo4j supports both full and incremental backups, giving you flexibility in how you manage your backup strategy.
-
-### Monitoring
-
-Monitoring the health and performance of your Neo4j database is vital. Neo4j exposes various metrics and logs that can be integrated with monitoring systems like Prometheus or Grafana. Keeping an eye on metrics such as transaction throughput, query latency, and resource utilization helps you proactively identify issues and maintain optimal performance.
-
-## Use Cases
-
-Neo4j's ability to efficiently manage and query interconnected data makes it ideal for a wide range of applications.
-
-### Social Networks
-
-In social networking platforms, relationships between users are central. Neo4j excels at modeling and querying social graphs, enabling features like friend recommendations, mutual connections, and community detection. Its efficient traversal of relationships allows for real-time insights into complex social structures.
-
-### Recommendation Engines
-
-Personalized recommendations enhance user engagement in e-commerce and content platforms. By analyzing user interactions and relationships between products or content items, Neo4j can generate relevant suggestions. Its graph model naturally represents these connections, making recommendation algorithms more effective.
-
-### Fraud Detection
-
-Identifying fraudulent activity often involves detecting unusual patterns and connections in data. Neo4j's graph capabilities enable organizations to uncover hidden relationships and anomalies that might indicate fraud. This is particularly valuable in industries like finance and cybersecurity, where quick detection is critical.
-
-### Knowledge Graphs and Ontologies
-
-For applications that require modeling complex domains, such as knowledge management or semantic web technologies, Neo4j provides the tools to create and query knowledge graphs. These graphs capture entities and their interrelations, allowing for sophisticated queries that can infer new information from existing data.
-
-## Neo4j Engine
-
-Understanding the underlying engine of Neo4j provides insights into how it handles data storage, retrieval, and processing.
-
-### Native Graph Storage
-
-Neo4j uses a native graph storage engine, meaning it stores data exactly as it appears in the graph model—nodes connected by relationships with properties. This differs from other databases that simulate graph structures over tabular or document-based storage. The native approach ensures efficient data retrieval and manipulation, as the database doesn't need to translate between different data models.
-
-### Index-Free Adjacency
-
-A key performance feature of Neo4j is index-free adjacency. Each node directly references its adjacent nodes through relationships, allowing the database to traverse connections without additional lookups or index scans. This results in faster query execution, especially for deep or complex traversals, making operations like finding the shortest path between nodes highly efficient.
-
-### ACID Compliance
-
-Neo4j supports full ACID transactions, ensuring that all operations are processed reliably. This means that even complex graph mutations maintain data integrity, and concurrent transactions are isolated from each other. In the event of a system failure, Neo4j's durability guarantees that committed transactions are preserved.
-
-### Data Model
-
-Neo4j's data model is based on the property graph, consisting of:
-
-- Nodes serve as the primary elements in a graph, representing real-world entities with labels such as `Person` or `Product`.
-- Relationships establish connections between nodes, defining associations like `KNOWS` between two people or `PURCHASED` between a customer and a product.
-- Properties store additional details as key-value pairs, allowing nodes to have attributes like `name: "Alice"` or `age: 30`.
-- Relationship properties provide context, such as a `PURCHASED` relationship including `date: "2024-01-30"` or `price: 50`.
-- Labels help categorize nodes, making queries more efficient by distinguishing between different entity types within the graph.
-- Directed edges ensure clarity in relationship meaning, showing whether an action flows from one node to another.
-
-This model allows for rich and flexible data representation, closely aligning with real-world scenarios.
-
-### Indexing
-
-To enhance query performance, Neo4j offers indexing capabilities:
-
-- **Native Indexes**: Optimized for quick property lookups on nodes and relationships.
-- **Full-Text Search Indexes**: Enable efficient searching of text within properties, supporting features like stemming and relevance scoring.
-
-Indexes can be defined on specific properties to speed up queries that filter or sort based on those attributes.
-
-### Cypher Query Language
-
-Cypher is designed specifically for querying graph data. Its syntax uses ASCII-art-like representations to depict patterns, making queries more readable and expressive.
-
-For example, to find all people that 'Alice' knows:
-
-Input node table:
-
-| name | label |
-|---|---|
-| Alice | Person |
-| Bob | Person |
-
-Input relationship table:
-
-| start node | relationship | end node |
-|---|---|---|
-| Alice | KNOWS | Bob |
-
-```cypher
-MATCH (a:Person {name: 'Alice'})-[:KNOWS]->(friend)
-RETURN friend.name;
+```sql
+MERGE (:Customer {customer_id: 1})-[:WISHES]->(:Product {product_id: 20});
+MERGE (c:Customer {customer_id: 1})
+MERGE (p:Product {product_id: 20})
+MERGE (c)-[:WISHES]->(p);
+```
+```text
+22N80: data exception - index entry conflict. Index entry conflict: Node(0) already exists with label `Customer` and property `customer_id` = 1.
+  22N79: data exception - property uniqueness constraint violated. Property uniqueness constraint violated: Node(0) already exists with label `Customer` and property `customer_id` = 1.
+0 rows
+Created 1 relationship
 ```
 
-Result:
+`CREATE CONSTRAINT FOR (c:Customer) REQUIRE c.customer_id IS UNIQUE` also creates the index with which `MERGE` finds the node. And it protects in a case where care does not help: if two programs do the same `MERGE` at the same moment, then without a constraint [both may create the node](https://neo4j.com/docs/cypher-manual/current/clauses/merge/). So create the constraints before you load the first row.
 
-| friend.name |
-| --- |
-| Bob |
+## Who gets the last copy?
 
-This query matches patterns where 'Alice' has a `KNOWS` relationship to another node, returning the names of her friends.
+Neo4j has real transactions. What belongs together is committed together, and a crash leaves nothing half done. But the [isolation is read committed](https://neo4j.com/docs/operations-manual/current/database-internals/concurrent-data-access/), and reading does not lock anything. What this means for the stock of a book is tried out by [`graph_last_copies.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/12_database_engines/graph_last_copies.py). There are 100 copies, and eight clients keep trying to buy with this query, which looks harmless:
 
-### Advanced Storage Features
+```text
+MATCH (book:Product {product_id: 20}) WHERE book.stock > 0
+SET book.stock = book.stock - 1 RETURN book.stock
+```
 
-Neo4j includes advanced features that enhance its capabilities:
+<!-- run: neo4j big varies: number -->
+```console
+$ python -m graph_last_copies
+check, then sell   106 sold, stock -6
+lock, check, sell  100 sold, stock 0
+```
 
-- Graph algorithms enable analytical operations such as PageRank for ranking nodes, community detection for identifying clusters, and pathfinding for shortest route calculations.
-- Dynamic schema allows data models to evolve by adding or modifying nodes, relationships, and properties without predefined structures.
-- Sharding distributes graph data across multiple servers, ensuring scalability by partitioning large datasets into smaller, manageable segments.
-- Clustering enhances availability by replicating data across multiple nodes, reducing the risk of single points of failure.
-- Caching improves query performance by storing frequently accessed graph data in memory, reducing retrieval time.
-- Parallel processing optimizes complex graph queries by executing computations across multiple processing units simultaneously.
-- Indexing speeds up lookups by creating shortcuts for frequently searched properties, improving query efficiency.
-- ACID compliance ensures reliable transactions by maintaining atomicity, consistency, isolation, and durability in graph operations.
-- Graph visualization tools provide interactive ways to explore relationships, making large networks easier to interpret.
+More than 100 copies were sold, and the stock is below zero. The subtraction itself is safe, because for `SET book.stock = book.stock - 1` Neo4j locks the node before it reads. But the check `WHERE book.stock > 0` came earlier, without a lock. Several clients saw the last copy, and then they subtracted neatly one after the other. In PostgreSQL the same thought, `UPDATE ... WHERE stock > 0`, is [safe](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/04_double_booking_problem.md), as the condition is checked again after waiting.
+
+The second line of the output uses the way out that the manual recommends. First write something to the node, anything, for a write takes the lock. Then check, and then sell:
+
+```text
+MATCH (book:Product {product_id: 20}) SET book.locked = true REMOVE book.locked
+WITH book WHERE book.stock > 0
+SET book.stock = book.stock - 1 RETURN book.stock
+```
+
+It is a strange piece of code, so leave a comment next to it, or somebody will tidy it up.
+
+## Deleting a node that is in use
+
+A relationship always needs both of its ends. So a book that is in orders cannot simply be deleted:
+
+<!-- run: neo4j big -->
+```sql
+MATCH (p:Product {product_id: 20}) DELETE p;
+```
+```text
+G1001: dependent object error - edges still exist
+```
+
+This is the foreign key of the graph, and it is there without having been declared. `DETACH DELETE` removes the node *and* all its relationships, without asking. For *SQL Practice* that would be 9,287 order lines, with their quantities and prices. In an example with three nodes this is practical. In a shop it is nearly always the wrong command, and a property such as `discontinued: true` is the right one.
+
+## Memory and its limits
+
+Two areas of memory matter. The **page cache** holds the files of the database, and as long as the graph fits into it, a db hit does not touch the disk. The **heap** is the memory of the Java program, in which the queries run. Both should be set, `server.memory.pagecache.size` and `server.memory.heap.max_size`, since the defaults are guesses about your machine. For this note they are 512 MB and 1 GB, and the shop needs about 300 MB on disk.
+
+A query that collects too much, for example because it follows millions of paths and remembers each result, is stopped with "memory pool out of memory" when the limit for transactions is reached. Then the server lives on and only this query is lost. Do not begin by raising the limit. Look in the plan for the line where the rows explode, and put a `WITH DISTINCT` or a `LIMIT` before it.
+
+## What is free and what is not
+
+Neo4j comes in [two editions](https://neo4j.com/docs/operations-manual/current/introduction/), and many descriptions mix them up. The Community Edition is free software under the GPLv3, has the complete query language and transactions, and runs on one server. What it lacks, it says itself:
+
+```sql
+CREATE CONSTRAINT FOR (c:Customer) REQUIRE c.name IS NOT NULL;
+CREATE DATABASE test;
+CREATE ROLE clerk;
+```
+```text
+51N27: system configuration or operation exception - not supported in this edition. Property existence constraint is not supported in community edition.
+  50N11: general processing exception - constraint creation failed. Unable to create 'Constraint( type='NODE PROPERTY EXISTENCE', schema=(:Customer {name}), graphTypeDependence='INDEPENDENT' )'.
+51N27: system configuration or operation exception - not supported in this edition. 'CREATE DATABASE' is not supported in community edition.
+51N27: system configuration or operation exception - not supported in this edition. 'CREATE ROLE' is not supported in community edition.
+```
+
+There is one database for your data, uniqueness is the only constraint, and every user may do everything. A cluster that goes on when a server fails is also reserved for the Enterprise Edition. The same applies to a backup of the running server. In the Community Edition there is the dump, and it has a condition:
+
+```console
+$ neo4j-admin database dump neo4j --to-path=. 2>&1 | grep -o 'Failed to dump.*'
+Failed to dump database 'neo4j': The database is in use. Stop database 'neo4j' and try again.
+```
+
+One has to stop the server for it, so the shop is closed during the backup, and what was written since then is lost in an accident. If the graph is a copy of data that lives in PostgreSQL, neither is bad, because it can be built anew. The importer that filled the graph for this note, `neo4j-admin database import`, takes CSV files and needs less than a minute for a million orders. If the graph is the only place where the data lives, you have to count the Enterprise Edition or the hosted Aura among the costs from the beginning.
+
+## Who should use it?
+
+Use Neo4j if your questions are walks, long ones or ones of unknown length, and if you want to be able to write down new ones quickly. Then Cypher is a pleasure, and the storage fits the question. For a list of open orders, a monthly report or the stock of a book it can do nothing that a relational database cannot do as well, and the example with the last copy shows that some of it asks for more care. The [comparison with PostgreSQL](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/08_graph_modeling.md#who-gets-further) has the numbers.
+
+## Questions
+
+<details>
+<summary>1. A customer has 40 orders with 3 books each. How many db hits does the query at the beginning of this note need for him?</summary>
+
+2 for finding him in the index. Then $1+40=41$ for the way to the orders, $40+120=160$ for the way to the books, and 120 for the titles. That makes 323. Try this with a customer of your choice. If the plan shows many more, something other than an `Expand` is at work.
+
+</details>
+
+<details>
+<summary>2. A query begins with <code>MATCH (c:Customer), (p:Product)</code>, and the relationship between them comes only in the <code>WHERE</code>. What is the danger?</summary>
+
+Two patterns without a connection give every combination, 50,000 customers times 500 books, 25 million rows. The plan shows it as `CartesianProduct`. If both sides are found by a unique number it is one row and harmless, and with a forgotten condition it is a catastrophe. Write the relationship into the pattern whenever there is one.
+
+</details>
+
+<details>
+<summary>3. The two Adas have been in the graph for a year, and both have books now. What has to be done?</summary>
+
+Choose one, connect the books of the other with her, delete the relationships of the other and then the node, all in one transaction. After that create the constraint. It cannot be created before, because it would find the duplicate and refuse. That refusal is also a good way to find out whether there are more of them.
+
+</details>
+
+<details>
+<summary>4. Why does the check in <code>graph_last_copies.py</code> fail only a few times and not three hundred times?</summary>
+
+It goes wrong only in the moment when the stock passes from 1 to 0. A client that reads after that sees 0 and stops. Only those who had read before the last commit and were still waiting for the lock can slip through, so at most seven of the eight. A test with one client never finds such a mistake, and in production it appears on the day of the big sale.
+
+</details>

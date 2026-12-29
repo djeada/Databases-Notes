@@ -1,767 +1,359 @@
 # ORM Tools and Their Trade-offs
 
-ORMs solve similar problems, but they expose very different programming models. Some are tightly integrated with a web framework, some implement a language ecosystem standard, and some deliberately stay close to SQL.
+A new edition of *SQL Practice* has arrived, and somebody in the office of the bookshop changes the title of book 20. While the form is open, Bob buys a copy. The office presses "save". Afterwards the shop has one copy more on its list than on its shelf.
 
-The right question is not "Which ORM is fastest?" in the abstract. A more useful question is:
+The program of the office uses an object-relational mapper. It reads the book, sets the title and saves, three lines that look the same in every such library. Whether Bob's purchase survives depends on which library it is. We begin with this experiment, because it shows better than any list of features where the tools really differ. What a mapper is and what a session does is explained in the [introduction](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/01_introduction_to_orm.md).
 
-> Which tool fits the application's language, database, query complexity, migration workflow, and team's ability to inspect the SQL it generates?
+## Three lines in three libraries
 
-## Common ORM families
+The first is the mapper of Django, a framework for web sites in Python. The small module [`django_shop.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/14_orm/django_shop.py) describes the table and prints every statement, indented by four spaces. Everything runs on the [big shop](https://github.com/djeada/Databases-Notes/blob/main/examples/big_shop.py) with 500 books and a million orders, whose statistics have been [set back](https://github.com/djeada/Databases-Notes/blob/main/examples/14_orm/02_popular_orm_tools.postgres.sql) to PostgreSQL's defaults.
 
-| Tool | Ecosystem | Main style | Common reason to choose it |
-| --- | --- | --- | --- |
-| SQLAlchemy ORM | Python | Data Mapper / explicit session | flexible SQL + ORM combination |
-| Django ORM | Python / Django | Active Record-like models + QuerySets | integrated Django development |
-| Hibernate ORM | Java / JVM | Data Mapper; Jakarta Persistence implementation | mature Java enterprise ecosystem |
-| Entity Framework Core | .NET | Data Mapper + LINQ | idiomatic .NET queries and migrations |
-| Active Record | Ruby on Rails | Active Record | tight Rails integration and convention |
-| Prisma | TypeScript / Node.js | schema-driven generated client | typed client and strong developer tooling |
-| TypeORM | TypeScript / Node.js | entity/decorator based | class-based ORM familiar to Java/.NET users |
-| Sequelize | JavaScript / Node.js | model-based ORM | established Node.js model/query API |
+<!-- run: postgres big -->
+```python
+import os, psycopg
 
-This is a comparison of programming models, not a performance ranking. Database support and feature coverage depend on the current provider and version.
+db = psycopg.connect(os.environ["DATABASE_URL"], autocommit=True)
 
-## The same conceptual query
+def bob_buys():
+    db.execute("UPDATE products SET stock = stock - 1 WHERE product_id = 20")
 
-Imagine the database contains users and posts, and the application needs active users ordered by name.
+def look():
+    print(db.execute("SELECT title, stock FROM products WHERE product_id = 20").fetchone())
 
-Input (`users`):
+def start_again():
+    db.execute("UPDATE products SET title = 'SQL Practice', stock = 359 WHERE product_id = 20")
 
-| id | name | active |
-|---:|---|---|
-| 1 | Alice | true |
-| 2 | Bob | false |
-| 3 | Carol | true |
+from django_shop import Product
 
-Conceptually the SQL is:
-
-```sql
-SELECT id, name
-FROM users
-WHERE active = TRUE
-ORDER BY name;
+book = Product.objects.get(product_id=20)
+bob_buys()
+book.title = "SQL Practice, Second Edition"
+book.save()
+look()
+```
+```text
+    SELECT "products"."product_id", "products"."title", "products"."price_cents",
+      "products"."stock" FROM "products" WHERE "products"."product_id" = 20 LIMIT 21
+    UPDATE "products" SET "title" = 'SQL Practice, Second Edition', "price_cents" = 2500,
+      "stock" = 359 WHERE "products"."product_id" = 20
+('SQL Practice, Second Edition', 359)
 ```
 
-Different ORMs express the same intention differently.
-
-### SQLAlchemy
+There were 359 copies, Bob has bought one, and there are 359 again. `save` writes *all* columns with the values that the object holds, and the stock in the object was read before Bob came. Nobody in the office has touched the stock, and still they have overwritten it. The second library is Peewee, a small mapper for Python:
 
 ```python
-users = session.scalars(
-    select(User)
-    .where(User.active.is_(True))
-    .order_by(User.name)
-).all()
+start_again()
+from peewee_shop import Product
+
+book = Product.get_by_id(20)
+bob_buys()
+book.title = "SQL Practice, Second Edition"
+book.save()
+look()
+```
+```text
+    SELECT "t1"."product_id", "t1"."title", "t1"."price_cents", "t1"."stock" FROM "products" AS
+      "t1" WHERE ("t1"."product_id" = 20) LIMIT 1
+    UPDATE "products" SET "title" = 'SQL Practice, Second Edition', "price_cents" = 2500,
+      "stock" = 359 WHERE ("products"."product_id" = 20)
+('SQL Practice, Second Edition', 359)
 ```
 
-### Django ORM
+The same accident. The third is SQLAlchemy, with the classes of the introduction:
 
 ```python
-users = User.objects.filter(active=True).order_by("name")
+start_again()
+from shop import Product
+from sqlalchemy.orm import Session
+from watch import engine
+
+with Session(engine) as session:
+    book = session.get(Product, 20)
+    bob_buys()
+    book.title = "SQL Practice, Second Edition"
+    session.commit()
+look()
+```
+```text
+    BEGIN
+    SELECT products.product_id, products.title, products.price_cents, products.stock
+    FROM products
+    WHERE products.product_id = 20
+    UPDATE products SET title='SQL Practice, Second Edition' WHERE products.product_id = 20
+    COMMIT
+('SQL Practice, Second Edition', 358)
 ```
 
-### Entity Framework Core
+This `UPDATE` names only the title, and the stock is right.
 
+![The row of book 20 at three moments. The office reads it with 359 copies, Bob's purchase makes it 358. Below on the left all columns are written back and the stock is 359 again, on the right only the title is written and the stock stays at 358](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/14_orm/02_popular_orm_tools_columns.svg)
+
+This does not make Django a bad tool. It lets you say what you mean, and then it does the right thing:
+
+```python
+start_again()
+from django.db.models import F
+from django_shop import Product
+
+book = Product.objects.get(product_id=20)
+bob_buys()
+book.title = "SQL Practice, Second Edition"
+book.save(update_fields=["title"])
+Product.objects.filter(product_id=20).update(stock=F("stock") - 1)     # Carol buys a copy too
+look()
+```
+```text
+    SELECT "products"."product_id", "products"."title", "products"."price_cents",
+      "products"."stock" FROM "products" WHERE "products"."product_id" = 20 LIMIT 21
+    UPDATE "products" SET "title" = 'SQL Practice, Second Edition' WHERE "products"."product_id"
+      = 20
+    UPDATE "products" SET "stock" = ("products"."stock" - 1) WHERE "products"."product_id" = 20
+('SQL Practice, Second Edition', 357)
+```
+
+`update_fields` limits the columns, and `F("stock") - 1` lets the database calculate instead of the program. But one has to know that this is needed. And writing only the changed columns is no complete protection either. If two people change the *same* column, or two columns that belong together, the last one still wins. For that there are version numbers and locks, which are the subject of the note on the [unit of work](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/05_transactions_concurrency_and_unit_of_work.md).
+
+## Who remembers what has changed?
+
+Behind the difference stand two designs, which Martin Fowler described and named in 2002. In an [**active record**](https://martinfowler.com/eaaCatalog/activeRecord.html) the object itself knows how to load and save its row. Django, Peewee and Rails are built this way. There is no session and nothing to set up, `book.save()` is all. In a [**data mapper**](https://martinfowler.com/eaaCatalog/dataMapper.html) the object knows nothing about the database, and a third party moves data between the two. In SQLAlchemy and Hibernate it is the session, in Entity Framework Core the `DbContext`.
+
+The third party can remember things that no single object can. One consequence is visible at once:
+
+```python
+print("Django:    ", Product.objects.get(product_id=20) is Product.objects.get(product_id=20))
+from shop import Product
+with Session(engine) as session:
+    print("SQLAlchemy:", session.get(Product, 20) is session.get(Product, 20))
+```
+```text
+    SELECT "products"."product_id", "products"."title", "products"."price_cents",
+      "products"."stock" FROM "products" WHERE "products"."product_id" = 20 LIMIT 21
+    SELECT "products"."product_id", "products"."title", "products"."price_cents",
+      "products"."stock" FROM "products" WHERE "products"."product_id" = 20 LIMIT 21
+Django:     False
+    BEGIN
+    SELECT products.product_id, products.title, products.price_cents, products.stock
+    FROM products
+    WHERE products.product_id = 20
+SQLAlchemy: True
+    ROLLBACK
+```
+
+Django sends two queries and makes two objects for one row. Change the title in one, the price in the other, save both, and the second `save` takes back the first change, within a single program and without any Bob. SQLAlchemy has an identity map, sends one query and returns one object. The price is that there is one more thing to understand: when the session writes, how old its objects are, and what happens to them after it has been closed.
+
+A third design has appeared with TypeScript. [Prisma](https://www.prisma.io/docs/orm/prisma-client/queries/crud) reads a file with the tables and generates a client from it. Its results are plain values without a memory, and a change is a call that names the row and the new data. Nothing is written that you have not named.
+
+This is what the documentation of some widely used tools says about saving a changed object:
+
+| Tool | Language | Who writes | Columns in the `UPDATE` | Changes of the tables |
+|---|---|---|---|---|
+| [SQLAlchemy](https://docs.sqlalchemy.org/en/21/orm/) | Python | session | the changed ones (seen above) | Alembic |
+| [Django](https://docs.djangoproject.com/en/6.1/ref/models/instances/#specifying-which-fields-to-save) | Python | the object | all (seen above) | built in |
+| [Hibernate](https://docs.hibernate.org/orm/7.0/userguide/html_single/#pc-managed-state) | Java | session | all, unless the class says `@DynamicUpdate` | often Flyway or Liquibase |
+| [Entity Framework Core](https://learn.microsoft.com/en-us/ef/core/change-tracking/) | C# | `DbContext` | the changed ones | built in |
+| [Active Record](https://guides.rubyonrails.org/configuring.html#config-active-record-partial-updates) | Ruby on Rails | the object | the changed ones | built in |
+| [Sequelize](https://sequelize.org/docs/v6/core-concepts/model-instances/) | JavaScript | the object | the changed ones | command line tool |
+| [Prisma](https://www.prisma.io/docs/orm/prisma-client/queries/crud) | TypeScript | a generated client | those named in the call | Prisma Migrate |
+
+Hibernate gives a reason for writing everything. The statement is then always the same text, which helps the driver to reuse it and to send several in a batch. The Rails guide adds a warning to its own default, namely that partial updates "may write attributes based on a possibly stale read state", and recommends a version column.
+
+## The same question in other words
+
+Apart from saving, the tools resemble each other more than their admirers like to admit. A page shows the three cheapest books that are in stock:
+
+```python
+from sqlalchemy import select
+
+with Session(engine) as session:
+    for book in session.scalars(select(Product).where(Product.stock > 0).order_by(Product.price_cents, Product.title).limit(3)):
+        print(book.price_cents, book.title)
+
+from django_shop import Product
+for book in Product.objects.filter(stock__gt=0).order_by("price_cents", "title")[:3]:
+    print(book.price_cents, book.title)
+```
+```text
+    BEGIN
+    SELECT products.product_id, products.title, products.price_cents, products.stock
+    FROM products
+    WHERE products.stock > 0 ORDER BY products.price_cents, products.title
+     LIMIT 3
+790 Databases Reader for Beginners
+790 Networks Atlas Made Simple
+790 SQL Workbook, Second Edition
+    ROLLBACK
+    SELECT "products"."product_id", "products"."title", "products"."price_cents",
+      "products"."stock" FROM "products" WHERE "products"."stock" > 0 ORDER BY
+      "products"."price_cents" ASC, "products"."title" ASC LIMIT 3
+790 Databases Reader for Beginners
+790 Networks Atlas Made Simple
+790 SQL Workbook, Second Edition
+```
+
+In C# and Ruby it would look like this (not run here):
+
+<!-- run: no -->
 ```csharp
-var users = await db.Users
-    .Where(u => u.Active)
-    .OrderBy(u => u.Name)
-    .ToListAsync();
+var books = await db.Products.Where(p => p.Stock > 0)
+    .OrderBy(p => p.PriceCents).ThenBy(p => p.Title).Take(3).ToListAsync();
 ```
-
-### Rails Active Record
 
 ```ruby
-users = User.where(active: true).order(:name)
+books = Product.where("stock > 0").order(:price_cents, :title).limit(3)
 ```
 
-Each SQL/ORM example above returns:
+Different words, the same `SELECT`. For the database it makes no difference which of them wrote it. Whether there is an index on the price matters in every language, and so does the number of statements for a page.
 
-| id | name |
-|---:|---|
-| 1 | Alice |
-| 3 | Carol |
+## Three ways down to SQL
 
-The syntax changes, but the database still receives SQL. Query count, indexes, row counts, transaction scope, and execution plans remain important in every ecosystem.
+Now the owner wants to know the turnover of December 2025. With the classes at hand, the program writes itself:
 
-## SQLAlchemy
+<!-- run: postgres big varies: /\d+\.\d\d s\b/ -->
+```python
+import time
+from datetime import date
+from sqlalchemy import func, text
+from sqlalchemy.orm import selectinload
+from shop import Order, OrderItem
+from watch import quiet
 
-SQLAlchemy has two closely related layers:
+def measured(work):
+    with quiet() as sent, Session(engine) as session:
+        start = time.perf_counter()
+        cents = work(session)
+        seconds = time.perf_counter() - start
+    print(f"{cents / 100:,.2f}   statements: {sent.statements}   rows: {sent.rows:,}   {seconds:.2f} s")
 
-- **SQLAlchemy Core** provides SQL expression and schema APIs.
-- **SQLAlchemy ORM** maps Python classes and relationships.
+def with_objects(session):
+    december = select(Order).where(Order.order_date >= date(2025, 12, 1))
+    orders = session.scalars(december.options(selectinload(Order.items)))
+    return sum(item.quantity * item.unit_price_cents for order in orders for item in order.items)
 
-A major advantage is that an application can move between ORM-oriented code and explicit SQL expressions without changing libraries.
+def with_an_expression(session):
+    turnover = func.sum(OrderItem.quantity * OrderItem.unit_price_cents)
+    return session.scalar(select(turnover).join(OrderItem.order).where(Order.order_date >= date(2025, 12, 1)))
 
-Typical fit:
-- Python services,
-- FastAPI or Flask applications,
-- applications needing both CRUD and advanced SQL,
-- teams that want explicit transaction/session handling.
+measured(with_objects)
+measured(with_an_expression)
+```
+```text
+5,063,691.96   statements: 111   rows: 154,870   5.51 s
+5,063,691.96   statements: 1   rows: 1   0.38 s
+```
 
-Common companion tools:
-- Alembic for migrations,
-- PostgreSQL/MySQL/SQLite drivers,
-- framework integrations for request-scoped sessions.
+Both are right. The first has fetched every order and every line of the month and made an object of each, in order to add up two columns. The second has asked for the sum. For all three years the first would have to move 2.8 million rows, and the second still one.
 
-Why teams choose it:
-- good control over generated SQL,
-- mature relationship loading strategies,
-- powerful SQL expression language,
-- not tied to one web framework.
+`with_an_expression` uses the classes but creates no objects. This is the middle layer of SQLAlchemy, called Core, a **query builder**. Such builders also exist without a mapper, for example [jOOQ](https://www.jooq.org/) for Java, or [Knex](https://knexjs.org/) and [Kysely](https://kysely.dev/) for JavaScript. Their strength shows when a statement is put together from parts that are not known in advance, such as a search with optional fields:
 
-Trade-off:
-- the explicit session/unit-of-work model has more concepts to learn than a very opinionated framework ORM.
+<!-- run: postgres big -->
+```python
+from shop import Product
 
-Official documentation: [SQLAlchemy ORM](https://docs.sqlalchemy.org/en/20/orm/)
+def search(word=None, up_to=None, in_stock=False):
+    query = select(Product.title, Product.price_cents).order_by(Product.price_cents, Product.title).limit(2)
+    if word:
+        query = query.where(Product.title.contains(word, autoescape=True))
+    if up_to:
+        query = query.where(Product.price_cents <= up_to)
+    if in_stock:
+        query = query.where(Product.stock > 0)
+    return query
 
-## Django ORM
+with Session(engine) as session:
+    for row in session.execute(search(word="SQL", up_to=4000)):
+        print(row)
+```
+```text
+    BEGIN
+    SELECT products.title, products.price_cents
+    FROM products
+    WHERE (products.title LIKE '%' || 'SQL' || '%' ESCAPE '/') AND products.price_cents <= 4000
+      ORDER BY products.price_cents, products.title
+     LIMIT 2
+('SQL Workbook, Second Edition', 790)
+('SQL Basics for Beginners', 799)
+    ROLLBACK
+```
 
-Django's ORM is integrated into the Django web framework.
+Eight combinations, and none of them glues text together. In plain SQL one would be tempted to do just that, with [the known consequences](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/06_sql_injection.md).
 
-A model defines both application fields and database mapping:
+The next question goes the other way. The owner wants the turnover of each month and how it has changed against the month before. Here is the question as an expression and as SQL:
 
 ```python
-from django.db import models
+month = func.date_trunc("month", Order.order_date).label("month")
+turnover = func.sum(OrderItem.quantity * OrderItem.unit_price_cents).label("turnover")
+monthly = select(month, turnover).join(Order.items).group_by(month).cte("monthly")
+before = func.lag(monthly.c.turnover).over(order_by=monthly.c.month)
+expression = select(
+    func.to_char(monthly.c.month, "YYYY-MM"),
+    func.round(monthly.c.turnover / 100, 0),
+    func.round(100 * (monthly.c.turnover - before) / before, 1),
+).order_by(monthly.c.month)
 
+sql = text("""
+    WITH monthly AS (
+        SELECT date_trunc('month', order_date) AS month, sum(quantity * unit_price_cents) AS turnover
+        FROM orders JOIN order_items USING (order_id)
+        GROUP BY month
+    )
+    SELECT to_char(month, 'YYYY-MM') AS month, round(turnover / 100.0, 0) AS turnover,
+           round(100.0 * (turnover - lag(turnover) OVER w) / lag(turnover) OVER w, 1) AS change
+    FROM monthly WINDOW w AS (ORDER BY month) ORDER BY month
+""")
 
-class Product(models.Model):
-    sku = models.CharField(max_length=64, unique=True)
-    price = models.DecimalField(max_digits=10, decimal_places=2)
+with quiet(), Session(engine) as session:
+    rows = session.execute(sql).all()
+    print("the same answer:", rows == session.execute(expression).all())
+for row in rows[-3:]:
+    print(row.month, f"{row.turnover:>10,}", f"{row.change:+}%")
 ```
-
-QuerySets compose queries:
-
-```python
-products = (
-    Product.objects
-    .filter(price__gte=10)
-    .order_by("price")
-)
-```
-
-Typical fit:
-- Django web applications,
-- admin-heavy applications,
-- teams that want models, migrations, forms, and admin integration in one framework.
-
-Why teams choose it:
-- strong framework integration,
-- built-in migrations,
-- QuerySet API is productive for CRUD,
-- Django Admin can operate directly on models.
-
-Trade-off:
-- the ORM is intentionally shaped around Django's conventions; highly specialized SQL sometimes becomes clearer as raw SQL or database-specific code.
-
-Official documentation: [Django database models](https://docs.djangoproject.com/en/stable/topics/db/models/)
-
-## Hibernate ORM and Jakarta Persistence
-
-Hibernate is a mature Java ORM and implements Jakarta Persistence (formerly JPA).
-
-Typical concepts include:
-- entities,
-- persistence contexts,
-- lazy/eager associations,
-- JPQL/HQL,
-- criteria queries,
-- dirty checking.
-
-Typical fit:
-- Spring/Jakarta enterprise applications,
-- complex Java domain models,
-- teams using Jakarta Persistence conventions.
-
-Why teams choose it:
-- long-standing Java ecosystem support,
-- standardized persistence annotations through Jakarta Persistence,
-- rich mapping and caching capabilities,
-- broad integration with Java frameworks.
-
-Trade-off:
-- entity lifecycle and lazy loading can become difficult to reason about when persistence contexts are too large or object graphs are loaded implicitly.
-
-Schema migrations in Java projects are frequently handled separately with tools such as Flyway or Liquibase rather than relying on automatic schema mutation in production.
-
-Official documentation: [Hibernate ORM](https://hibernate.org/orm/documentation/)
-
-## Entity Framework Core
-
-Entity Framework Core is Microsoft's modern ORM for .NET.
-
-Queries are commonly expressed with LINQ:
-
-```csharp
-var orders = await db.Orders
-    .Where(o => o.CreatedAt >= start)
-    .Include(o => o.Customer)
-    .ToListAsync();
-```
-
-Typical fit:
-- ASP.NET Core applications,
-- .NET services,
-- teams using LINQ throughout the codebase.
-
-Why teams choose it:
-- strongly integrated with .NET,
-- LINQ provides compile-time-friendly query composition,
-- migrations are built into the tooling,
-- change tracking and relationship mapping are well supported.
-
-Trade-off:
-- a LINQ expression can still translate into unexpectedly expensive SQL; generated SQL and database plans must be inspected.
-
-Official documentation: [Entity Framework Core](https://learn.microsoft.com/en-us/ef/core/)
-
-## Rails Active Record
-
-Rails uses the Active Record pattern: model objects combine persisted data and much of the data-access behavior.
-
-Example:
-
-```ruby
-class Order < ApplicationRecord
-  belongs_to :customer
-  has_many :line_items
-end
-```
-
-Typical fit:
-- Ruby on Rails applications,
-- convention-driven CRUD systems,
-- teams optimizing for rapid application development.
-
-Why teams choose it:
-- concise conventions,
-- migrations and relationships are built into Rails,
-- minimal ceremony for standard CRUD.
-
-Trade-off:
-- data access can become too implicit if models accumulate many callbacks and relationship queries.
-
-Official documentation: [Rails Active Record](https://guides.rubyonrails.org/active_record_basics.html)
-
-## Prisma
-
-Prisma uses a schema file to define models and generates a typed client.
-
-A simplified schema:
-
 ```text
-model User {
-  id    Int    @id @default(autoincrement())
-  email String @unique
-}
+the same answer: True
+2025-10  3,107,294 +4.3%
+2025-11  3,090,761 -0.5%
+2025-12  5,063,692 +63.8%
 ```
 
-Application code uses the generated API:
+The database gets nearly the same statement from both. But the first is a Python program that writes SQL, and whoever wants to check it must translate it back in the head. The second can be copied into `psql`, examined with `EXPLAIN`, and read by a colleague who knows no Python. Even small things differ between the two languages. PostgreSQL drops the remainder when it divides whole numbers, so the SQL says `100.0`. SQLAlchemy lets `/` divide exactly, as Python does, and adds a `CAST` that one sees only in the statement.
 
-```typescript
-const users = await prisma.user.findMany({
-  orderBy: { email: "asc" }
-});
-```
+If the statement is fixed and the question is about many rows, write SQL. It still goes through the same session and the same transaction, it takes parameters like any other (`:day` in the text and `{"day": ...}` behind it), and with `select(Product).from_statement(text(...))` its rows even become objects.
 
-Typical fit:
-- TypeScript applications,
-- teams that value generated types and schema-driven tooling,
-- Node.js backends where developer ergonomics are a major goal.
+So the choice is not made once for the whole program. Objects for things that are looked at and changed one by one, expressions for queries with moving parts, SQL for reports and for everything that only this database can do. Every tool in the table has a way to send your own SQL. Before choosing one, find out how it takes parameters there.
 
-Why teams choose it:
-- strong TypeScript integration,
-- generated client types,
-- integrated schema and migration workflow,
-- readable query API for common application operations.
+## Choosing
 
-Trade-off:
-- advanced database-specific behavior may require dropping to raw SQL or using features outside the simplest generated-client path.
+In most projects the framework has already decided. A Django application uses Django's mapper, Rails has Active Record, a program for .NET will begin with Entity Framework Core. These are reasonable choices, because the forms, the administration pages and the tests of the framework expect them. Another mapper has to be much better in order to make up for that. Without a framework, SQLAlchemy is the obvious candidate for Python and Hibernate for Java.
 
-Official documentation: [Prisma ORM](https://www.prisma.io/docs/orm)
+If you are free to choose, do not compare lists of features, and do not trust races in which a mapper loads ten thousand objects. Write one small piece of the real application with each candidate: a list with a connection to another table, a purchase that changes two tables, and one change of the schema. Then ask four questions. Can you see every statement, and how many are there for the list? What does saving write? Where does the transaction begin and end? How do you use the feature of your database that you have chosen it for, a JSON column, a partial index, an `INSERT ... ON CONFLICT`? An afternoon of this tells more than a week of reading.
 
-## TypeORM and Sequelize
+And if the program consists mainly of reports and imports, or if the tables are only reachable through stored procedures, the honest answer may be a query builder or the driver alone.
 
-TypeORM and Sequelize are established ORM choices in the Node.js ecosystem.
+## Questions
 
-### TypeORM
+<details>
+<summary>1. The office changes the title with Django's <code>save()</code>, and at the same time a second office changes the price in the same way. The stock is not touched by anybody. What can happen?</summary>
 
-TypeORM commonly uses entity classes and decorators:
+One of the two changes can be lost. Both programs read title and price, and both write all columns. Whoever saves second restores the old value of the column that the other one has changed. With `update_fields` both changes would survive.
 
-```typescript
-@Entity()
-class User {
-  @PrimaryGeneratedColumn()
-  id!: number;
+</details>
 
-  @Column()
-  name!: string;
-}
-```
+<details>
+<summary>2. In a library that writes only changed columns, a program sets <code>book.stock = book.stock - 1</code> and saves. Is Bob's purchase safe now?</summary>
 
-It can feel familiar to developers coming from Hibernate or Entity Framework.
+No. The stock *is* a changed column, and the value that is written was calculated from the number that the program had read. If somebody else has bought a copy in between, this sale is lost, as in the note on [double booking](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/04_double_booking_problem.md). The calculation has to happen in the database, `F("stock") - 1` in Django and `Product.stock - 1` on the class in SQLAlchemy.
 
-### Sequelize
+</details>
 
-Sequelize uses model definitions and a JavaScript query API. It is widely recognized in existing Node.js applications and supports common relational-database workflows.
+<details>
+<summary>3. The report with objects needed 111 statements. Where do they come from, although <code>selectinload</code> was used?</summary>
 
-For either tool, evaluate current database-driver support, migration practices, TypeScript ergonomics, and generated SQL against the exact application requirements.
+One statement fetched the orders. The lines were fetched for 500 orders at a time, which is the size that SQLAlchemy uses for a list of keys. December 2025 has a little less than 55,000 orders, and $110\cdot 500=55{,}000$. Without `selectinload` there would have been one statement for each order, about 55,000.
 
-## ORM versus query builder
+</details>
 
-An ORM is not the only abstraction over SQL.
+<details>
+<summary>4. A colleague proposes to write all queries in SQL, "because the mapper only hides it". Where would you contradict?</summary>
 
-A **query builder** helps construct SQL programmatically without necessarily maintaining an object identity map or unit of work.
+At the pages that load an order, change two fields and save. There the SQL is simple and there is a lot of it, and handwritten code for assigning columns to attributes and back is where the slips happen. The search with optional fields is a second case, because the alternative is to glue text. For the monthly report the colleague is right.
 
-Examples include:
-- SQLAlchemy Core,
-- Knex.js,
-- jOOQ,
-- Kysely.
-
-A query builder can be a better fit when:
-- queries are central to the application,
-- object graphs are not useful,
-- the team wants explicit SQL-shaped code,
-- bulk operations dominate.
-
-```text
-Raw SQL
-  │
-  ├── maximum control
-  │
-Query builder
-  │
-  ├── composable SQL abstraction
-  │
-ORM
-  │
-  └── mapping + identity/change tracking + relationships
-```
-
-These are not mutually exclusive. Mature applications often use more than one layer.
-
-## Migrations are part of the ORM decision
-
-Mapping code and database schema must evolve together.
-
-Typical migration tooling:
-
-| Ecosystem | Typical migration approach |
-| --- | --- |
-| SQLAlchemy | Alembic |
-| Django | Django migrations |
-| Hibernate/Jakarta Persistence | often Flyway or Liquibase |
-| Entity Framework Core | EF Core migrations |
-| Rails | Active Record migrations |
-| Prisma | Prisma Migrate |
-| TypeORM | TypeORM migrations |
-| Sequelize | migration tooling / CLI |
-
-A generated migration should be treated as a proposal, not blindly deployed.
-
-Pay special attention to:
-- column renames,
-- large table rewrites,
-- adding non-null fields,
-- index creation on large tables,
-- backfills,
-- destructive changes,
-- rollback strategy.
-
-## Relationship loading strategies
-
-ORMs usually support some form of lazy and eager loading.
-
-### Lazy loading
-
-Related data is fetched when accessed.
-
-```text
-load users
-   │
-   └── later access user.posts
-             │
-             └── additional SQL
-```
-
-Benefit:
-- avoids fetching relationships that are never used.
-
-Risk:
-- N+1 queries,
-- database access from surprising places,
-- failure after the session/context is closed.
-
-### Joined eager loading
-
-Parent and child rows are joined in one SQL query.
-
-```text
-users JOIN posts
-```
-
-Benefit:
-- one round trip.
-
-Risk:
-- duplicate parent data,
-- very large result sets,
-- poor fit for multiple large collections.
-
-### Select-in / split query loading
-
-Load parents first, then all related rows in another query.
-
-```text
-SELECT users ...
-SELECT posts ... WHERE user_id IN (...)
-```
-
-Example input tables:
-
-`users`
-
-| id | name |
-|---:|---|
-| 1 | Alice |
-| 2 | Bob |
-
-`posts`
-
-| id | user_id | title |
-|---:|---:|---|
-| 10 | 1 | ORM notes |
-| 11 | 1 | Indexes |
-| 12 | 2 | Transactions |
-
-The parent query returns both users; the child query returns all three posts:
-
-| id | user_id | title |
-|---:|---:|---|
-| 10 | 1 | ORM notes |
-| 11 | 1 | Indexes |
-| 12 | 2 | Transactions |
-
-Benefit:
-- predictable small number of queries,
-- avoids large Cartesian-style row multiplication.
-
-Different ORMs use different names, but the trade-off is common across tools.
-
-## Change tracking
-
-Many ORMs detect modified objects and generate updates automatically.
-
-```python
-user.name = "Alicia"
-session.commit()
-```
-
-The ORM may detect that `name` changed and emit:
-
-```sql
-UPDATE users
-SET name = ?
-WHERE id = ?;
-```
-
-Input (`users`):
-
-| id | name |
-|---:|---|
-| 1 | Alice |
-
-Resulting table after updating id 1 to Alicia:
-
-| id | name |
-|---:|---|
-| 1 | Alicia |
-
-This is convenient for request-driven applications.
-
-For large bulk operations, loading every row as an object can be inefficient. A set-based SQL operation is often better:
-
-```sql
-UPDATE subscriptions
-SET status = 'expired'
-WHERE expires_at < CURRENT_TIMESTAMP
-  AND status = 'active';
-```
-
-Input (`subscriptions`), assuming the example runs on 2026-10-04:
-
-| id | status | expires_at |
-|---:|---|---|
-| 1 | active | 2026-10-01 |
-| 2 | active | 2026-10-20 |
-| 3 | cancelled | 2026-09-01 |
-
-Resulting table:
-
-| id | status | expires_at |
-|---:|---|---|
-| 1 | expired | 2026-10-01 |
-| 2 | active | 2026-10-20 |
-| 3 | cancelled | 2026-09-01 |
-
-One database statement can replace millions of object updates.
-
-## Questions to answer before choosing
-
-### What language and framework are already in use?
-
-Framework-native tooling usually reduces integration work.
-
-Examples:
-- Django application -> Django ORM is the natural default.
-- ASP.NET Core -> EF Core is usually the first tool to evaluate.
-- Rails -> Active Record is built into the framework.
-- Python service without Django -> SQLAlchemy is a common fit.
-
-### What database features matter?
-
-Check support for:
-- JSON types,
-- arrays,
-- generated columns,
-- partial indexes,
-- full-text search,
-- spatial types,
-- stored procedures,
-- database-specific upserts,
-- concurrency/version columns.
-
-"Supports PostgreSQL" does not mean every PostgreSQL feature is equally convenient.
-
-### Can generated SQL be inspected?
-
-A production team should be able to:
-- enable SQL logging,
-- capture slow queries,
-- inspect parameterized statements,
-- run `EXPLAIN`,
-- correlate queries with application requests.
-
-An ORM that hides SQL too effectively can make incidents harder to debug.
-
-### How are transactions expressed?
-
-Look for a clear pattern such as:
-
-```text
-begin unit of work
-    read
-    modify
-    write
-commit / rollback
-```
-
-Avoid designs where transaction boundaries depend on accidental object access.
-
-### How are relationships loaded?
-
-The tool should give explicit control over:
-- lazy loading,
-- eager joins,
-- select-in/split queries,
-- projection into only required fields.
-
-### How are migrations handled?
-
-Check:
-- generation,
-- review,
-- deployment,
-- rollback or roll-forward,
-- data backfills,
-- zero-downtime compatibility.
-
-### Can raw SQL be used safely?
-
-A useful ORM should have an escape hatch for parameterized raw SQL and database-specific queries.
-
-## Practical comparison by application style
-
-| Application style | Tools commonly evaluated | Why |
-| --- | --- | --- |
-| Django monolith | Django ORM | framework-native models, admin, migrations |
-| Python API/service | SQLAlchemy | explicit sessions and strong SQL flexibility |
-| Java enterprise service | Hibernate/Jakarta Persistence | mature standards-based ecosystem |
-| ASP.NET Core service | EF Core | LINQ and .NET integration |
-| Rails application | Active Record | convention and framework integration |
-| TypeScript API | Prisma, TypeORM, Sequelize | typed/model-oriented Node.js data access |
-| SQL-heavy backend | query builder or SQL + lightweight mapping | keeps query behavior explicit |
-
-This table describes common fits, not rules.
-
-## Production architecture
-
-The ORM normally sits inside a larger data-access path:
-
-```text
-HTTP / worker
-     │
-     ▼
-service layer
-     │
-     ▼
-ORM / query builder
-     │
-     ▼
-connection pool
-     │
-     ▼
-PostgreSQL / MySQL / SQL Server / ...
-     │
-     ├── constraints
-     ├── indexes
-     ├── locks / MVCC
-     └── execution plans
-```
-
-The database remains responsible for relational integrity and query execution.
-
-## Observability
-
-Useful production signals include:
-
-- queries per request,
-- slow query latency,
-- rows returned,
-- connection pool wait time,
-- transaction duration,
-- deadlocks and lock waits,
-- database CPU and I/O,
-- cache hit rate,
-- ORM-level retry counts.
-
-A web endpoint that performs 150 tiny SQL queries can be slower and more fragile than one that runs three well-shaped queries.
-
-## Common ORM failure modes
-
-### N+1 queries
-
-One parent query followed by a query per related object.
-
-**Fix:** choose an explicit eager-loading strategy or query projection.
-
-### Loading too many columns
-
-Fetching whole entities for a report that needs only two fields.
-
-**Fix:** select/projection of required columns.
-
-### Unbounded queries
-
-```python
-all_users = session.scalars(select(User)).all()
-```
-
-For a small input table:
-
-| id | name |
-|---:|---|
-| 1 | Alice |
-| 2 | Bob |
-
-the result contains both rows. On a very large `users` table, returning every row can consume excessive memory and database/network capacity.
-
-This may be fine for 20 users and disastrous for 20 million.
-
-**Fix:** filters, pagination, streaming, or set-based processing.
-
-### Hidden writes
-
-Automatic flush behavior can send SQL earlier than expected.
-
-**Fix:** understand session flush semantics and keep transaction boundaries explicit.
-
-### Long transactions
-
-Holding a transaction open across HTTP calls or slow external work increases contention.
-
-**Fix:** keep database transactions short and focused.
-
-### Relying only on application validation
-
-Two processes can race around an application-level uniqueness check.
-
-**Fix:** use database constraints.
-
-### Blindly trusting generated migrations
-
-A generated `DROP COLUMN` is still destructive.
-
-**Fix:** review migrations and plan data transitions.
-
-### Treating every record as an object
-
-Bulk updates through millions of objects add memory, network, and tracking overhead.
-
-**Fix:** use set-based SQL or bulk APIs.
-
-## When to bypass the ORM
-
-Use a lower-level query API or raw SQL when it is clearer for:
-
-- complex reporting,
-- recursive CTEs,
-- bulk updates,
-- window-heavy queries,
-- vendor-specific features,
-- carefully tuned hot paths.
-
-The decision should optimize for correctness and maintainability, not ideological purity.
-
-A healthy codebase may use:
-
-```text
-ORM       -> normal CRUD and relationships
-query API -> composable complex queries
-raw SQL   -> specialized or database-specific operations
-```
-
-## Small evaluation exercise
-
-Before adopting an ORM, build one representative vertical slice.
-
-The prototype should include:
-
-1. a one-to-many relationship,
-2. one paginated query,
-3. one transactional write touching two tables,
-4. one bulk update,
-5. one concurrent-update scenario,
-6. one migration,
-7. SQL logging,
-8. an `EXPLAIN` of the most important query.
-
-Measure:
-- database round trips,
-- rows transferred,
-- query latency,
-- developer clarity,
-- migration complexity.
-
-That exercise reveals much more than a synthetic "ORM benchmark".
-
-## Official documentation
-
-- [SQLAlchemy ORM](https://docs.sqlalchemy.org/en/20/orm/)
-- [Django database models](https://docs.djangoproject.com/en/stable/topics/db/models/)
-- [Hibernate ORM](https://hibernate.org/orm/documentation/)
-- [Entity Framework Core](https://learn.microsoft.com/en-us/ef/core/)
-- [Rails Active Record](https://guides.rubyonrails.org/active_record_basics.html)
-- [Prisma ORM](https://www.prisma.io/docs/orm)
-- [TypeORM](https://typeorm.io/)
-- [Sequelize](https://sequelize.org/)
-
-## Related notes
-
-- [Introduction to ORM](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/01_introduction_to_orm.md)
-- [Schema migrations](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/03_schema_migrations.md)
-- [Relationship loading and query performance](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/04_relationship_loading_and_query_performance.md)
-- [Transactions, concurrency, and unit of work](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/05_transactions_concurrency_and_unit_of_work.md)
-- [Accessing a database in code](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/05_accessing_database_in_code.md)
-- [SQL injection](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/06_sql_injection.md)
+</details>

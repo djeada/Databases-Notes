@@ -1,459 +1,413 @@
 # Index Maintenance, Bloat, Redundancy, and Online Operations
 
-Indexes have a lifecycle:
-
-~~~text
-design
-  |
-build
-  |
-observe
-  |
-maintain
-  |
-replace or drop
-~~~
-
-The difficult decision is whether an index still justifies its write, storage, and operational cost. Measure use and growth, verify why a redundant-looking index exists, and rehearse changes under realistic traffic. A rebuild is not routine housekeeping unless the engine and workload support that conclusion.
-
-## Observe before maintaining
-
-### Index maintenance is workload-specific
-
-Avoid rules such as:
-
-~~~text
-rebuild every index every Sunday
-~~~
-
-or:
-
-~~~text
-rebuild when fragmentation > X%
-~~~
-
-without understanding the engine and workload.
-
-Different databases expose different concepts:
-
-- PostgreSQL index bloat/page density,
-- SQL Server fragmentation/page fullness,
-- InnoDB B-tree organization and online DDL,
-- SQLite file/page behavior.
-
-The same percentage does not mean the same thing everywhere.
-
-### Index bloat
-
-Bloat broadly means an index occupies substantially more space than its useful entries require.
-
-Causes can include:
-
-- heavy insert/delete churn,
-- page splits,
-- old/dead entries,
-- low page density,
-- update patterns.
-
-But:
-
-~~~text
-large index != bloated index
-~~~
-
-A large healthy index can be completely justified.
-
-### Why files do not shrink immediately
-
-Deletes can make space reusable inside an index without returning the underlying file space to the operating system.
-
-Reusing free pages is often cheaper than shrinking and regrowing the index.
-
-Therefore:
-
-~~~text
-delete many rows
-~~~
-
-does not imply:
-
-~~~text
-index file becomes small immediately
-~~~
-
-### PostgreSQL and MVCC
-
-PostgreSQL indexes can contain entries pointing to row versions that are no longer visible to normal queries until cleanup can remove or recycle them.
-
-Long transactions can delay cleanup because old snapshots may still need row versions.
-
-### Monitor object size
-
-PostgreSQL example:
-
-~~~sql
-SELECT
-    schemaname,
-    relname AS table_name,
-    indexrelname AS index_name,
-    pg_size_pretty(pg_relation_size(indexrelid)) AS index_size,
-    idx_scan
-FROM pg_stat_user_indexes
-ORDER BY pg_relation_size(indexrelid) DESC;
-~~~
-
-Size and scan count are clues, not verdicts.
-
-### Zero scans does not automatically mean unused
-
-Index statistics can reset.
-
-An index may still be needed for:
-
-- a rare monthly job,
-- failover/reporting path,
-- uniqueness constraint,
-- foreign-key checks,
-- incident workflow.
-
-Understand the observation period and purpose before dropping it.
-
-### Constraint-backed indexes
-
-Primary keys and unique constraints are often enforced by indexes.
-
-Do not drop an index simply because application SELECT queries do not use it.
-
-Ask:
-
-~~~text
-does this index enforce correctness?
-~~~
-
-before treating it as optional.
-
-### Redundant indexes
-
-Examples:
-
-~~~text
-index A: (customer_id)
-index B: (customer_id, order_date)
-~~~
-
-Index B may make A redundant for some workloads, but not always.
-
-Differences include:
-
-- index width,
-- scan cost,
-- uniqueness,
-- sort direction,
-- INCLUDE columns,
-- partial predicate,
-- operator class.
-
-Use plans and workload evidence.
-
-### Duplicate indexes
-
-Two indexes with identical key, predicate, and operator behavior can appear after migrations or tooling mistakes.
-
-They create duplicate write and storage cost.
-
-Inventory schema definitions periodically.
-
-### Write amplification
-
-Every index can add work to:
-
-- INSERT,
-- DELETE,
-- UPDATE of indexed columns,
-- vacuum/cleanup,
-- backups,
-- replication/WAL.
-
-This is why "just add another index" is not free.
-
-## Building and replacing indexes under traffic
-
-### Building an index on a live table
-
-A normal index build may block writes depending on engine.
-
-On a large table, the build can also consume:
-
-- I/O,
-- CPU,
-- memory,
-- WAL/redo,
-- cache capacity.
-
-Plan index deployment as an operational change.
-
-### PostgreSQL CREATE INDEX CONCURRENTLY
-
-PostgreSQL supports:
-
-~~~sql
-CREATE INDEX CONCURRENTLY idx_orders_customer_date
-ON orders(customer_id, order_date DESC);
-~~~
-
-This avoids taking locks that block normal inserts, updates, and deletes for the duration of the build.
-
-Trade-offs include:
-
-- more total work,
-- longer build duration,
-- multiple scans/waits,
-- additional caveats on failure.
-
-It cannot run inside a transaction block.
-
-### Failed concurrent build
-
-A failed concurrent PostgreSQL build can leave an invalid index object.
-
-Invalid indexes are not used for normal queries but can still need cleanup.
-
-After failure:
-
-1. inspect validity,
-2. understand the error,
-3. drop or rebuild the invalid object as appropriate.
-
-Do not assume failure cleaned up everything.
-
-### Progress monitoring
-
-PostgreSQL exposes:
-
-~~~text
-pg_stat_progress_create_index
-~~~
-
-for index-build progress.
-
-Production migrations should monitor long-running builds instead of treating them as a black box.
-
-### REINDEX
-
-PostgreSQL can rebuild an index:
-
-~~~sql
-REINDEX INDEX idx_orders_customer_date;
-~~~
-
-Use cases include:
-
-- corruption recovery,
-- significant bloat/pathology,
-- applying some storage-parameter changes.
-
-REINDEX is not a routine cure for every slow query.
-
-### REINDEX CONCURRENTLY
-
-For production systems where blocking writes is unacceptable:
-
-~~~sql
-REINDEX INDEX CONCURRENTLY idx_orders_customer_date;
-~~~
-
-This performs more work and has additional restrictions, but reduces write blocking.
-
-It cannot run inside a transaction block.
-
-### Rebuild versus drop/create
-
-A rebuild can preserve the logical definition while writing a fresh physical structure.
-
-Drop/create can introduce an interval where the access path or constraint is absent unless carefully staged.
-
-For unique or constraint-backed indexes, correctness implications matter.
-
-### Replace-index migration pattern
-
-A safe production pattern can be:
-
-~~~text
-create new index concurrently
-        |
-validate query plans
-        |
-deploy code if needed
-        |
-drop old index safely
-~~~
-
-This avoids an all-at-once replacement.
-
-### Fillfactor changes
-
-Changing an index storage parameter does not necessarily rewrite existing pages immediately.
-
-A rebuild may be required for the new layout to apply fully.
-
-Do not change fillfactor without a measured write or page-density problem.
-
-### Online operations are not free
-
-Online or concurrent usually means foreground reads and writes can continue, not that the operation has zero impact.
-
-It can still increase:
-
-- disk throughput,
-- WAL/log rate,
-- CPU,
-- replica lag,
-- query latency.
-
-Run large builds during controlled periods and monitor them.
-
-### Replica impact
-
-Index creation or rebuild can generate changes that replicas must receive or replay depending on engine.
-
-Large maintenance can increase replication lag.
-
-Check failover and read-replica health during the operation.
-
-### Indexes and backups
-
-More indexes increase backup size or restore/rebuild time depending on backup method.
-
-For logical backups, indexes may be rebuilt during restore.
-
-For physical backups, index files are often included.
-
-Storage cost extends beyond the primary server.
-
-### Statistics after index creation
-
-A new ordinary index can be considered immediately, but table and expression statistics still influence plan choice.
-
-After major data/index changes, ensure statistics describe the current workload.
-
-### Validate with plans
-
-After creating an index:
-
-~~~text
-index exists
-~~~
-
-does not imply:
-
-~~~text
-important query uses it
-~~~
-
-Inspect EXPLAIN and actual plans.
-
-If the optimizer ignores the index, investigate:
-
-- selectivity,
-- expression mismatch,
-- stale statistics,
-- ordering,
-- result size,
-- cost model.
-
-Do not force the index automatically.
-
-### Dropping an index
-
-Before dropping:
-
-1. identify constraint ownership,
-2. inspect usage over a meaningful period,
-3. search application/report queries,
-4. consider rare jobs,
-5. estimate rollback/recreate time.
-
-On large tables, recreating a dropped index can be expensive.
-
-### PostgreSQL DROP INDEX CONCURRENTLY
-
-PostgreSQL supports concurrent index drop for eligible cases:
-
-~~~sql
-DROP INDEX CONCURRENTLY idx_old;
-~~~
-
-This can reduce blocking on a live system.
-
-Restrictions apply, so use current engine documentation for production migrations.
-
-## Audit before removing or rebuilding
-
-### Index inventory
-
-A useful inventory records:
-
-- index name,
-- definition,
-- size,
-- uniqueness,
-- constraint ownership,
-- partial predicate,
-- scan count,
-- validity,
-- last review/change.
-
-This helps prevent years of accidental index accumulation.
-
-### Migration review checklist
-
-When a pull request adds an index, ask:
-
-1. Which query requires it?
-2. What plan exists before?
-3. What plan is expected after?
-4. How large will the index be?
-5. What writes become more expensive?
-6. Is a similar index already present?
-7. Can it be partial or covering instead?
-8. How is it built safely in production?
-9. How is rollback handled?
-10. How will usefulness be measured after deployment?
-
-### Runnable PostgreSQL inventory exercise
-
-This chapter adds:
-
-~~~text
-scripts/indexing/postgres_index_inventory.sql
-~~~
-
-Run:
-
-~~~bash
-docker exec -i postgres-local \
-  psql -U demo -d test \
-  < scripts/indexing/postgres_index_inventory.sql
-~~~
-
-It reports user indexes with definitions, sizes, uniqueness, validity, and scan counters.
-
-The exercise is read-only.
-
-## Common mistakes
-
-- Scheduled rebuilds with no measured problem.
-- Dropping an index based only on zero scan count.
-- Forgetting constraint-backed indexes.
-- Adding duplicate or overlapping indexes through separate migrations.
-- Assuming concurrent/online builds have no production impact.
-- Creating an index without validating the query plan.
-- Dropping an index without estimating recreate time.
-
-## Related notes
-
-- [B-tree internals](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/06_btree_internals_and_page_splits.md)
-- [Composite indexes](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/07_composite_indexes_and_column_order.md)
-- [Covering, partial, and expression indexes](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/08_covering_partial_and_expression_indexes.md)
-- [Write performance, vacuum, and bloat](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/12_write_performance_vacuum_and_bloat.md)
-- [Performance monitoring](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/05_performance_monitoring_and_tuning.md)
+The bookshop is three years old, and its table of orders has six indexes. One was created with the table, one for a report, two by colleagues who did not know of each other, and about the rest nobody remembers anything. Every new order has to be entered into all of them. Which ones can go?
+
+And when that is decided, how does one add or remove an index in a shop that is open day and night? And must an index be rebuilt from time to time, as so many maintenance scripts do every Sunday? These are the three questions of this note.
+
+## Taking stock
+
+For this note the large bookshop has been given the indexes of three years and one day of work: 3,000 customers have looked at "my orders", 5,000 orders were opened with their lines, and a few reports were made. PostgreSQL counts how often each index is used:
+
+<!-- run: postgres big -->
+```sql
+SELECT s.relname AS "table", s.indexrelname AS index, pg_size_pretty(pg_relation_size(s.indexrelid)) AS size,
+       s.idx_scan AS scans, c.contype AS "constraint", i.indisvalid AS valid
+FROM pg_stat_user_indexes AS s
+JOIN pg_index AS i USING (indexrelid)
+LEFT JOIN pg_constraint AS c ON c.conindid = s.indexrelid AND c.contype IN ('p', 'u', 'x')
+WHERE s.relname LIKE 'order%'
+ORDER BY s.relname, s.idx_scan;
+```
+```text
+    table    |        index         |  size   | scans | constraint | valid
+-------------+----------------------+---------+-------+------------+-------
+ order_items | items_product        | 12 MB   |    50 |            | t
+ order_items | order_items_pkey     | 39 MB   |  5000 | p          | t
+ orders      | orders_status        | 6904 kB |     0 |            | t
+ orders      | orders_customer      | 7776 kB |     0 |            | t
+ orders      | orders_customer_date | 21 MB   |     5 |            | t
+ orders      | orders_date          | 7104 kB |    30 |            | t
+ orders      | idx_orders_cust      | 7776 kB |  3195 |            | t
+ orders      | orders_pkey          | 21 MB   |  5000 | p          | t
+(8 rows)
+```
+
+It is tempting to delete whatever has a zero. Let us look more closely first.
+
+An index with an entry in the column `constraint` enforces a rule, a primary key (`p`) or a unique constraint (`u`). It works at every `INSERT`, whether anybody searches with it or not, and PostgreSQL refuses to drop it:
+
+```sql
+DROP INDEX orders_pkey;
+```
+```text
+ERROR:  cannot drop index orders_pkey because constraint orders_pkey on table orders requires it
+HINT:  You can drop constraint orders_pkey on table orders instead.
+```
+
+Nobody has used `orders_status`. But a day is a short time. The tax report comes once a year, and the server counts from the last reset of the statistics or the last crash. It also counts only its own queries. If the reports run on a replica, the numbers have to be looked up there as well. Since version 16 the view has a column `last_idx_scan` with the time of the last use, which is often more telling than the count.
+
+The next two are twins: `orders_customer` and `idx_orders_cust` have the same definition. One has 3,195 scans and the other none, but that says nothing about which is better. The planner had two equal offers and took one of them. Twins can be found by comparing the definitions:
+
+```sql
+SELECT indrelid::regclass AS "table", array_agg(indexrelid::regclass) AS twins
+FROM pg_index GROUP BY indrelid, indkey::text, indclass::text, indpred::text, indexprs::text HAVING count(*) > 1;
+```
+```text
+ table  |               twins
+--------+-----------------------------------
+ orders | {orders_customer,idx_orders_cust}
+(1 row)
+```
+
+One of the two is certainly superfluous, and it was not free: it has been written with every order for all this time.
+
+Finally `orders_customer_date`. It is three times as large as the others and was used five times. Is it worth keeping? The five are the customers with the longest histories among the 3,000. For somebody with seven orders the planner takes the small index, fetches all seven and sorts them. Customer 2158 has 1,921 orders:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT * FROM orders WHERE customer_id = 2158 ORDER BY order_date DESC LIMIT 20;
+```
+```text
+                                         QUERY PLAN
+--------------------------------------------------------------------------------------------
+ Limit (actual rows=20.00 loops=1)
+   Buffers: shared hit=8 read=11
+   ->  Index Scan Backward using orders_customer_date on orders (actual rows=20.00 loops=1)
+         Index Cond: (customer_id = 2158)
+         Index Searches: 1
+         Buffers: shared hit=8 read=11
+...
+```
+
+## A rehearsal
+
+What would happen to this query without the index? In PostgreSQL one can try it out, because `DROP INDEX` belongs to the transaction like everything else:
+
+```sql
+BEGIN;
+DROP INDEX orders_customer_date;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT * FROM orders WHERE customer_id = 2158 ORDER BY order_date DESC LIMIT 20;
+ROLLBACK;
+```
+```text
+BEGIN
+DROP INDEX
+                                    QUERY PLAN
+-----------------------------------------------------------------------------------
+ Limit (actual rows=20.00 loops=1)
+   Buffers: shared hit=120 read=32
+   ->  Index Scan Backward using orders_date on orders (actual rows=20.00 loops=1)
+         Filter: (customer_id = 2158)
+         Rows Removed by Filter: 9775
+         Index Searches: 1
+         Buffers: shared hit=120 read=32
+ Planning:
+   Buffers: shared hit=5
+(9 rows)
+
+ROLLBACK
+```
+
+The planner now takes the index on the date. It walks back from the newest order of the whole shop and skips 9,775 orders of other people until it has found twenty of this customer. That makes 152 pages instead of 19, and it goes so well only because the customer has bought something recently. The number of scans says how often an index is used, but not how much each use has saved.
+
+Now the opposite experiment, both of the twins gone and the large index alone:
+
+```sql
+BEGIN;
+DROP INDEX orders_customer, idx_orders_cust;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT * FROM orders WHERE customer_id = 1 ORDER BY order_date DESC LIMIT 20;
+ROLLBACK;
+```
+```text
+BEGIN
+DROP INDEX
+                                       QUERY PLAN
+----------------------------------------------------------------------------------------
+ Limit (actual rows=7.00 loops=1)
+   Buffers: shared hit=8 read=5
+   ->  Sort (actual rows=7.00 loops=1)
+         Sort Key: order_date DESC
+         Sort Method: quicksort  Memory: 25kB
+         Buffers: shared hit=8 read=5
+         ->  Bitmap Heap Scan on orders (actual rows=7.00 loops=1)
+               Recheck Cond: (customer_id = 1)
+               Heap Blocks: exact=7
+               Buffers: shared hit=5 read=5
+               ->  Bitmap Index Scan on orders_customer_date (actual rows=7.00 loops=1)
+                     Index Cond: (customer_id = 1)
+                     Index Searches: 1
+                     Buffers: shared hit=2 read=1
+ Planning:
+   Buffers: shared hit=21
+(16 rows)
+
+ROLLBACK
+```
+
+The bitmap scan finds Alice's seven orders with ten pages, exactly as many as with the small index. An index on `(customer_id, order_date)` can do everything that one on `customer_id` can, since it is [sorted by customer first](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/07_composite_indexes_and_column_order.md). So the list shrinks by both twins, 15 MB together, and the index with the five scans stays. The scans had suggested the opposite.
+
+An index that is the beginning of another one is nearly always superfluous, but look for three exceptions: it is unique and the longer one is not, it has a `WHERE` that makes it tiny, or it is so much smaller that a query reading large parts of it notices.
+
+Do the rehearsal on a copy or in a quiet minute. `DROP INDEX` locks the whole table until the `ROLLBACK`, even for readers. MySQL has a gentler way. An index can be made [invisible](https://dev.mysql.com/doc/refman/9.7/en/invisible-indexes.html), which means that it is still kept up to date but not used, and after a week without complaints it is dropped:
+
+<!-- run: mysql -->
+```sql
+CREATE INDEX orders_date ON orders (order_date);
+ALTER TABLE orders ALTER INDEX orders_date INVISIBLE;
+EXPLAIN FORMAT=TREE SELECT * FROM orders WHERE order_date = '2025-01-12';
+ALTER TABLE orders ALTER INDEX orders_date VISIBLE;
+EXPLAIN FORMAT=TREE SELECT * FROM orders WHERE order_date = '2025-01-12';
+```
+```text
+Query OK, 0 rows affected
+Records: 0  Duplicates: 0  Warnings: 0
+
+Query OK, 0 rows affected
+Records: 0  Duplicates: 0  Warnings: 0
+
++--------------------------------------------------------------------------------------------------------------------------+
+| EXPLAIN                                                                                                                  |
++--------------------------------------------------------------------------------------------------------------------------+
+| -> Filter: (orders.order_date = DATE'2025-01-12')  (cost=0.55 rows=1.5)
+    -> Table scan on orders  (cost=0.55 rows=3)
+ |
++--------------------------------------------------------------------------------------------------------------------------+
+1 row in set
+
+Query OK, 0 rows affected
+Records: 0  Duplicates: 0  Warnings: 0
+
++-------------------------------------------------------------------------------------------------+
+| EXPLAIN                                                                                         |
++-------------------------------------------------------------------------------------------------+
+| -> Index lookup on orders using orders_date (order_date = DATE'2025-01-12')  (cost=0.7 rows=2)
+ |
++-------------------------------------------------------------------------------------------------+
+1 row in set
+```
+
+## Building while the shop is open
+
+The packing department needs an index on the status and the date. Session A is just completing an order, B creates the index, and C wants to complete another order:
+
+<!-- run: postgres big -->
+```text
+A> BEGIN;
+BEGIN
+A> UPDATE orders SET status = 'completed' WHERE order_id = 999999;
+UPDATE 1
+B> CREATE INDEX orders_status_date ON orders (status, order_date);
+(B waits)
+C> UPDATE orders SET status = 'completed' WHERE order_id = 1000000;
+(C waits)
+A> COMMIT;
+COMMIT
+(B goes on)
+CREATE INDEX
+(C goes on)
+UPDATE 1
+```
+
+`CREATE INDEX` must not miss any row, so it locks the table against all changes. Reading goes on, but nobody can order anything until it has finished. On this table that is less than a second. On one a thousand times larger it is an outage.
+
+The transcript shows a second trap. B has to wait for A, who came first, and C has to wait behind B, although A and C do not disturb each other at all. A single forgotten transaction and an index that would take one second can stop the shop for as long as the transaction stays open. Therefore set a limit before every such command. It gives up and lets the others pass:
+
+```text
+A> BEGIN;
+BEGIN
+A> UPDATE orders SET status = 'completed' WHERE order_id = 999998;
+UPDATE 1
+B> SET lock_timeout = '500ms';
+SET
+B> CREATE INDEX orders_status_day ON orders (status, order_date);
+ERROR:  canceling statement due to lock timeout
+A> COMMIT;
+COMMIT
+```
+
+The other way is `CONCURRENTLY`:
+
+```sql
+DROP INDEX orders_status_date;
+```
+
+```text
+A> BEGIN;
+BEGIN
+A> UPDATE orders SET status = 'completed' WHERE order_id = 999997;
+UPDATE 1
+B> RESET lock_timeout;
+RESET
+B> CREATE INDEX CONCURRENTLY orders_status_date ON orders (status, order_date);
+(B waits)
+C> UPDATE orders SET status = 'completed' WHERE order_id = 999996;
+UPDATE 1
+A> COMMIT;
+COMMIT
+(B goes on)
+CREATE INDEX
+```
+
+This time C goes through at once. PostgreSQL first announces the index, so that every new change is entered into it, then reads the table, and then reads it a second time to add what has been missed in between. B still has to wait for A, because A's changes were made before the announcement, but nobody has to wait for B. The price is [two passes over the table instead of one](https://www.postgresql.org/docs/18/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY), and that the command cannot be part of a transaction. That is why migration tools need a special mark for it.
+
+It can also fail halfway. A colleague believes that no customer orders twice on the same day:
+
+<!-- run: postgres big varies: /\(\d+, \S+\)/ -->
+```sql
+CREATE UNIQUE INDEX CONCURRENTLY one_order_a_day ON orders (customer_id, order_date);
+SELECT indexrelid::regclass AS index, indisvalid AS valid, pg_size_pretty(pg_relation_size(indexrelid)) AS size
+FROM pg_index WHERE NOT indisvalid;
+```
+```text
+ERROR:  could not create unique index "one_order_a_day"
+DETAIL:  Key (customer_id, order_date)=(28018, 2024-10-13) is duplicated.
+      index      | valid |  size
+-----------------+-------+---------
+ one_order_a_day | f     | 0 bytes
+(1 row)
+```
+
+That is not so, and the remains of the index are still there. These are empty, because the build failed in the first pass. If it fails in the second, every new order is entered into an index that no query may use, and that [even enforces its rule](https://www.postgresql.org/docs/18/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY). Remove such remains with `DROP INDEX CONCURRENTLY`, and look for `indisvalid = false` whenever a migration has been interrupted. The view `pg_stat_progress_create_index` shows how far a running build has come.
+
+"Concurrently" does not mean "for free". The whole index goes through the write-ahead log, and from there to every replica:
+
+<!-- run: postgres big -->
+```sql
+DROP INDEX CONCURRENTLY one_order_a_day;
+SELECT pg_current_wal_lsn() AS before \gset
+CREATE INDEX CONCURRENTLY items_product_order ON order_items (product_id, order_id);
+SELECT pg_size_pretty(pg_relation_size('items_product_order')) AS index_size,
+       round(pg_wal_lsn_diff(pg_current_wal_lsn(), :'before') / 1024 / 1024) AS log_in_mb;
+DROP INDEX items_product_order;
+```
+```text
+DROP INDEX
+CREATE INDEX
+ index_size | log_in_mb
+------------+-----------
+ 39 MB      |        35
+(1 row)
+
+DROP INDEX
+```
+
+An index of 40 GB therefore means nearly as much for each replica to receive and to write, and as long as it does, it may lag behind. Build one index at a time, and not in the hour in which the shop earns its money.
+
+## Do indexes wear out?
+
+The pages of a new index are filled to 90%. Rows are deleted and changed, entries disappear, and the pages become emptier. This is called **bloat**. How bad it gets depends less on the amount of change than on *where* the new entries go.
+
+The program [`leaf_fill.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/05_storage_and_indexing/leaf_fill.py) walks through the lowest level of an index from the smallest to the largest value and prints how full the pages are, in ten sections. We compare the two indexes of the order lines, the primary key `(order_id, line_number)` and the index on the product:
+
+```console
+$ python -m leaf_fill order_items_pkey items_product
+index                size   filling in percent, from the smallest to the largest value
+order_items_pkey    39 MB    90  90  90  90  90  90  90  90  90  90
+items_product       12 MB    89  89  89  88  89  89  88  88  89  89
+```
+
+Now the shop clears out. The lines of all completed orders before 2025 are deleted, more than half of the table, and vacuum removes their entries:
+
+```sql
+DELETE FROM order_items USING orders
+WHERE orders.order_id = order_items.order_id AND order_date < '2025-01-01' AND status = 'completed';
+VACUUM order_items;
+```
+```text
+DELETE 1056378
+VACUUM
+```
+
+```console
+$ python -m leaf_fill order_items_pkey items_product
+index                size   filling in percent, from the smallest to the largest value
+order_items_pkey    39 MB     3   3   3   3   3   5  90  90  90  90
+items_product       12 MB    36  41  40  38  36  43  39  39  38  40
+```
+
+Neither index has become smaller. In the one on the product all pages have lost a bit more than half of their entries, because every product was sold in every year. In the primary key the old orders stand on the left. There only the cancelled ones have been left over, some 3%, and those pages are practically empty. But only practically. PostgreSQL gives a page back for other use when its *last* entry is gone, and a single cancelled order is enough to keep it.
+
+Then the shop goes on selling, about 400,000 lines in half a year:
+
+```sql
+INSERT INTO orders
+SELECT order_id + 1000000, customer_id, order_date + 184, 'completed' FROM orders WHERE order_date >= '2025-07-01';
+INSERT INTO order_items
+SELECT order_id + 1000000, line_number, product_id, quantity, unit_price_cents
+FROM order_items WHERE order_id >= (SELECT min(order_id) FROM orders WHERE order_date = '2025-07-01');
+```
+```text
+INSERT 0 221244
+INSERT 0 402490
+```
+
+```console
+$ python -m leaf_fill order_items_pkey items_product
+index                size   filling in percent, from the smallest to the largest value
+order_items_pkey    48 MB     3   3   3   3  13  90  90  90  90  90
+items_product       12 MB    64  66  64  67  66  60  69  69  68  61
+```
+
+The index on the product has not grown at all. The new sales are about the same books, so their entries go to the places that have become free. It has healed itself. The primary key has grown by almost a quarter, although the table has a third fewer lines than at the beginning. New orders have higher numbers and belong at the right end, and no new order will ever have a number from 2023. The gaps on the left will never be filled.
+
+![Filling of the pages from the smallest to the largest value, before the deletion, after it, after half a year of new sales and after a rebuild. The primary key keeps a long stretch of nearly empty pages, the index on the product fills up again](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/05_storage_and_indexing/11_index_maintenance_bloat_and_online_operations_fill.svg)
+
+So one can say in advance which index will suffer: the one whose values only grow, when old rows are deleted *with exceptions*. Without exceptions the pages become quite empty and are used again. If the values come back everywhere, an index fluctuates around two thirds full and is healthy in this state. Old versions of rows leave gaps of the same kind, and they stay until vacuum can remove them. That story is told in the note on [vacuum and bloat](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/12_write_performance_vacuum_and_bloat.md).
+
+## Rebuild, but when?
+
+For the primary key of our example a rebuild makes sense:
+
+```sql
+REINDEX INDEX CONCURRENTLY order_items_pkey;
+```
+
+```console
+$ python -m leaf_fill order_items_pkey
+index                size   filling in percent, from the smallest to the largest value
+order_items_pkey    25 MB    90  90  90  90  90  90  90  90  90  90
+```
+
+`REINDEX` without `CONCURRENTLY` blocks not only the writers. The planner looks at every index of a table before it chooses one, so [nearly all queries on the table have to wait](https://www.postgresql.org/docs/18/sql-reindex.html). The concurrent form builds a second index beside the old one and then exchanges them. It needs the space for both, and if it is interrupted, an invalid index with the ending `_ccnew` remains.
+
+The size is halved. What has been gained? Less than one might think. A search for one order needed three pages of the index before and needs three pages now, since a half-empty tree is not higher. What gets cheaper is reading long stretches, making backups, and keeping the index in memory. If none of these hurts, the bloat does not either. And rebuilding a healthy index does harm. It packs the pages to 90%, and the entries that arrive in the middle afterwards split one page after the other until the index is back at its old size.
+
+A rebuild every Sunday is therefore work without a reason. There are four good reasons: a measured gap such as the one above, for example with `pgstatindex` from the extension `pgstattuple`; a damaged index; an invalid one; and a changed setting such as `fillfactor`, which only applies to pages that are written anew. For SQL Server one often reads fixed limits for "fragmentation". Microsoft's own [guide](https://learn.microsoft.com/en-us/sql/relational-databases/indexes/reorganize-and-rebuild-indexes) advises against relying on them alone. It recommends measuring whether the queries profit at all, and points out that the improvement after a rebuild often comes from the fresh statistics, which are much cheaper to get. (SQL Server was not run for this note.)
+
+## Once a year
+
+Print the list of the first section, with the definition of each index beside it. Look for twins and beginnings of others, then for zeros, on every replica, over a period that contains the yearly reports. For each candidate find out which constraint or query it was made for, and do the rehearsal. Before you drop one, write down the command that creates it again and how long that takes, because on a large table a mistake costs hours of slow queries. Then drop one at a time, with `CONCURRENTLY`, and wait.
+
+The best time to do this work is earlier. If every index gets a comment when it is created, `COMMENT ON INDEX orders_status_date IS 'oldest open orders, packing department'`, the question of the first paragraph does not come up.
+
+## Questions
+
+<details>
+<summary>1. The view shows 40,000 scans for an index on <code>status</code>. Is that a proof that it is useful?</summary>
+
+No. It shows that the planner preferred it, not that much was gained. If the scans look for completed orders, 95% of the table, they are hardly better than none. Look at the queries behind them and at the pages. The column `idx_tup_read` of the same view helps: divided by the scans it gives the entries read each time, and a large number is a sign that the index does not narrow much down.
+
+</details>
+
+<details>
+<summary>2. A table of messages is used as a queue. Rows get increasing numbers, are processed within seconds and deleted. Will its primary key bloat?</summary>
+
+Hardly, as long as everything is processed. The entries disappear from the left, whole pages become empty, vacuum frees them, and new entries at the right end can use them. It becomes a problem if vacuum does not keep up, for example because a transaction has been open for hours, or if a few messages are never deleted. Then the pages stay, each held by one entry, and a query for the oldest message has to walk through all of them.
+
+</details>
+
+<details>
+<summary>3. Why is dropping an index and creating it again worse than <code>REINDEX CONCURRENTLY</code>, even at night?</summary>
+
+Between the two commands the index does not exist. Queries that relied on it read the whole table, and if it was unique, nothing prevents duplicates in the meantime. If one gets in, the index cannot be created again. `REINDEX CONCURRENTLY` uses the old index until the new one is complete.
+
+</details>
+
+<details>
+<summary>4. After the deletion the section of the old orders was filled to a few percent. Estimate how many entries there are on such a page, and how many cancelled orders would have been few enough to free most of the pages.</summary>
+
+A full page has 367 entries. They belong to about 200 orders with 1.8 lines each. With 3% cancelled this leaves 6 orders or 11 entries, so every page survives. A page becomes free if none of its 200 orders was cancelled, with the probability $(1-p)^{200}$. For half of the pages to become free, $p$ must be about $0.7/200=0.35$ percent, a tenth of what the shop has.
+
+</details>

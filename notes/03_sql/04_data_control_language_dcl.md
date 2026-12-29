@@ -1,234 +1,317 @@
-# DCL: Decide Who May Access the Data
+# DCL: Who May Do What
 
-**DCL** describes database privileges, such as `GRANT` and `REVOKE`. This chapter uses **PostgreSQL**, not SQLite: table privileges, role membership, object ownership, and application-user authorization are distinct layers. The goal is to trace *effective access*, not to assume a single grant is the whole security policy.
+Emil keeps the books of the bookshop, two afternoons a week. He needs the orders and the amounts. He does not need the customers' email addresses, and he must not change anything, not even by accident. So far everybody in the shop uses the same login, `shop`. It owns all tables, and whoever has its password can delete them.
 
-The bookstore might need an application that creates orders and a reporting job that only reads them. They should not necessarily have the same permissions.
+You could write Emil a note with the things that he should not do. It is safer to give him a login that *cannot* do them. Then a forgotten [`WHERE`](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/03_data_manipulation_language_dml.md) on a Friday afternoon ends with an error message and not with a day's work for somebody else. Two statements are enough for this, `GRANT` and `REVOKE`, and together they are called the **data control language**, DCL. This note uses PostgreSQL. At the end you will find what is different in MySQL, and why SQLite has nothing of the kind.
 
-## Identity is different from permission
+## A login that can do nothing
 
-**Authentication** answers “who is connecting?” **Authorization** answers “what may this identity do?” Successfully logging in does not mean that every table or operation should be available.
+PostgreSQL calls users **roles**, for a reason that we shall see soon. A new one may knock at the door, but all rooms are locked:
 
-A **role** is a named database identity or collection of privileges, depending on the engine. Assigning privileges to a role can avoid repeating the same grants for every reporting user.
-
-The commands in this note use **PostgreSQL**, where roles can have login ability or serve as privilege groups. SQLite has no equivalent built-in `GRANT`/`REVOKE` user system; its access is managed by the application and operating-system file permissions.
-
-## Grant a narrowly defined reading role
-
-Assume a PostgreSQL database named `bookstore`, a schema named `public`, and a `public.orders` table. A **schema** here is a namespace grouping objects inside the database. Run administrative commands only through an account permitted to issue these grants.
-
+<!-- run: postgres -->
 ```sql
-CREATE ROLE report_reader;
-GRANT CONNECT ON DATABASE bookstore TO report_reader;
-GRANT USAGE ON SCHEMA public TO report_reader;
-GRANT SELECT ON TABLE public.orders TO report_reader;
+CREATE ROLE emil LOGIN;
 ```
 
-The separate privileges have separate purposes: connect to this database, refer to objects in this schema, and read this table. The example role is a group without login ability; an existing reporting login must be granted membership to use it.
-
-```sql
--- Assume reporting_login is an existing login role.
-GRANT report_reader TO reporting_login;
+```console
+$ psql -U emil -c "SELECT count(*) FROM orders"
+ERROR:  permission denied for table orders
 ```
 
-No insert, update, or delete privilege is granted by these statements. However, the login may obtain additional privileges through other roles, ownership, or privileges granted to `PUBLIC`. PostgreSQL `PUBLIC` means all roles; it is different from the `public` schema.
+Two questions have been answered here. "Is this Emil?" is **authentication**. On our practice server everybody who works on the same computer is believed. On a real one Emil needs a password, which he sets with `\password` in `psql`, and the server's configuration says from where he may connect. "May Emil do this?" is **authorization**, and that is the subject of this note. The error message shows that the second question is separate: he came in, and still he may not read.
 
-## Trace effective access before calling a revoke complete
+In the examples that follow, SQL without a prompt is what the owner of the shop types. The lines with `psql -U emil` are Emil's.
 
-```sql
-REVOKE SELECT ON TABLE public.orders FROM report_reader;
-```
+## Exactly this, and nothing else
 
-This removes that grant from that role. It is not an absolute ban: another applicable grant or ownership may still permit reading. To audit access, inspect all relevant roles and privilege sources.
-
-Grants on existing tables also do not automatically establish the policy for every future table. Default privileges are a separate engine-specific mechanism controlled by the role creating those objects.
-
-## Database privileges are not the whole application policy
-
-The database connection may be shared by many bookstore customers through one application identity. Giving that identity access to orders does not mean every customer should see every order.
-
-The application must check whose order is being requested, or use a suitable database row-level policy. A **row-level policy** governs which rows may be accessed, rather than only whether the table as a whole can be queried. Its design must account for how authenticated customer identity reaches the database.
-
-**Incorrect:** “The application role has `SELECT` on `orders`, therefore customer 1 can safely query any row through that role.”
-
-**Correct:** enforce the *requesting customer's* authorization in trusted application code or an appropriately configured row-level-security policy, independently of the table-level grant. For example, an order-history query can be scoped to a customer ID **derived from the authenticated session**, not an untrusted ID supplied by the requester:
+A grant names an action, a table and a role:
 
 ```sql
--- Shape of a parameterized, application-authorized query.
-SELECT order_id, customer_id, order_date
-FROM orders
-WHERE customer_id = ?;
+GRANT SELECT ON orders, order_items TO emil;
+GRANT SELECT (customer_id, name) ON customers TO emil;
 ```
 
-The `?` placeholder is SQLite/driver-style syntax shown for the concept; PostgreSQL client libraries often use a different parameter convention. A filter alone is not authorization if the caller can choose someone else's customer ID. Database row-level security can enforce this boundary closer to the data when its identity mapping is correctly designed.
+```console
+$ psql -U emil -c "SELECT order_id, sum(quantity * unit_price_cents) AS cents FROM order_items GROUP BY order_id ORDER BY order_id"
+ order_id | cents
+----------+-------
+      101 |  5500
+      102 |  1500
+      103 |  5000
+(3 rows)
+$ psql -U emil -c "UPDATE orders SET status = 'completed'"
+ERROR:  permission denied for table orders
+$ psql -U emil -c "SELECT name FROM customers WHERE customer_id = 1"
+ name
+-------
+ Alice
+(1 row)
+$ psql -U emil -c "SELECT * FROM customers"
+ERROR:  permission denied for table customers
+```
 
-## Separate runtime, reporting, and migration credentials
+He can add up the orders and change none of them. Of the customers he sees two columns. The star stands for all columns, including `email`, so it is refused as a whole. The message does not say which column was the problem, so remember this case when a query fails that "worked yesterday": perhaps the table has got a new column since then.
 
-**Least privilege** means granting only the access needed for a job. A reporting process usually does not need schema modification. A checkout application generally should not use the database administrator's identity.
+The most common actions are `SELECT`, `INSERT`, `UPDATE`, `DELETE` and, for functions, `EXECUTE`. Everything that has not been granted is forbidden.
 
-Separate migration credentials from routine application credentials. A migration changes tables; normal checkout uses the already defined tables. Keeping those jobs separate reduces the authority available to an unintended query or compromised application.
+## A right that is not enough
 
-## Try permissions on a complete PostgreSQL practice object
-
-SQLite does not implement this role system. Run the following in a disposable **PostgreSQL** database as an administrator or a role allowed to create schemas and roles. The role names must not already exist:
+On Saturdays Emil counts the books on the shelf and corrects the stock. So he may change this one column:
 
 ```sql
--- PostgreSQL
-CREATE SCHEMA dcl_practice;
-CREATE TABLE dcl_practice.order_summary (
-    order_id INTEGER PRIMARY KEY,
-    total_cents BIGINT NOT NULL
-);
-INSERT INTO dcl_practice.order_summary VALUES (101, 5500), (103, 5000);
-CREATE ROLE dcl_practice_reader NOLOGIN;
-GRANT USAGE ON SCHEMA dcl_practice TO dcl_practice_reader;
-GRANT SELECT ON dcl_practice.order_summary TO dcl_practice_reader;
-
-SET ROLE dcl_practice_reader;
-SELECT order_id, total_cents
-FROM dcl_practice.order_summary
-ORDER BY order_id;
-RESET ROLE;
+GRANT UPDATE (stock) ON products TO emil;
 ```
 
-Input (`dcl_practice.order_summary`):
+```console
+$ psql -U emil -c "UPDATE products SET stock = 9 WHERE product_id = 10"
+ERROR:  permission denied for table products
+$ psql -U emil -c "BEGIN; UPDATE products SET stock = 9; ROLLBACK"
+BEGIN
+UPDATE 3
+ROLLBACK
+```
 
-| order_id | total_cents |
-| ---: | ---: |
-| 101 | 5500 |
-| 103 | 5000 |
-
-Result for the reader:
-
-| order_id | total_cents |
-| ---: | ---: |
-| 101 | 5500 |
-| 103 | 5000 |
-
-`SET ROLE` changes the active role for the session; it does not create a network login or change the underlying session's login identity. The administrator can switch to this practice role for the test. An ordinary application login needs an authorized membership before it can use another role.
-
-`USAGE` lets the role resolve objects in this schema. `SELECT` lets it read this table. Neither grant lets it insert orders. To observe a denied operation, switch roles again and run this statement **separately**, outside a transaction block:
+The careful statement for one book is refused, and the one that ruins all three books is allowed. It looks absurd, but it follows from the rules. `WHERE product_id = 10` has to *read* a column, and reading is a right of its own. The second statement reads nothing. `stock = stock - 1` would be refused too, because it reads the old stock. Whoever may change rows must usually be able to read them:
 
 ```sql
--- PostgreSQL; expected permission error
-SET ROLE dcl_practice_reader;
-INSERT INTO dcl_practice.order_summary VALUES (104, 1500);
+GRANT SELECT ON products TO emil;
 ```
 
-The insert should fail with a permission error. Run `RESET ROLE;` afterward. If a client automatically wraps the test in a transaction, roll back the failed transaction before resetting the role. A read-only job should fail visibly when it accidentally attempts a write, rather than obtaining broad privileges to conceal the mistake.
+A similar surprise comes with numbers that are counted up. A column of the older type `SERIAL` takes its numbers from a separate object, a sequence, and `INSERT` on the table does not include the right to use it. The answer is then `permission denied for sequence`. With `GENERATED ALWAYS AS IDENTITY`, as in the [note on DDL](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/02_data_definition_language_ddl.md), no extra right is needed.
 
-## Separate login identity from a job's privileges
+## Rights for a job, not for a person
 
-A role can represent a collection of permissions without having login rights. A login can then receive that role. This supports changing a job's access in one place instead of granting every table separately to every person:
+Next year somebody else will do the books, and then all these grants have to be found and repeated. It is better to give them to the job. In PostgreSQL a job is a role like a user, only without `LOGIN`, and a role can be granted to another role. Hence the common name.
 
 ```sql
--- PostgreSQL; creates a role, not a configured connection
-CREATE ROLE dcl_practice_job LOGIN;
-GRANT dcl_practice_reader TO dcl_practice_job;
+CREATE ROLE accounting;
+GRANT SELECT ON orders, order_items, products TO accounting;
+GRANT accounting TO emil;
 ```
 
-The role has no password configured here. PostgreSQL authentication is governed by server configuration; `LOGIN` alone does not guarantee a connection is possible. Provision credentials through the system's secret-handling process. In an interactive `psql` session, `\password dcl_practice_job` prompts for a password without putting a literal secret in a saved SQL file.
+Emil is now a member of `accounting` and has all rights of this role in addition to his own. His successor will need a single line.
 
-A service account should represent a service rather than a shared human identity. Human access, deployment access, reporting access, and normal application access have different needs. For example, a migration role may need to alter tables while a web application's role only needs selected reads and writes. If a query endpoint is compromised, the application's restricted database role reduces the actions available through that connection.
+## The right that would not go away
 
-Role inheritance and the permission to switch roles have configurable behavior, including membership options in recent PostgreSQL versions. Verify the actual login using the intended connection path; an administrator successfully reading a table is not evidence that a reporting login has the right grants.
-
-## Existing tables and future tables are different scopes
-
-A grant on existing objects does not automatically cover tables created next week. PostgreSQL can set defaults for objects a specific owner creates:
+Emil's own right to read the orders is no longer needed, and the owner tidies up. Some months later he moves to the sales counter, leaves accounting, and should not see the orders any more:
 
 ```sql
--- PostgreSQL; run as the role that will create the tables
-ALTER DEFAULT PRIVILEGES IN SCHEMA dcl_practice
-GRANT SELECT ON TABLES TO dcl_practice_reader;
+REVOKE SELECT ON orders FROM emil;
+SELECT has_table_privilege('emil', 'orders', 'SELECT') AS may_read;
+REVOKE accounting FROM emil;
+SELECT has_table_privilege('emil', 'orders', 'SELECT') AS may_read;
+```
+```text
+REVOKE
+ may_read
+----------
+ t
+(1 row)
 
-CREATE TABLE dcl_practice.daily_totals (
-    report_date DATE PRIMARY KEY,
-    total_cents BIGINT NOT NULL
-);
-INSERT INTO dcl_practice.daily_totals VALUES ('2025-01-12', 6500);
-
-SET ROLE dcl_practice_reader;
-SELECT report_date, total_cents FROM dcl_practice.daily_totals;
-RESET ROLE;
+REVOKE ROLE
+ may_read
+----------
+ f
+(1 row)
 ```
 
-Input (`dcl_practice.daily_totals`):
-
-| report_date | total_cents |
-| --- | ---: |
-| 2025-01-12 | 6500 |
-
-Result for the reader:
-
-| report_date | total_cents |
-| --- | ---: |
-| 2025-01-12 | 6500 |
-
-These defaults belong to the creating role and affect future objects. They do not retroactively change every existing table, and they do not automatically apply to tables created by a different owner. If a deployment pipeline creates tables under another role, configure that owner's defaults deliberately.
-
-An insert using a generated sequence can require sequence permissions in addition to table permissions. Grant the specific capabilities a writer needs; adding `ALL` merely because one sequence call failed is a much wider change.
-
-## Trace effective access before revoking it
-
-Permissions can arrive through direct grants, role memberships, ownership, or `PUBLIC`. In PostgreSQL, `PUBLIC` represents all roles, including future roles. Revoking a grant from one role does not remove a permission it still inherits through another path.
+After the first `REVOKE` he can still read, because the right also came through `accounting`. After the second he cannot. Then a colleague writes a small web page for the opening hours and the state of an order. She gets a "permission denied", looks for help on the internet, and finds a line that makes the message go away:
 
 ```sql
--- PostgreSQL
-SELECT has_table_privilege(
-    'dcl_practice_reader', 'dcl_practice.order_summary', 'SELECT'
-) AS may_read;
-
-REVOKE SELECT ON dcl_practice.order_summary FROM dcl_practice_reader;
-
-SELECT has_table_privilege(
-    'dcl_practice_reader', 'dcl_practice.order_summary', 'SELECT'
-) AS may_read;
+GRANT SELECT ON orders TO PUBLIC;
+REVOKE SELECT ON orders FROM emil;
+SELECT has_table_privilege('emil', 'orders', 'SELECT') AS may_read;
+```
+```text
+GRANT
+REVOKE
+ may_read
+----------
+ t
+(1 row)
 ```
 
-In this isolated setup, the first query returns:
+`PUBLIC` is everybody, including roles that will be created next year. The `REVOKE` for Emil reports success and changes nothing.
 
-| may_read |
-| --- |
-| true |
+![Three ways from Emil to the table orders: a grant to himself, one through the role accounting, one through PUBLIC. A table shows after each statement which of them are open and whether Emil may read](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/03_sql/04_data_control_language_dcl_paths.svg)
 
-After the revoke, the second query returns:
-
-| may_read |
-| --- |
-| false |
-
-On a live database, inspect other paths if the answer remains true. Object owners normally retain powers that an ordinary grantee lacks, and superusers are unsuitable for testing a restricted account.
-
-`WITH GRANT OPTION` permits a grantee to grant a privilege onward. Use it only when delegation is intended. Revoking delegated privileges can involve dependencies and cascading revocation. Keep the ownership and grant chain understandable instead of treating every role as an independent list of permissions.
-
-## Clean up the practice roles
-
-Reset the role before cleanup. Remove the defaults and membership that would otherwise retain dependencies:
+A `REVOKE` takes back one grant. It does not forbid anything, and there is no statement in PostgreSQL that does. A right exists as long as one way to it is open. So never check a revoke by its answer. Ask for the effect with `has_table_privilege`, or try it with the login in question, and look at the list of grants:
 
 ```sql
--- PostgreSQL; use the same creating administrator as above
-RESET ROLE;
-ALTER DEFAULT PRIVILEGES IN SCHEMA dcl_practice
-REVOKE SELECT ON TABLES FROM dcl_practice_reader;
-REVOKE dcl_practice_reader FROM dcl_practice_job;
-DROP TABLE dcl_practice.daily_totals;
-DROP TABLE dcl_practice.order_summary;
-DROP SCHEMA dcl_practice;
-DROP ROLE dcl_practice_job;
-DROP ROLE dcl_practice_reader;
+\dp orders
+```
+```text
+                              Access privileges
+ Schema |  Name  | Type  | Access privileges  | Column privileges | Policies
+--------+--------+-------+--------------------+-------------------+----------
+ public | orders | table | shop=arwdDxtm/shop+|                   |
+        |        |       | accounting=r/shop +|                   |
+        |        |       | =r/shop            |                   |
+(1 row)
 ```
 
-The explicit cleanup is preferable for this exercise to an indiscriminate `DROP OWNED` against a real account. That command can affect objects the role owns as well as its grants.
+Each line reads "who = what / given by whom". The letters are `r` for read, `a` for append, that is `INSERT`, `w` for write, that is `UPDATE`, `d` for `DELETE` and [some more](https://www.postgresql.org/docs/18/ddl-priv.html). The line that begins with `=` has no name in front: it is `PUBLIC`.
 
-MySQL accounts include a user and host component, so `'reporter'@'localhost'` and `'reporter'@'%'` describe different connection scopes. SQL Server distinguishes server logins from database users. These systems solve related access problems, but PostgreSQL role commands cannot be assumed to configure either one.
+```sql
+REVOKE SELECT ON orders FROM PUBLIC;
+```
 
-References: [PostgreSQL privileges](https://www.postgresql.org/docs/current/ddl-priv.html), [default privileges](https://www.postgresql.org/docs/current/sql-alterdefaultprivileges.html), and [role membership](https://www.postgresql.org/docs/current/role-membership.html).
+## The table of next week
 
-## Check your understanding
+The owner makes a table for vouchers. May the accounting role read it?
 
-1. How are authentication and authorization different?
-2. Why does reading a PostgreSQL table involve more than a `SELECT` grant alone?
-3. Why might revoking one role's grant leave a user's access intact?
-4. Why does a shared application connection still need a customer-level access policy?
+```sql
+CREATE TABLE vouchers (code TEXT PRIMARY KEY, cents INTEGER NOT NULL);
+SELECT has_table_privilege('accounting', 'vouchers', 'SELECT') AS may_read;
+```
+```text
+CREATE TABLE
+ may_read
+----------
+ f
+(1 row)
+```
 
-Continue with [transaction control](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/05_transaction_control_language_tcl.md) to decide which authorized changes must succeed together.
+No. A grant is for the tables that exist at that moment. That is also true for the convenient `GRANT SELECT ON ALL TABLES IN SCHEMA public`, whose "all" means all of today. For the future there is a second statement:
+
+```sql
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO accounting;
+CREATE TABLE refunds (order_id INTEGER REFERENCES orders (order_id), cents INTEGER NOT NULL);
+SELECT has_table_privilege('accounting', 'vouchers', 'SELECT') AS vouchers,
+       has_table_privilege('accounting', 'refunds', 'SELECT') AS refunds;
+```
+```text
+ALTER DEFAULT PRIVILEGES
+CREATE TABLE
+ vouchers | refunds
+----------+---------
+ f        | t
+(1 row)
+```
+
+It holds for tables that come later and leaves the old ones alone. There is one more condition, which is easily overlooked: it applies only to tables that are created *by the role that has given the order*. If a deployment script creates its tables with another login, that login needs its own default.
+
+Is it a good idea at all? Think of the opposite case. A table with salaries is created next month, and accounting can read it from its first second without anybody having decided so. For a role that only reads the public catalogue the default is convenient. For everything else it is safer to write the grants next to the `CREATE TABLE`.
+
+## The owner has no limits
+
+Whoever creates a table owns it, and the owner may read, change and drop it without any grant. A superuser is not checked at all. So the most useful grant in a shop is often a missing one: the web program must not log in as the owner. It needs a role of its own, which can do what a checkout does.
+
+```sql
+CREATE ROLE web LOGIN;
+GRANT SELECT ON customers, products TO web;
+GRANT UPDATE (stock) ON products TO web;
+GRANT SELECT, INSERT ON orders, order_items TO web;
+```
+
+```console
+$ psql -U web -c "UPDATE products SET stock = stock - 1 WHERE product_id = 10 AND stock >= 1"
+UPDATE 1
+$ psql -U web -c "UPDATE products SET price_cents = 1 WHERE product_id = 10"
+ERROR:  permission denied for table products
+$ psql -U web -c "DROP TABLE orders"
+ERROR:  must be owner of table orders
+```
+
+If an attacker finds a hole in the web program, this list is what he can do. It is much shorter than what `shop` can do. Three logins are a good start: the owner, used only for changes to the tables, one for the program, and one for reports. How to plan such roles for a whole company, with the people who come and go, is the subject of the note on [identity and access control](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/08_identity_authentication_and_access_control.md).
+
+A [view](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/06_joins_subqueries_and_views.md) lets somebody see a result without seeing the tables, because it reads them with the rights of *its* owner:
+
+```sql
+CREATE VIEW sales_per_book AS
+SELECT product_id, sum(quantity) AS copies FROM order_items GROUP BY product_id;
+GRANT SELECT ON sales_per_book TO emil;
+REVOKE SELECT ON order_items FROM emil;
+```
+
+```console
+$ psql -U emil -c "SELECT * FROM sales_per_book ORDER BY product_id"
+ product_id | copies
+------------+--------
+         10 |      3
+         20 |      3
+(2 rows)
+$ psql -U emil -c "SELECT * FROM order_items"
+ERROR:  permission denied for table order_items
+```
+
+He gets the sums and not the single orders. This is useful when you want it, and a hole when you do not think of it: anybody who may read the view sees what is in it, whatever the tables say. With `WITH (security_invoker = true)` the view uses the rights of the person who asks.
+
+## What a table grant cannot say
+
+The role `web` may read `orders`, all of them, since the program serves all customers. Whether Alice may see order 103, which is Bob's, is a question about a row, and no `GRANT SELECT` answers it. The program has to add the condition `customer_id = 1`, and this 1 must come from Alice's login, never from the address of the page, where she could type a 2. PostgreSQL can also check this itself with policies for rows, which are part of the note on [access control](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/08_identity_authentication_and_access_control.md).
+
+A grant also says nothing about what happens to the data afterwards. If Emil may read the customers, he may also copy them.
+
+## MySQL and SQLite
+
+In MySQL an account has two parts, a name and the place from which it connects, so `emil@localhost` and `emil@'%'` are two accounts with separate rights. Grants can be given for a whole database at once. Then somebody wants an exception:
+
+<!-- run: mysql -->
+```sql
+CREATE USER emil@localhost;
+GRANT SELECT ON shop.* TO emil@localhost;
+REVOKE SELECT ON shop.customers FROM emil@localhost;
+SHOW GRANTS FOR emil@localhost;
+```
+```text
+Query OK, 0 rows affected
+
+Query OK, 0 rows affected
+
+ERROR 1147 (42000): There is no such grant defined for user 'emil' on host 'localhost' on table 'customers'
+
++------------------------------------------------+
+| Grants for emil@localhost                      |
++------------------------------------------------+
+| GRANT USAGE ON *.* TO `emil`@`localhost`       |
+| GRANT SELECT ON `shop`.* TO `emil`@`localhost` |
++------------------------------------------------+
+2 rows in set
+```
+
+"All tables of `shop`" is one grant, and nothing can be cut out of it. MySQL at least says so, where PostgreSQL would have reported a silent success. The cure is the same in both: grant the tables that are needed one by one.
+
+SQLite has no roles and no `GRANT`:
+
+<!-- run: sqlite -->
+```sql
+GRANT SELECT ON orders TO emil;
+```
+```text
+Parse error: near "GRANT": syntax error
+  GRANT SELECT ON orders TO emil;
+  ^--- error here
+```
+
+The database is a file, and whoever can read the file can read everything in it. The rights of the operating system decide.
+
+## Questions
+
+<details>
+<summary>1. Emil leaves, and <code>DROP ROLE emil</code> answers that the role "cannot be dropped because some objects depend on it". What are these objects, and what do you do?</summary>
+
+They are the grants to him, and tables if he has created any. `REASSIGN OWNED BY emil TO shop` hands his tables over, `DROP OWNED BY emil` then removes his remaining rights, and after that the role can go. The order matters: `DROP OWNED` alone would also drop the tables that belong to him. If all his rights had come through `accounting`, there would be nothing to clean up.
+
+</details>
+
+<details>
+<summary>2. A role has <code>INSERT</code> on a table but not <code>SELECT</code>. Is that ever useful?</summary>
+
+Yes, for everything that is only written down, such as a log of price changes or the messages of a contact form. The program can add entries and cannot read what others have written, nor change it afterwards. Note that `INSERT ... RETURNING` needs the right to read as well, and so does `ON CONFLICT DO UPDATE`, which looks at the existing row.
+
+</details>
+
+<details>
+<summary>3. <code>GRANT SELECT ON orders TO emil WITH GRANT OPTION</code> allows Emil to pass the right on. He gives it to Fatima. What should happen to her right when his is revoked?</summary>
+
+PostgreSQL refuses the plain `REVOKE` and says that dependent privileges exist. With `CASCADE` it takes both away. Neither is pleasant, because the owner may not even know Fatima. If only the owner hands out rights, and only to roles for jobs, the question does not arise.
+
+</details>
+
+<details>
+<summary>4. The web program fails with "permission denied for table reviews", one minute after a new version has gone live. The new table was created by the script of the new version. What are two ways to prevent this next time?</summary>
+
+Write the `GRANT` into the same script, directly after `CREATE TABLE`, so that the table and its rights arrive together. Or let the owner set `ALTER DEFAULT PRIVILEGES` once, and make sure that the script runs with the same role that has set it. And run the tests with the login of the web program, not with the owner's. With the owner's login such a fault can never show up.
+
+</details>

@@ -1,332 +1,461 @@
 # Partitioning
 
-Partitioning splits one logical table into smaller physical pieces according to a declared key. **Partition pruning** can reduce query work when the filter identifies relevant pieces; it is not automatic for every query and does not replace suitable indexes. Partition management can also make retention and bulk removal simpler, subject to engine-specific locking, storage, and backup behavior.
+It is January 2026, and the bookshop may throw away the orders of 2023. That is 263,588 rows out of a million, and a single `DELETE` will do. We try it on a copy of the table, and we note how much the server writes to its [log](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/07_crash_recovery_in_databases.md):
 
-## What do we mean by Partitioning?
+<!-- run: postgres big -->
+```sql
+CREATE TABLE orders_plain (LIKE orders INCLUDING ALL);
+INSERT INTO orders_plain SELECT * FROM orders;
+CREATE INDEX ON orders_plain (customer_id);
+VACUUM ANALYZE orders_plain;
+SELECT pg_size_pretty(pg_table_size('orders_plain')) AS table_size,
+       pg_size_pretty(pg_indexes_size('orders_plain')) AS index_size;
 
-Imagine a colossal table that stores millions of rows. Searching through this massive table every time can be time-consuming and inefficient. Partitioning slices the table into smaller sections based on specific criteria, allowing the database engine to quickly locate and retrieve the data it needs.
-
+SELECT pg_current_wal_insert_lsn() AS start \gset
+DELETE FROM orders_plain WHERE order_date < '2024-01-01';
+VACUUM orders_plain;
+SELECT pg_size_pretty(pg_table_size('orders_plain')) AS table_size,
+       pg_size_pretty(pg_indexes_size('orders_plain')) AS index_size,
+       pg_size_pretty(pg_current_wal_insert_lsn() - :'start') AS log_written;
 ```
-+----------------------------------------------+
-|                 Large Table                  |
-+----------------------------------------------+
-|         |         |         |        |       |
-| Part 1  | Part 2  | Part 3  | Part 4 |  ...  |
-|         |         |         |        |       |
-+---------+---------+---------+--------+-------+
-| Rows 1- | Rows    | Rows    | Rows   |       |
-| 2000    | 2001-   | 4001-   | 6001-  |       |
-|         | 4000    | 6000    | 8000   |       |
-+---------+---------+---------+--------+-------+
+```text
+CREATE TABLE
+INSERT 0 1000000
+CREATE INDEX
+VACUUM
+ table_size | index_size
+------------+------------
+ 50 MB      | 29 MB
+(1 row)
+
+DELETE 263588
+VACUUM
+ table_size | index_size | log_written
+------------+------------+-------------
+ 50 MB      | 29 MB      | 17 MB
+(1 row)
 ```
 
-In this diagram, the large table is divided into multiple parts. Part 1 contains rows 1 to 2000, Part 2 holds rows 2001 to 4000, and so on. This approach allows the database to target specific partitions during queries, reducing the amount of data it needs to process.
+A quarter of the rows is gone, and the files are as large as before. The server has marked each row as deleted, has written a log record for each, and the cleaning has gone through the table and both indexes. New orders will fill the holes, but the disk gets nothing back, for reasons that the note on [vacuum and bloat](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/12_write_performance_vacuum_and_bloat.md) explains.
 
-## Purpose of Partitioning
+It would be easier if the orders of 2023 lived in a table of their own. Then we could throw away the table. **Partitioning** makes this possible without changing the queries: many tables that look like one.
 
-The main goal of partitioning is to optimize database performance and enhance manageability, especially for large tables. By dividing a table into smaller partitions, queries can execute more efficiently because they only need to access the relevant partitions. This reduces query response times and improves overall system performance.
+## A table made of tables
 
-Partitioning also simplifies maintenance tasks. For example, if you need to archive data from a certain time period, you can easily identify and handle the specific partition without affecting the rest of the table. This makes tasks like backups, archiving, and purging more straightforward and less disruptive.
+<!-- run: postgres big -->
+```sql
+CREATE TABLE orders_by_year (
+    order_id    INTEGER NOT NULL,
+    customer_id INTEGER NOT NULL,
+    order_date  DATE NOT NULL,
+    status      VARCHAR(20) NOT NULL DEFAULT 'open'
+) PARTITION BY RANGE (order_date);
 
-## Types of Partitioning
+CREATE TABLE orders_2023 PARTITION OF orders_by_year FOR VALUES FROM ('2023-01-01') TO ('2024-01-01');
+CREATE TABLE orders_2024 PARTITION OF orders_by_year FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+CREATE TABLE orders_2025 PARTITION OF orders_by_year FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
 
-There are several partitioning methods, each suited to different types of data and query patterns. Let's explore some of the most common partitioning strategies.
+INSERT INTO orders_by_year SELECT * FROM orders;
+CREATE INDEX ON orders_by_year (customer_id);
+VACUUM ANALYZE orders_by_year;
 
-### Range Partitioning
+SELECT relname, reltuples::integer AS rows, pg_relation_size(oid) / 8192 AS pages, pg_size_pretty(pg_relation_size(oid)) AS size
+FROM pg_class WHERE relname IN ('orders_by_year', 'orders_2023', 'orders_2024', 'orders_2025') ORDER BY relname;
+```
+```text
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1000000
+CREATE INDEX
+VACUUM
+    relname     |  rows   | pages |  size
+----------------+---------+-------+---------
+ orders_2023    |  263588 |  1679 | 13 MB
+ orders_2024    |  334222 |  2129 | 17 MB
+ orders_2025    |  402190 |  2562 | 20 MB
+ orders_by_year | 1000000 |     0 | 0 bytes
+(4 rows)
+```
 
-Range partitioning splits a table based on a range of values in a particular column. This method is ideal for time-based data or continuous numerical data. For instance, you might partition sales data by date or customer data by age groups.
+`orders_by_year` has no pages at all. It is a name, a list of columns and a rule. The column in the rule, here `order_date`, is the **partition key**. The three **partitions** are ordinary tables, each with its own file and its own part of the index. The first bound belongs to the partition and the second does not, so that New Year's Day falls into exactly one of them. We insert into the big table, and PostgreSQL puts each row into the right one. If somebody corrects the date of an order from December to January, the row moves to the other table.
 
-Consider the following employee table:
+Now the old year goes in one line:
 
-| ID  | Name  | Department | Hire Date  |
-|-----|-------|------------|------------|
-| 1   | Alice | HR         | 2020-01-15 |
-| 2   | Bob   | IT         | 2021-03-22 |
-| 3   | Carol | HR         | 2019-06-30 |
-| 4   | David | IT         | 2020-11-01 |
-| 5   | Eve   | Finance    | 2021-07-14 |
-| 6   | Frank | HR         | 2018-12-12 |
-| 7   | Grace | IT         | 2021-05-05 |
-| 8   | Heidi | Finance    | 2020-08-23 |
-| 9   | Ivan  | HR         | 2019-10-10 |
-| 10  | Judy  | IT         | 2020-02-28 |
+<!-- run: postgres big varies: /\d+ (kB|bytes)/ -->
+```sql
+SELECT pg_current_wal_insert_lsn() AS start \gset
+ALTER TABLE orders_by_year DETACH PARTITION orders_2023 CONCURRENTLY;
+SELECT pg_size_pretty(pg_current_wal_insert_lsn() - :'start') AS log_written;
+SELECT count(*) FROM orders_by_year;
+SELECT count(*) FROM orders_2023;
+```
+```text
+ALTER TABLE
+ log_written
+-------------
+ 21 kB
+(1 row)
 
-Using range partitioning on the "Hire Date" column, we can divide this table into partitions based on the year employees were hired.
+ count
+--------
+ 736412
+(1 row)
 
-**Partition 1: Hire Dates Before 2020**
+ count
+--------
+ 263588
+(1 row)
+```
 
-| ID | Name  | Department | Hire Date  |
-|----|-------|------------|------------|
-| 3  | Carol | HR         | 2019-06-30 |
-| 6  | Frank | HR         | 2018-12-12 |
-| 9  | Ivan  | HR         | 2019-10-10 |
+Kilobytes instead of megabytes, and it would be hardly more for a billion rows, since only entries in the catalog have changed. `orders_2023` is an independent table again. We can keep it for a while, save it with `pg_dump -t orders_2023`, and drop it. Then its 13 MB return to the disk at once.
 
-**Partition 2: Hire Dates in 2020**
+Without `CONCURRENTLY` the command needs a lock that [nobody else may share](https://www.postgresql.org/docs/18/ddl-partitioning.html#DDL-PARTITIONING-DECLARATIVE-MAINTENANCE). It would wait for the last long report, and every new customer would [wait behind it](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/01_shared_vs_exclusive_locks.md#the-table-has-locks-as-well). With `CONCURRENTLY` it still waits for the report, but the others go on. For the rest of the note we want the year back:
 
-| ID  | Name  | Department | Hire Date  |
-|-----|-------|------------|------------|
-| 1   | Alice | HR         | 2020-01-15 |
-| 4   | David | IT         | 2020-11-01 |
-| 8   | Heidi | Finance    | 2020-08-23 |
-| 10  | Judy  | IT         | 2020-02-28 |
+<!-- run: postgres big -->
+```sql
+ALTER TABLE orders_by_year ATTACH PARTITION orders_2023 FOR VALUES FROM ('2023-01-01') TO ('2024-01-01');
+```
 
-**Partition 3: Hire Dates After 2020**
+## Which parts are read?
 
-| ID | Name  | Department | Hire Date  |
-|----|-------|------------|------------|
-| 2  | Bob   | IT         | 2021-03-22 |
-| 5  | Eve   | Finance    | 2021-07-14 |
-| 7  | Grace | IT         | 2021-05-05 |
-
-With this setup, queries targeting employees hired in a specific year can quickly access the relevant partition, improving query performance.
-
-### List Partitioning
-
-List partitioning divides a table based on a predefined list of values in a column. It's suitable for categorical data, such as departments or regions.
-
-Using the same employee table, we can partition it based on the "Department" column.
-
-**Partition 1: HR Department**
-
-| ID | Name  | Department | Hire Date  |
-|----|-------|------------|------------|
-| 1  | Alice | HR         | 2020-01-15 |
-| 3  | Carol | HR         | 2019-06-30 |
-| 6  | Frank | HR         | 2018-12-12 |
-| 9  | Ivan  | HR         | 2019-10-10 |
-
-**Partition 2: IT Department**
-
-| ID | Name  | Department | Hire Date  |
-|----|-------|------------|------------|
-| 2  | Bob   | IT         | 2021-03-22 |
-| 4  | David | IT         | 2020-11-01 |
-| 7  | Grace | IT         | 2021-05-05 |
-| 10 | Judy  | IT         | 2020-02-28 |
-
-**Partition 3: Finance Department**
-
-| ID | Name  | Department | Hire Date  |
-|----|-------|------------|------------|
-| 5  | Eve   | Finance    | 2021-07-14 |
-| 8  | Heidi | Finance    | 2020-08-23 |
-
-List partitioning allows queries that target a specific department to access only the relevant partition, reducing query execution time.
-
-### Hash Partitioning
-
-Hash partitioning uses a hash function on a column to distribute rows evenly across partitions. This method is useful when there's no clear range or list partitioning criteria and helps balance the data load.
-
-Suppose we apply a hash function to the "ID" column using modulus 3 (hash(ID) mod 3). This will assign each row to one of three partitions.
-
-**Partition 1: hash(ID) mod 3 = 1**
-
-| ID  | Name  | Department | Hire Date  |
-|-----|-------|------------|------------|
-| 1   | Alice | HR         | 2020-01-15 |
-| 4   | David | IT         | 2020-11-01 |
-| 7   | Grace | IT         | 2021-05-05 |
-| 10  | Judy  | IT         | 2020-02-28 |
-
-**Partition 2: hash(ID) mod 3 = 2**
-
-| ID | Name  | Department | Hire Date  |
-|----|-------|------------|------------|
-| 2  | Bob   | IT         | 2021-03-22 |
-| 5  | Eve   | Finance    | 2021-07-14 |
-| 8  | Heidi | Finance    | 2020-08-23 |
-
-**Partition 3: hash(ID) mod 3 = 0**
-
-| ID | Name  | Department | Hire Date  |
-|----|-------|------------|------------|
-| 3  | Carol | HR         | 2019-06-30 |
-| 6  | Frank | HR         | 2018-12-12 |
-| 9  | Ivan  | HR         | 2019-10-10 |
-
-Hash partitioning ensures that data is evenly distributed, which can improve performance for queries that access data randomly.
-
-### Key Partitioning
-
-Key partitioning is similar to hash partitioning but specifically uses the primary key columns for the hash function. This method is effective when queries frequently access data based on primary keys.
-
-Using the employee table, we can partition it based on ranges of the "ID" primary key.
-
-**Partition 1: IDs 1-3**
-
-| ID  | Name  | Department | Hire Date  |
-|-----|-------|------------|------------|
-| 1   | Alice | HR         | 2020-01-15 |
-| 2   | Bob   | IT         | 2021-03-22 |
-| 3   | Carol | HR         | 2019-06-30 |
-
-**Partition 2: IDs 4-6**
-
-| ID  | Name  | Department | Hire Date  |
-|-----|-------|------------|------------|
-| 4   | David | IT         | 2020-11-01 |
-| 5   | Eve   | Finance    | 2021-07-14 |
-| 6   | Frank | HR         | 2018-12-12 |
-
-**Partition 3: IDs 7-10**
-
-| ID  | Name  | Department | Hire Date  |
-|-----|-------|------------|------------|
-| 7   | Grace | IT         | 2021-05-05 |
-| 8   | Heidi | Finance    | 2020-08-23 |
-| 9   | Ivan  | HR         | 2019-10-10 |
-| 10  | Judy  | IT         | 2020-02-28 |
-
-Key partitioning can improve performance for queries that target specific ranges of primary keys.
-
-### Composite Partitioning
-
-Composite partitioning combines two or more partitioning methods, such as range-hash or range-list partitioning. This approach is suitable for complex data and query requirements, allowing for more granular data management and performance optimization.
-
-For example, a table might first be range-partitioned by date and then hash-partitioned within each date range partition. This method provides the benefits of both partitioning strategies, catering to specific query patterns and data distribution needs.
-
-## Example Table: Historical Stock Prices
-
-When managing large volumes of time-series financial data, partitioning can dramatically improve query performance and maintenance operations. The following example targets **MySQL 8.x** and stores daily OHLC (Open-High-Low-Close) prices by year. MariaDB has related but not identical partitioning and event behavior; test its syntax separately.
-
-### Create the Partitioned Table
-
-Begin by defining your main table schema and specifying a partitioning strategy. Here we use **RANGE** partitioning on the integer expression `YEAR(trade_date)`, creating one partition per calendar year plus a catch-all for future dates.
+How many orders were there in December 2025? The planner compares the condition with the bounds of the partitions and leaves out those that cannot contain an answer. This is called **partition pruning**. (Parallel workers are switched off to keep the plans short.)
 
 ```sql
-DROP TABLE IF EXISTS stock_prices;
-CREATE TABLE stock_prices (
-  id            BIGINT NOT NULL AUTO_INCREMENT,
-  ticker        VARCHAR(10)   NOT NULL,
-  trade_date    DATE          NOT NULL,
-  open_price    DECIMAL(10,4),
-  high_price    DECIMAL(10,4),
-  low_price     DECIMAL(10,4),
-  close_price   DECIMAL(10,4),
-  volume        BIGINT,
-  PRIMARY KEY (id, trade_date)
-)
-PARTITION BY RANGE ( YEAR(trade_date) ) (
-  PARTITION p2018 VALUES LESS THAN (2019),
-  PARTITION p2019 VALUES LESS THAN (2020),
-  PARTITION p2020 VALUES LESS THAN (2021),
-  PARTITION p2021 VALUES LESS THAN (2022),
-  PARTITION p2022 VALUES LESS THAN (2023),
-  PARTITION p2023 VALUES LESS THAN (2024),
-  PARTITION p2024 VALUES LESS THAN (2025),
-  PARTITION p_future VALUES LESS THAN MAXVALUE
+SET max_parallel_workers_per_gather = 0;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) FROM orders_by_year WHERE order_date BETWEEN '2025-12-01' AND '2025-12-31';
+```
+```text
+SET
+                                         QUERY PLAN
+---------------------------------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   Buffers: shared hit=2562
+   ->  Seq Scan on orders_2025 orders_by_year (actual rows=54980.00 loops=1)
+         Filter: ((order_date >= '2025-12-01'::date) AND (order_date <= '2025-12-31'::date))
+         Rows Removed by Filter: 347210
+         Buffers: shared hit=2562
+ Planning:
+   Buffers: shared hit=32
+(8 rows)
+```
+
+Only `orders_2025` appears, with its 2,562 pages. All three together have 6,370. But the planner must be able to recognize the condition. If we ask for the year in a different way, all three are read:
+
+```sql
+EXPLAIN (COSTS OFF) SELECT count(*) FROM orders_by_year WHERE extract(year FROM order_date) = 2025;
+```
+```text
+                               QUERY PLAN
+-------------------------------------------------------------------------
+ Aggregate
+   ->  Append
+         ->  Seq Scan on orders_2023 orders_by_year_1
+               Filter: (EXTRACT(year FROM order_date) = '2025'::numeric)
+         ->  Seq Scan on orders_2024 orders_by_year_2
+               Filter: (EXTRACT(year FROM order_date) = '2025'::numeric)
+         ->  Seq Scan on orders_2025 orders_by_year_3
+               Filter: (EXTRACT(year FROM order_date) = '2025'::numeric)
+(8 rows)
+```
+
+The planner knows the bounds of `order_date`, not those of `extract(year FROM order_date)`. An index on `order_date` has [the same trouble](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/05_indexing.md) with such a condition, and the cure is the same: write `order_date >= '2025-01-01' AND order_date < '2026-01-01'`.
+
+If the value becomes known only while the query runs, for example from a subquery, PostgreSQL prunes at that moment. The plan then lists all parts, and some of them are marked `never executed`.
+
+And what if the question does not mention the date? Alice wants to see all her orders:
+
+```sql
+EXPLAIN (COSTS OFF) SELECT * FROM orders_by_year WHERE customer_id = 1;
+```
+```text
+                          QUERY PLAN
+--------------------------------------------------------------
+ Append
+   ->  Bitmap Heap Scan on orders_2023 orders_by_year_1
+         Recheck Cond: (customer_id = 1)
+         ->  Bitmap Index Scan on orders_2023_customer_id_idx
+               Index Cond: (customer_id = 1)
+   ->  Bitmap Heap Scan on orders_2024 orders_by_year_2
+         Recheck Cond: (customer_id = 1)
+         ->  Bitmap Index Scan on orders_2024_customer_id_idx
+               Index Cond: (customer_id = 1)
+   ->  Bitmap Heap Scan on orders_2025 orders_by_year_3
+         Recheck Cond: (customer_id = 1)
+         ->  Bitmap Index Scan on orders_2025_customer_id_idx
+               Index Cond: (customer_id = 1)
+(13 rows)
+```
+
+PostgreSQL has to look into the index of every partition, because each index knows only its own year. The trees have three levels, so it reads three pages in each, and then the seven rows. That makes $3\cdot3+7=16$ pages. In the undivided table one search is enough, and it takes $3+7=10$.
+
+![The three partitions drawn as blocks as wide as their number of pages, once for each question. December 2025 reads only the last block, the same condition with extract reads all three, and Alice's orders read a few pages in each](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/06_distributed_databases/02_partitioning_pruning.svg)
+
+So partitioning makes some questions cheaper and others more expensive, and the key decides which.
+
+## How many parts?
+
+If the year is good, is the month better? Let the table have $k$ parts of equal size, and let the tree in each of them have $h$ levels. A question that names the date reads about $1/k$ of the table, but never less than the rows it is looking for. A question for one customer with $r$ orders reads
+
+$$
+\text{pages}=k\cdot h+r .
+$$
+
+Smaller parts have lower trees, but $h$ falls much more slowly than $k$ grows. [`how_many_parts.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/06_distributed_databases/how_many_parts.py) cuts the million orders into smaller and smaller pieces and counts. For December it asks how many orders were cancelled:
+
+```console
+$ python -m how_many_parts
+cut by     parts   pages read for         locks for
+                   December     Alice      Alice
+nothing        1      6,370        10          4
+years          3      2,562        16          8
+quarters      12        783        31         26
+months        36        351        79         74
+weeks        157        359       321        316
+days       1,096        366     2,199      2,194
+(index)        1        401        10          6
+```
+
+For 36 months the trees have two levels, and $36\cdot2+7=79$. For 1,096 days we get $1096\cdot2+7=2199$, for seven orders. The month answers the first question with 351 pages instead of 6,370, and smaller parts do not help any further, because December is as large as it is.
+
+![Pages read against the number of parts on logarithmic scales. The question for December falls until there is one part per month and then stays flat. The question for Alice rises in a straight line](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/06_distributed_databases/02_partitioning_parts.svg)
+
+The last column counts the locks. Before a query reads a table or an index, even an empty one, it has to lock it, and before that the planner must have loaded its description. PostgreSQL handles [up to a few thousand partitions](https://www.postgresql.org/docs/18/ddl-partitioning.html#DDL-PARTITIONING-DECLARATIVE-BEST-PRACTICES) fairly well, if most queries need only a few of them. Take the largest pieces that still do the job. If you throw away whole years, that is a year, or a month if a year has become too big to handle.
+
+The last row of the table should make you modest. A single table with an ordinary index on `order_date` answers the question for December with 401 pages, almost as few as with 36 monthly parts. The orders lie in the table in the order in which they came in, so the index finds December in one piece. Speed alone is a poor reason for partitioning. The good reason is what we did at the beginning: a large part of the table that is thrown away, moved or loaded at once.
+
+## The number that is no longer unique
+
+So far our table has no primary key. We add the obvious one:
+
+```sql
+ALTER TABLE orders_by_year ADD PRIMARY KEY (order_id);
+```
+```text
+ERROR:  unique constraint on partitioned table must include all partitioning columns
+DETAIL:  PRIMARY KEY constraint on table "orders_by_year" lacks column "order_date" which is part of the partition key.
+```
+
+A unique index finds out in one search whether a number exists already. Here there is no index over the whole table, only one per year, and PostgreSQL refuses to search them all for each new order. If the date is a part of the key, equal keys always land in the same partition, and one search is enough again:
+
+```sql
+ALTER TABLE orders_by_year ADD PRIMARY KEY (order_id, order_date);
+INSERT INTO orders_by_year VALUES (101, 3, '2025-06-01', 'open');
+SELECT tableoid::regclass AS stored_in, * FROM orders_by_year WHERE order_id = 101;
+```
+```text
+ALTER TABLE
+INSERT 0 1
+  stored_in  | order_id | customer_id | order_date |  status
+-------------+----------+-------------+------------+-----------
+ orders_2023 |      101 |       23640 | 2023-01-01 | completed
+ orders_2025 |      101 |           3 | 2025-06-01 | open
+(2 rows)
+```
+
+But it does not mean the same. There are now two orders with the number 101, and the primary key has nothing against it. The next consequence follows at once. The lines of an order refer to the number of the order, and a foreign key needs something unique to point at:
+
+```sql
+CREATE TABLE lines (order_id INTEGER REFERENCES orders_by_year (order_id), line_number INTEGER);
+```
+```text
+ERROR:  there is no unique constraint matching given keys for referenced table "orders_by_year"
+```
+
+The lines would have to carry the date as well. That sounds like waste, but it is often what you want, because then they can be partitioned by the same date, and the lines of 2023 can go together with their orders.
+
+What do you do about the number? Mostly it is enough that it comes from a sequence, as nobody else hands out numbers. Then the key of two columns is only a formality. If the number comes from outside, for example from a payment service, keep it in a small undivided table with a real `UNIQUE` constraint, and insert there in the same transaction. Or choose the key differently. In our shop the number grows together with the date, so `PARTITION BY RANGE (order_id)` would also give one piece per year or so. The primary key would stay honest, and in exchange no question about a date could be pruned.
+
+## The year that is missing
+
+On the second of January the first order of the new year arrives:
+
+```sql
+DELETE FROM orders_by_year WHERE order_id = 101 AND customer_id = 3;
+INSERT INTO orders_by_year VALUES (1000001, 1, '2026-01-02', 'open');
+```
+```text
+DELETE 1
+ERROR:  no partition of relation "orders_by_year" found for row
+DETAIL:  Partition key of the failing row contains (order_date) = (2026-01-02).
+```
+
+This is the classic accident with partitions, and it happens at midnight on New Year's Eve. Somebody has to create the new part in advance, by a job that runs well before it is needed and that complains loudly if it fails. A safety net seems to be a **default partition**, which takes everything that fits nowhere else. Watch what comes of it:
+
+```sql
+CREATE TABLE orders_other PARTITION OF orders_by_year DEFAULT;
+INSERT INTO orders_by_year VALUES (1000001, 1, '2026-01-02', 'open');
+CREATE TABLE orders_2026 PARTITION OF orders_by_year FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+ALTER TABLE orders_by_year DETACH PARTITION orders_2023 CONCURRENTLY;
+```
+```text
+CREATE TABLE
+INSERT 0 1
+ERROR:  updated partition constraint for default partition "orders_other" would be violated by some row
+ERROR:  cannot detach partitions concurrently when a default partition exists
+```
+
+The order was accepted, and now the net is in the way. The year 2026 cannot be created, because one of its rows lies in the wrong place. PostgreSQL also has to [look through the default partition](https://www.postgresql.org/docs/18/ddl-partitioning.html#DDL-PARTITIONING-DECLARATIVE-MAINTENANCE) each time to find that out, while everybody waits. And `CONCURRENTLY` is not possible any more. We get out of it like this:
+
+```sql
+BEGIN;
+ALTER TABLE orders_by_year DETACH PARTITION orders_other;
+CREATE TABLE orders_2026 PARTITION OF orders_by_year FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+INSERT INTO orders_by_year SELECT * FROM orders_other;
+DROP TABLE orders_other;
+COMMIT;
+SELECT tableoid::regclass AS stored_in, * FROM orders_by_year WHERE order_date >= '2026-01-01';
+```
+```text
+BEGIN
+ALTER TABLE
+CREATE TABLE
+INSERT 0 1
+DROP TABLE
+COMMIT
+  stored_in  | order_id | customer_id | order_date | status
+-------------+----------+-------------+------------+--------
+ orders_2026 |  1000001 |           1 | 2026-01-02 | open
+(1 row)
+```
+
+For one row this is easy, for ten million rows it is a bad evening. I would rather create the parts for two years ahead and do without the net.
+
+An old table without partitions can be brought into this form without copying it. Make a new, empty partitioned table, give the old one a `CHECK` constraint that says what the bounds will say, for example `order_date < '2026-01-01'`, and attach it as the first partition. PostgreSQL then [trusts the constraint](https://www.postgresql.org/docs/18/sql-altertable.html#SQL-ALTERTABLE-ATTACH-PARTITION) and does not have to read the table.
+
+One thing does not look after itself. Autovacuum takes care of each partition as of any table, but it [never analyzes the whole](https://www.postgresql.org/docs/18/routine-vacuuming.html#VACUUM-FOR-STATISTICS). Run `ANALYZE orders_by_year` after loading and from time to time, or the planner works with old statistics.
+
+## Not only by date
+
+Ranges are one way of dividing. PostgreSQL knows two more. `PARTITION BY LIST (country)` with `FOR VALUES IN ('DE', 'AT')` suits a column with a few values, such as countries or branches. The parts are as unequal as the countries are, but the data of a branch that has been sold can leave in one piece.
+
+`PARTITION BY HASH` calculates a number from the key and lets the remainder decide:
+
+```sql
+CREATE TABLE wishes (customer_id INTEGER NOT NULL, product_id INTEGER NOT NULL) PARTITION BY HASH (customer_id);
+CREATE TABLE wishes_0 PARTITION OF wishes FOR VALUES WITH (MODULUS 4, REMAINDER 0);
+CREATE TABLE wishes_1 PARTITION OF wishes FOR VALUES WITH (MODULUS 4, REMAINDER 1);
+CREATE TABLE wishes_2 PARTITION OF wishes FOR VALUES WITH (MODULUS 4, REMAINDER 2);
+CREATE TABLE wishes_3 PARTITION OF wishes FOR VALUES WITH (MODULUS 4, REMAINDER 3);
+INSERT INTO wishes SELECT customer_id, 20 FROM customers;
+SELECT tableoid::regclass AS stored_in, count(*), (array_agg(customer_id ORDER BY customer_id))[1:6] AS first_ones
+FROM wishes GROUP BY tableoid ORDER BY 1;
+```
+```text
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 50000
+ stored_in | count |     first_ones
+-----------+-------+--------------------
+ wishes_0  | 12536 | {1,12,14,16,17,26}
+ wishes_1  | 12473 | {3,5,8,9,11,19}
+ wishes_2  | 12509 | {2,13,18,23,25,27}
+ wishes_3  | 12482 | {4,6,7,10,15,22}
+(4 rows)
+```
+
+The parts are nearly equal, and neighbors are scattered, so a question for the customers 1 to 100 reads all four. None of these parts will ever be old, so nothing can be thrown away. On a single server hashing is therefore rarely worth it. Its real home is the distribution over [several servers](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/03_sharding.md).
+
+A partition can itself be partitioned, for example each year by a hash of the customer. Then the numbers multiply: ten years with 16 parts each are 160 tables, and we have seen what Alice pays for that.
+
+## The same in MySQL
+
+MySQL declares the parts together with the table. The rule about unique keys is the same as in PostgreSQL. On top of that, a partitioned InnoDB table can have [no foreign keys at all](https://dev.mysql.com/doc/refman/9.7/en/partitioning-limitations.html), neither its own nor one that points to it.
+
+<!-- run: mysql -->
+```sql
+CREATE TABLE sales (
+    order_id   INTEGER,
+    order_date DATE,
+    PRIMARY KEY (order_id, order_date)
+) PARTITION BY RANGE COLUMNS (order_date) (
+    PARTITION p2023 VALUES LESS THAN ('2024-01-01'),
+    PARTITION p2024 VALUES LESS THAN ('2025-01-01'),
+    PARTITION p2025 VALUES LESS THAN ('2026-01-01'),
+    PARTITION later VALUES LESS THAN (MAXVALUE)
 );
+INSERT INTO sales VALUES (1, '2022-12-30'), (2, '2023-05-05'), (3, '2024-05-05'), (4, '2025-05-05'), (5, '2026-01-02');
 ```
 
-* **Primary-key rule:** MySQL requires every `PRIMARY KEY` and `UNIQUE` key on a partitioned table to contain all columns referenced by the partition expression. Because the expression uses `trade_date`, `PRIMARY KEY (id)` would make this `CREATE TABLE` fail; `PRIMARY KEY (id, trade_date)` satisfies the rule while keeping `id` first for `AUTO_INCREMENT`. This means `id` alone is **not** guaranteed globally unique by this table's declared primary key.
-* **Partitions:** p2018…p2024 cover past years; p_future holds dates from 2025 onward, and earlier dates fall into the first partition. Add a lower-bound strategy or validation if pre-2018 data must be rejected.
-* **Reference:** [MySQL partitioning keys and unique keys](https://dev.mysql.com/doc/refman/8.4/en/partitioning-limitations-partitioning-keys-unique-keys.html).
-
-### SHOW CREATE TABLE
-
-After creating the table, verify that the partitioning clause is in place by inspecting the full DDL. This ensures your partition definitions are correctly applied.
+In MySQL it is `EXPLAIN FORMAT=TRADITIONAL` that shows the pruning, in a column `partitions`. Note that only the upper bounds are given, and this is a trap. Somebody is asked to delete everything *before* 2023, finds the partition with 2023 in its name, and drops it:
 
 ```sql
-SHOW CREATE TABLE stock_prices\G
+ALTER TABLE sales DROP PARTITION p2023;
+SELECT * FROM sales;
+```
+```text
+Query OK, 0 rows affected
+Records: 0  Duplicates: 0  Warnings: 0
+
++----------+------------+
+| order_id | order_date |
++----------+------------+
+|        3 | 2024-05-05 |
+|        4 | 2025-05-05 |
+|        5 | 2026-01-02 |
++----------+------------+
+3 rows in set
 ```
 
-### INFORMATION_SCHEMA.PARTITIONS
+The order of 2022 is gone, and so is the one of May 2023. `p2023` means "less than 2024", all the way down. If you want to keep 2023, there must be a partition with the bound `'2023-01-01'` below it. `DROP PARTITION` deletes the rows without any further question.
 
-MySQL exposes partition metadata in `INFORMATION_SCHEMA.PARTITIONS`. Querying this view lets you confirm partition names, methods, expressions, and boundary values.
+`later` is MySQL's default partition. A new year is cut out of it with `ALTER TABLE sales REORGANIZE PARTITION later INTO (...)`, and rows that are already there move along.
 
-```sql
-SELECT
-  PARTITION_NAME,
-  PARTITION_METHOD,
-  PARTITION_EXPRESSION,
-  PARTITION_DESCRIPTION
-FROM INFORMATION_SCHEMA.PARTITIONS
-WHERE TABLE_SCHEMA = DATABASE()
-  AND TABLE_NAME = 'stock_prices';
+For hashing MySQL has two forms. `HASH (customer_id)` needs a whole number and simply takes the remainder. `KEY (email)` takes any column and [calculates its own hash](https://dev.mysql.com/doc/refman/9.7/en/partitioning-key.html) of it first. One would expect a good mixture. [`key_parts.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/06_distributed_databases/key_parts.py) spreads 50,000 customers over two to eight parts by their e-mail address:
+
+```console
+$ python -m key_parts
+parts  customers in each part
+    2       0 50,000
+    3  16,845 16,511 16,644
+    4       0 40,910      0  9,090
+    5  10,047  9,909 10,054 10,002  9,988
+    6       0 16,511      0 16,845      0 16,644
+    7   7,092  7,284  7,142  7,055  7,153  7,105  7,169
+    8       0    900      0  9,000      0 40,010      0     90
 ```
 
-| PARTITION_NAME | METHOD | EXPRESSION         | DESCRIPTION |
-| --------------- | ------ | ------------------ | ----------- |
-| p2018           | RANGE  | YEAR(`trade_date`) | 2019        |
-| …               | …      | …                  | …           |
-| p_future       | RANGE  | YEAR(`trade_date`) | MAXVALUE    |
+![Share of 50,000 customers in each part. With four parts two are empty and one holds four fifths, with five parts all are equal](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/06_distributed_databases/02_partitioning_key.svg)
 
-### Querying with Partition Pruning
+With 2, 4, 6 or 8 parts, half of them are empty. The last bit of the hash is the same for all these addresses, and the remainder modulo 4 consists of nothing but the last two bits. With 3, 5 or 7 all bits take part in the remainder, and the parts are equal. So take an odd number of parts for `KEY`, and, whatever the database, look at the counts before you rely on a hash.
 
-Partition pruning tells the optimizer to scan only relevant partitions based on the `WHERE` clause. This avoids full-table scans and speeds up queries dramatically for time-restricted filters.
+## When it is worth it
 
-```sql
-EXPLAIN
-SELECT ticker, close_price
-FROM stock_prices
-WHERE trade_date BETWEEN '2022-01-01' AND '2022-12-31'
-  AND ticker = 'AAPL';
-```
+The manual of PostgreSQL gives as a [rule of thumb](https://www.postgresql.org/docs/18/ddl-partitioning.html#DDL-PARTITIONING-OVERVIEW) that the table should be larger than the memory of the server. Our 50 MB are far below that, and in real life I would leave this table alone. For a bigger one ask three questions. Is there a piece that goes away or comes in as a whole? Do nearly all important queries name the key? Can we live with unique keys that contain it? Three times yes, and partitioning is a pleasure. If the first answer is no, an index usually does more for less trouble.
 
-Inspect the `partitions` field in MySQL's `EXPLAIN` result to see which partitions are considered. The optimizer can prune to `p2022` for this date range, but **check the actual plan** instead of assuming the partitioning key forces pruning in every SQL expression. The ticker predicate still needs its own useful access path if that lookup is selective.
+Partitions share one server, with its memory, its disk and its failures. They make a big table easier to handle, but they do not make room for more customers. For that the parts have to move to other machines, and then the difficulties are of [another kind](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/04_partitioning_vs_sharding.md).
 
-### Adding Next Year’s Partition
+## Questions
 
-As the calendar rolls over, you need to split the catch-all partition to include a new yearly partition and maintain the future placeholder. Execute this once at the start of each year.
+<details>
+<summary>1. The table is partitioned by month and holds ten years. Bob looks at his orders and has 40 of them. How many pages are read, if the trees have two levels, and how can the page be changed so that it needs far fewer?</summary>
 
-```sql
-ALTER TABLE stock_prices
-  REORGANIZE PARTITION p_future INTO (
-    PARTITION p2025 VALUES LESS THAN (2026),
-    PARTITION p_future VALUES LESS THAN MAXVALUE
-  );
-```
+There are 120 parts, so $120\cdot2+40=280$ pages. If the page first shows only the orders of the last twelve months, with a button for the older ones, the query contains the date and reads $12\cdot2$ pages and the few orders of this year. Most customers will never press the button.
 
-### Dropping an Out-of-Scope Year
+</details>
 
-To remove historical data in bulk (e.g., before 2018), drop the corresponding partition. This can remove many rows without issuing individual `DELETE` statements, but it can still require metadata locks, storage work, and a retention/backup decision. Do not describe it as universally instantaneous.
+<details>
+<summary>2. The job that creates the parts has failed, and on the first of January somebody types <code>CREATE TABLE orders_2027 PARTITION OF ...</code> while a long report is running. The shop stands still. Why, and what would have been better?</summary>
 
-```sql
-ALTER TABLE stock_prices
-  DROP PARTITION p2018;
-```
+This form of `CREATE TABLE` needs a lock on the big table that nobody else may share. It waits for the report, and all new queries wait behind it. It is gentler to create an ordinary table (`LIKE orders_by_year`, with a `CHECK` constraint for the dates) and to add it with `ATTACH PARTITION`, which lets the others go on reading and writing. If there is a default partition, though, it is locked even then, and normally searched as well.
 
-### Automate partition maintenance without fake static DDL
+</details>
 
-The yearly `ALTER TABLE` shown above names a literal partition and boundary. It cannot be turned into valid dynamic DDL merely by writing placeholders such as `p{YEAR(CURDATE())}` inside an event; that is **not valid MySQL partition syntax**. A similarly named `drop_old_stock_partitions()` procedure must exist before an event can call it.
+<details>
+<summary>3. A colleague partitions the orders by <code>status</code>, with one part for open orders and one for the rest, because the warehouse always asks for open ones. What happens when an order is completed, and what is the usual alternative?</summary>
 
-For a real maintenance job, calculate the next boundary and partition name in application or stored-procedure code, quote and validate the identifier, construct the DDL, and run it through the engine's supported dynamic-SQL mechanism. Schedule it *ahead* of the first insert into the new year; check existing partitions, monitor locks and failures, and test it in staging. Deleting old partitions must follow explicit retention and backup policy. The static `REORGANIZE PARTITION` example above is the **runnable exercise**; no unimplemented event template is presented as executable SQL.
+The status is the partition key, so the change moves the row: a delete in one table and an insert in the other, with all index entries. Every order pays for that once. The questions of the warehouse become fast, but a partial index `WHERE status = 'open'` does the same with a single table, and it leaves the primary key alone.
 
-### Effects on “Normal” Queries
+</details>
 
-* **No query syntax change**: You still `SELECT * FROM stock_prices WHERE …`.
-* Date-range filters **may** prune partitions when the optimizer can infer the partition-key range; verify the plan.
-* Secondary indexes (e.g. on `ticker`) are local to each partition.
-* **Retention maintenance**: Dropping old partitions can avoid row-by-row deletes, but still requires operational planning.
+<details>
+<summary>4. In MySQL, <code>PARTITION BY HASH (customer_id) PARTITIONS 4</code> is perfectly even for the customers 1 to 50,000. Then the shop takes over another one, whose customer numbers are all multiples of 100. What happens?</summary>
 
-## Best Practices for Partitioning
+A multiple of 100 is a multiple of 4, so all of them fall into part 0. The plain remainder is even only as long as the numbers themselves are without a pattern. Five parts would be no better, since multiples of 100 are multiples of 5 too. Seven would be fine, because 100 and 7 have no common divisor.
 
-To make the most of partitioning, it's important to consider your data characteristics and query patterns.
-
-* Choose a partitioning strategy that fits your data and access patterns (e.g., range-by-date for time-series, hash for unkeyed data).
-* Include the partitioning key in all PRIMARY KEY and UNIQUE constraints.
-* Avoid non-deterministic functions on the partition key in WHERE clauses to enable pruning.
-* Write queries to leverage partition pruning so the engine skips irrelevant partitions.
-* Verify pruning with MySQL `EXPLAIN` and its `partitions` field whenever you introduce new filters.
-* Monitor your partitioning scheme and adjust or redistribute partitions as data volume and access patterns evolve.
-* Reorganize partitions when measurements or retention boundaries justify it; rebuilding everything periodically is not a universal requirement.
-* Balance partition sizes—if annual data becomes too large, switch to monthly ranges, for example:
-
-For a **different, new table**, MySQL can range-partition directly by dates with `RANGE COLUMNS(trade_date)`; its unique keys must still include `trade_date`:
-
-```sql
-PARTITION BY RANGE COLUMNS (trade_date) (
-  PARTITION p_before_2024 VALUES LESS THAN ('2024-01-01'),
-  PARTITION p2024_01 VALUES LESS THAN ('2024-02-01'),
-  PARTITION p2024_02 VALUES LESS THAN ('2024-03-01'),
-  PARTITION p_future VALUES LESS THAN (MAXVALUE)
-);
-```
-
-## Review questions
-
-1. What is partitioning and how does it enhance database performance and manageability?
-2. What are the different types of partitioning methods and in what scenarios are they most effectively used?
-3. How does range partitioning work, and what are its advantages and potential drawbacks?
-4. What best practices should be followed to optimize the use of partitioning in a database environment?
-5. How do composite partitioning strategies combine multiple partitioning methods, and what benefits do they offer?
+</details>

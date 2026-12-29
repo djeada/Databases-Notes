@@ -1,256 +1,398 @@
-# Data Integrity: Put the Rules in the Database
+# Data Integrity: Rules That Keep the Data True
 
-**Data integrity** means the stored data satisfies the rules the system relies on. A **constraint** is a rule declared in a table's definition so the database can check it whenever relevant data changes.
+At the end of the year the bookshop has sold 100,000 calendars at 19.99 dollars each. The bank says that 1,999,000 dollars have arrived. The database says:
 
-For the bookstore, an order should reference a real customer, a quantity should be positive, and a customer email should not duplicate another required email. The application can explain these rules to users, while database constraints protect them across different writers.
-
-## Translate plain-language rules into declarations
-
-| Requirement | Database declaration | What it checks |
-| --- | --- | --- |
-| Each customer has an identifier. | `PRIMARY KEY` | The identifier is unique and required, with engine-specific legacy exceptions. |
-| Every customer supplies an email. | `NOT NULL` | The value is not the SQL missing-value marker. |
-| Required emails cannot repeat. | `UNIQUE` with `NOT NULL` | Another row cannot store the same email under the chosen comparison rules. |
-| An order points to a customer. | `FOREIGN KEY` | Referencing values match an eligible referenced key. |
-| Quantity is positive. | `CHECK (quantity > 0)` with `NOT NULL` | The supplied number is greater than zero. |
-
-A **primary key** identifies the row. A **foreign key** validates a reference. Neither declaration automatically verifies that a customer name is correctly spelled or an email belongs to that person.
-
-## Run a small example
-
-Use a fresh SQLite database for these statements. Prices are stored as integer cents, so `1500` means 15.00 in the chosen currency. SQLite's `PRAGMA foreign_keys = ON` must be enabled on **each connection**, outside an active transaction; declaring a reference alone is not a reliable test that foreign-key enforcement is enabled.
-
+<!-- run: postgres -->
 ```sql
-PRAGMA foreign_keys = ON;
+CREATE TABLE calendars AS
+SELECT 19.99::real AS price, 19.99::numeric(10, 2) AS exact_price, 1999 AS price_cents
+FROM generate_series(1, 100000);
 
-CREATE TABLE customers (
-    customer_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE
-);
-
-CREATE TABLE products (
-    product_id INTEGER PRIMARY KEY,
-    title TEXT NOT NULL,
-    price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
-    stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0)
-);
-
-CREATE TABLE orders (
-    order_id INTEGER PRIMARY KEY,
-    customer_id INTEGER NOT NULL REFERENCES customers(customer_id)
-);
-
-INSERT INTO customers VALUES (1, 'Alice', 'alice@example.com');
-INSERT INTO products (product_id, title, price_cents)
-VALUES (10, 'Database Basics', 1500);
-INSERT INTO orders VALUES (101, 1);
+SELECT sum(price) AS database_says, sum(exact_price), sum(price_cents) FROM calendars;
+```
+```text
+SELECT 100000
+ database_says |    sum     |    sum
+---------------+------------+-----------
+ 1.9998366e+06 | 1999000.00 | 199900000
+(1 row)
 ```
 
-The product insert omits `stock`, so its **default** supplies zero. A default is a value used when an input is omitted; it is not validation of arbitrary supplied input.
+`1.9998366e+06` is the computer's way of writing 1,999,836.60, and that is 836.60 dollars too much. Nobody has made a typing error. No rule was violated, there was no message, and each single price looks right when one prints it. The column had the wrong type.
 
-## Try invalid writes separately
+**Data integrity** means that what is stored is true, or at least could be. The first protection are the rules that a table declares: `NOT NULL`, `UNIQUE`, `CHECK` and foreign keys. The note on [creating tables](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/02_data_definition_language_ddl.md) introduces them one by one, and the one on [consistency](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/03_consistency.md) shows how they work together. This note is about what gets past them. We go through money, time, text and gaps, look at a price that must not follow, decide what happens when a customer goes, and sort at the end which rule belongs where.
 
-Run each attempt on its own. Each should fail under the constraints above:
+## Money
+
+A computer stores a `real` or `double precision` number in the binary system, and there 0.1 has no end, just as one third has no end in ours. It is cut off somewhere. Most of the time the error is invisible, and sometimes it is not:
 
 ```sql
--- A duplicate required email.
-INSERT INTO customers VALUES (2, 'Bob', 'alice@example.com');
+SELECT 0.1::float8 + 0.2::float8 AS sum,
+       0.1::float8 + 0.2::float8 = 0.3::float8 AS equal,
+       round(2.5::float8) AS rounded, round(2.5::numeric) AS rounded_exact;
+```
+```text
+         sum         | equal | rounded | rounded_exact
+---------------------+-------+---------+---------------
+ 0.30000000000000004 | f     |       2 |             3
+(1 row)
 ```
 
+Such numbers are made for measurements, where the last digit is unsure anyway. An amount of money is not measured but counted. So count it: store whole cents in an `INTEGER`, as this shop does, or use `NUMERIC(10, 2)`, which calculates in the decimal system. In SQLite only the first way is left. It accepts the word `DECIMAL(10, 2)`, but the type of a column is [only a preference](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/02_data_definition_language_ddl.md#the-type-is-the-first-rule) there, and 0.1 becomes a binary number all the same.
+
+Exact types do not relieve you of one decision. Alice buys three books for 9.90 with 7 percent tax. The tax on one book is 0.693. Do you round for each book, or once at the end?
+
 ```sql
--- A negative price.
-INSERT INTO products VALUES (20, 'SQL Practice', -100, 5);
+SELECT 3 * round(9.90 * 0.07, 2) AS each_book, round(3 * 9.90 * 0.07, 2) AS at_the_end;
+```
+```text
+ each_book | at_the_end
+-----------+------------
+      2.07 |       2.08
+(1 row)
 ```
 
+Both are correct, and they differ by a cent. What matters is that the invoice, the accounts and the report all do the same. So this belongs into the [requirements](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/01_requirements_analysis.md), and the tax that was charged should be stored and not calculated again. If there is more than one currency, it needs a column too. "1500" alone says neither cents nor dollars.
+
+## Time
+
+On 10 January at half past eight in the evening Alice clicks on "order", in New York. The shop's accountant sits in Berlin. We store the moment in two types, and then each of them looks at the row:
+
 ```sql
--- Customer 99 does not exist.
-INSERT INTO orders VALUES (102, 99);
+CREATE TABLE clicks (without_zone TIMESTAMP, with_zone TIMESTAMPTZ);
+
+SET timezone = 'America/New_York';
+INSERT INTO clicks VALUES ('2025-01-10 20:30', '2025-01-10 20:30');
+SELECT * FROM clicks;
+
+SET timezone = 'Europe/Berlin';
+SELECT *, with_zone::date AS day FROM clicks;
+```
+```text
+CREATE TABLE
+SET
+INSERT 0 1
+    without_zone     |       with_zone
+---------------------+------------------------
+ 2025-01-10 20:30:00 | 2025-01-10 20:30:00-05
+(1 row)
+
+SET
+    without_zone     |       with_zone        |    day
+---------------------+------------------------+------------
+ 2025-01-10 20:30:00 | 2025-01-11 02:30:00+01 | 2025-01-11
+(1 row)
 ```
 
-The failure message identifies the violated rule. A rejected statement is different from a completed application workflow: transaction error handling depends on the engine, so explicitly decide whether to retry or roll back the surrounding work.
+`TIMESTAMP` has written down what the clock on the wall showed, and nobody can say later which wall. `TIMESTAMPTZ` has understood the moment. In spite of its name it does not store a zone. It converts to universal time (UTC) when storing, and to the zone of the reader when showing. For everything that *has happened*, an order, a payment, a log entry, this is the right type.
 
-## Missing is not the same as empty
+One question remains, and no type can answer it. On which day was the order? For Alice on the 10th, for the accountant on the 11th. In a monthly report such an order can move to another month. The shop has to decide whose day counts, and then write it into the query: `with_zone AT TIME ZONE 'America/New_York'`.
 
-`NULL` is SQL's marker for a missing or unknown value. An empty string, zero, and `NULL` are different values in many engines. A `NOT NULL` text column can still contain an empty string unless another rule prevents it.
+![Two time axes above each other, New York and Berlin, shifted by six hours. The click at 20:30 on 10 January in New York lies at 02:30 on 11 January in Berlin](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/02_database_design/05_data_integrity_zones.svg)
 
-A `CHECK` rejects an expression that evaluates to false. If the expression is unknown because of `NULL`, it generally passes. That is why required positive quantities need both `NOT NULL` and `CHECK (quantity > 0)`.
-
-**Incorrect — a `CHECK` alone permits a missing quantity:**
+Days are not all equally long, either. When the clocks change in Berlin, an hour is missing in March and there is one too many in October:
 
 ```sql
-CREATE TABLE integrity_weak_quantities (
-    line_id INTEGER PRIMARY KEY,
-    quantity INTEGER CHECK (quantity > 0)
+SELECT timestamptz '2025-03-30 12:00' - timestamptz '2025-03-29 12:00' AS march,
+       timestamptz '2025-10-26 12:00' - timestamptz '2025-10-25 12:00' AS october,
+       timestamptz '2025-03-30 02:30' AS does_not_exist,
+       date '2025-01-31' + interval '1 month' AS a_month_later;
+```
+```text
+  march   |    october     |     does_not_exist     |    a_month_later
+----------+----------------+------------------------+---------------------
+ 23:00:00 | 1 day 01:00:00 | 2025-03-30 03:30:00+02 | 2025-02-28 00:00:00
+(1 row)
+```
+
+From noon to noon it is 23 hours in March and 25 in October. Half past two did not exist in the night to 30 March, and PostgreSQL makes half past three of it without a word. Whoever pays by the hour, or adds 24 hours to get to "tomorrow at the same time", will meet these cases twice a year.
+
+For the *future* there is a different rule. The [reading evening](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/01_requirements_analysis.md) on 7 February begins at 19:00 in the shop, whatever happens. If the law about summer time changes before that, 19:00 stays and the moment moves. So store the local time together with the name of the zone, `Europe/Berlin`, and convert late.
+
+## Text that looks the same
+
+The addresses of the customers are `UNIQUE`. Here are two more customers whose address is new:
+
+```sql
+INSERT INTO customers VALUES (4, 'Alice', 'Alice@example.com'), (5, 'Alice', 'alice@example.com ');
+INSERT INTO customers VALUES (6, 'René', E'ren\u00e9@example.com'), (7, 'René', E'rene\u0301@example.com');
+SELECT customer_id, email, length(email) FROM customers WHERE customer_id NOT IN (2, 3);
+```
+```text
+INSERT 0 2
+INSERT 0 2
+ customer_id |       email        | length
+-------------+--------------------+--------
+           1 | alice@example.com  |     17
+           4 | Alice@example.com  |     17
+           5 | alice@example.com  |     18
+           6 | rené@example.com   |     16
+           7 | rené@example.com   |     17
+(5 rows)
+```
+
+Alice now has three accounts. One address has a capital letter, and one has a space at the end, which gives itself away only in the length. The two Renés are even more alike. In one address the é is a single character. In the other it is an e followed by an accent, which is how some computers write file names. To the eye they are the same, and to `UNIQUE` they are not.
+
+Decide on one form, bring every text into that form when it comes in, and let the database refuse the rest:
+
+```sql
+DELETE FROM customers WHERE customer_id IN (4, 5, 7);
+CREATE UNIQUE INDEX one_account ON customers (lower(trim(normalize(email))));
+INSERT INTO customers VALUES (4, 'Alice', 'Alice@example.com');
+```
+```text
+DELETE 3
+CREATE INDEX
+ERROR:  duplicate key value violates unique constraint "one_account"
+DETAIL:  Key (lower(TRIM(BOTH FROM NORMALIZE(email))))=(alice@example.com) already exists.
+```
+
+Not everything that is made of digits is a number, by the way. The postcode `01069` becomes 1069 in an `INTEGER` column, and the zero does not come back. The test is simple: would you ever add two of them? If not, it is text. That goes for telephone numbers and ISBNs too.
+
+A [key](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/03_primary_key_vs_secondary_key.md) should not be any of these. An address changes, a name is not unique, and an ISBN is sometimes printed wrongly. Give each row a number that means nothing, and put a `UNIQUE` beside it for what must not occur twice.
+
+## A price that changes after the order
+
+*Database Basics* gets more expensive, from 15 to 17 dollars. The accountant prints the invoice of order 101 again. There are two ways to calculate it:
+
+```sql
+UPDATE products SET price_cents = 1700 WHERE product_id = 10;
+
+SELECT sum(i.quantity * p.price_cents) AS with_the_price_today,
+       sum(i.quantity * i.unit_price_cents) AS with_the_price_then
+FROM order_items AS i JOIN products AS p ON p.product_id = i.product_id
+WHERE i.order_id = 101;
+```
+```text
+UPDATE 1
+ with_the_price_today | with_the_price_then
+----------------------+---------------------
+                 5900 |                5500
+(1 row)
+```
+
+Alice paid 55 dollars, and an invoice for 59 would be a forgery. The price in the order line is not a copy of the price in `products`. It is a fact of its own: *on this day this customer paid this price*. The same holds for the delivery address on an invoice, for a rate of tax and for an exchange rate. For each value that you fetch from another table, ask whether an old document should change with it.
+
+If one also wants to know what the book cost in March, without anybody having bought it, one needs a [history of prices](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/08_triggers.md#a-history-of-prices).
+
+## What may be missing
+
+`NULL` means that a value is not known, or does not apply. Many rules are friendly to it, and more friendly than one expects. A condition that comes out as "unknown" is [not regarded as violated](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/03_consistency.md). And a foreign key over two columns looks away as soon as one of them is empty:
+
+```sql
+ALTER TABLE orders ADD UNIQUE (order_id, order_date);
+CREATE TABLE parcels (
+    parcel_id  INTEGER PRIMARY KEY,
+    order_id   INTEGER,
+    order_date DATE,
+    FOREIGN KEY (order_id, order_date) REFERENCES orders (order_id, order_date)
 );
-INSERT INTO integrity_weak_quantities VALUES (1, NULL);
-SELECT line_id, quantity FROM integrity_weak_quantities;
+INSERT INTO parcels VALUES (1, 999, '2025-01-10');
+INSERT INTO parcels VALUES (1, 999, NULL);
+SELECT * FROM parcels;
+```
+```text
+ALTER TABLE
+CREATE TABLE
+ERROR:  insert or update on table "parcels" violates foreign key constraint "parcels_order_id_order_date_fkey"
+DETAIL:  Key (order_id, order_date)=(999, 2025-01-10) is not present in table "orders".
+INSERT 0 1
+ parcel_id | order_id | order_date
+-----------+----------+------------
+         1 |      999 |
+(1 row)
 ```
 
-| line_id | quantity |
-|---:|---|
-| 1 | NULL |
+There is no order 999. The first attempt was refused, and the second was let through because the date is missing. (`MATCH FULL` behind the reference would forbid the half-empty key.) So the good habit is to write `NOT NULL` everywhere and to leave it out only where you can say in one sentence what the gap means. "`cancelled_at` is empty as long as the order is valid" is such a sentence.
 
-**Correct for a required quantity — combine `NOT NULL` and `CHECK`:**
+`NOT NULL` does not keep out the empty text `''`, though, nor `'unknown'` or `'-'`, which people type when a program insists. If a value may be missing, let it be missing honestly.
+
+## When a customer goes
+
+Carol wants her account deleted. What about the things that refer to her? A foreign key can be told what to do, and there are three answers. We give a different one to three tables:
 
 ```sql
-CREATE TABLE integrity_required_quantities (
-    line_id INTEGER PRIMARY KEY,
-    quantity INTEGER NOT NULL CHECK (quantity > 0)
-);
-INSERT INTO integrity_required_quantities VALUES (1, 2);
+CREATE TABLE settings (customer_id INTEGER PRIMARY KEY REFERENCES customers ON DELETE CASCADE, language TEXT);
+CREATE TABLE reviews  (review_id INTEGER PRIMARY KEY, stars INTEGER,
+                       customer_id INTEGER REFERENCES customers ON DELETE SET NULL);
+INSERT INTO settings VALUES (1, 'en'), (3, 'de');
+INSERT INTO reviews VALUES (1, 5, 1), (2, 4, 3);
+
+DELETE FROM customers WHERE customer_id = 3;
+DELETE FROM customers WHERE customer_id = 1;
+
+SELECT * FROM settings;
+SELECT * FROM reviews;
+```
+```text
+CREATE TABLE
+CREATE TABLE
+INSERT 0 2
+INSERT 0 2
+DELETE 1
+ERROR:  update or delete on table "customers" violates foreign key constraint "orders_customer_id_fkey" on table "orders"
+DETAIL:  Key (customer_id)=(1) is still referenced from table "orders".
+ customer_id | language
+-------------+----------
+           1 | en
+(1 row)
+
+ review_id | stars | customer_id
+-----------+-------+-------------
+         1 |     5 |           1
+         2 |     4 |
+(2 rows)
 ```
 
-An attempt to insert `NULL` or `0` into `integrity_required_quantities.quantity` is rejected; the valid value `2` is accepted. Likewise, `email TEXT NOT NULL` still permits `''` (an empty string). If nonblank email is a requirement, add a rule such as `CHECK (length(trim(email)) > 0)` **alongside** `NOT NULL`. This checks for blank text, not whether an address is deliverable.
+Carol is gone. Her settings have gone with her (`CASCADE`), and her review has stayed, without a name (`SET NULL`). Alice could not be deleted, because `orders` refers to her and has no special instruction. Then the deletion is refused, and it is refused as a whole: her settings and her review are still there.
 
-Also consider the chosen type's behavior. SQLite's ordinary type declarations are permissive; stricter type validation needs an appropriate strict-table or application validation design. Constraints do not turn every SQLite type declaration into PostgreSQL-style type enforcement.
+![Before and after deleting Carol: the row in customers is gone, the row in settings is gone with it, the row in reviews has lost its customer number. Deleting Alice is refused because of her orders](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/02_database_design/05_data_integrity_deleting.svg)
 
-## Decide what deletion means
-
-If Alice has orders, what should happen when someone deletes her customer row? Possible policies include rejecting the deletion, deleting dependent orders, or retaining orders with an appropriate anonymization workflow.
-
-An `ON DELETE` action expresses a reference policy where supported. `CASCADE` means related rows are deleted automatically; it should be selected because those rows are meant to disappear, not simply to silence a foreign-key error.
-
-## Know which rules need more than one row
-
-“Stock must not be negative” is a row rule. “Every completed order must have at least one item” involves several records and a workflow. “Do not sell the last copy twice” involves concurrent transactions.
-
-Use constraints where they express the rule, and transaction/concurrency logic for the remaining requirements. A pre-insert application check can race: two clients may both pass it before either inserts. A database uniqueness rule closes that particular gap.
-
-## Distinguish the kinds of integrity being protected
-
-**Entity integrity** keeps an identifier unambiguous. **Referential integrity** keeps relationships valid. **Domain integrity** limits the allowed values of an attribute. **Business integrity** preserves the application's larger invariants, such as a reservation corresponding to an order.
-
-The mechanisms overlap but do not replace one another. A unique identifier does not validate an amount, and a valid amount does not establish that the transaction was authorized. Constraints define the rules you encoded, not every possible truth about the world.
-
-## Try deletion policies on a small independent model
-
-Continue in the same SQLite connection or use another fresh one with foreign-key enforcement enabled:
-
-```sql
-PRAGMA foreign_keys = ON;
-CREATE TABLE integrity_departments (
-    department_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL
-);
-CREATE TABLE integrity_staff (
-    staff_id INTEGER PRIMARY KEY,
-    department_id INTEGER REFERENCES integrity_departments(department_id)
-        ON DELETE SET NULL,
-    name TEXT NOT NULL
-);
-INSERT INTO integrity_departments VALUES (1, 'Support');
-INSERT INTO integrity_staff VALUES (10, 1, 'Sam');
-DELETE FROM integrity_departments WHERE department_id = 1;
-SELECT staff_id, department_id, name FROM integrity_staff;
-```
-
-| staff_id | department_id | name |
-|---|---|---|
-| 10 | NULL | Sam |
-
-`SET NULL` retains the employee but removes the reference. The reference column is nullable so that policy is representable. Declaring it `NOT NULL` would conflict with the intended result when deletion happens.
-
-`CASCADE` instead deletes dependent rows, useful when their lifecycle truly belongs to the parent. Restricting or rejecting deletion keeps the relationship intact until a deliberate alternative is chosen. “No action” and “restrict” can differ in check timing, so use the chosen engine's definition rather than treating every rejection policy as identical.
-
-For historical order data, cascading customer deletion could erase facts needed by accounting or customer service. Decide the retention and anonymization model with its owners instead of selecting cascade because it makes a delete command succeed.
+Choose by the meaning. Settings are a part of the customer, and nobody misses them. A review is worth something without her. Orders have to be kept, often by law, and a `CASCADE` there would delete invoices from the accounts. If a customer with orders wants to be forgotten, one [removes the name and the address](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/10_auditing_compliance_and_data_governance.md) and keeps the row. `CASCADE` should never be the answer to an annoying error message.
 
 ## Deferred constraints check at a different boundary
 
-Sometimes records form relationships before all of the transaction's statements have executed. A deferred foreign key can allow temporary missing references while requiring a valid state by commit. This is a SQLite example:
+The owner has said that every order lists at least one book. A foreign key demands that a line has an order, but not the other way round. Could one let the order point to its first line? Then neither of them can be stored first:
 
+<!-- run: sqlite -->
 ```sql
-CREATE TABLE integrity_parents (parent_id INTEGER PRIMARY KEY);
-CREATE TABLE integrity_children (
-    child_id INTEGER PRIMARY KEY,
-    parent_id INTEGER NOT NULL,
-    FOREIGN KEY (parent_id) REFERENCES integrity_parents(parent_id)
+CREATE TABLE baskets (
+    order_id   INTEGER PRIMARY KEY,
+    first_line INTEGER NOT NULL DEFAULT 1,
+    FOREIGN KEY (order_id, first_line) REFERENCES basket_lines (order_id, line_number)
         DEFERRABLE INITIALLY DEFERRED
 );
-BEGIN;
-INSERT INTO integrity_children VALUES (1, 99);
-INSERT INTO integrity_parents VALUES (99);
-COMMIT;
-SELECT child_id, parent_id FROM integrity_children;
-```
-
-| child_id | parent_id |
-|---|---|
-| 1 | 99 |
-
-After the first insert, the parent is not yet present. After the second, the reference is valid, so commit succeeds. Removing the parent insert would make commit fail and leave error handling to the application. Deferral changes **when** a rule must hold, not whether it matters. See [SQLite foreign keys](https://www.sqlite.org/foreignkeys.html).
-
-## Model a uniqueness rule spanning two columns
-
-A booking must not reuse the same seat for one screening, while that seat can be used at other screenings:
-
-```sql
-CREATE TABLE integrity_bookings (
-    booking_id INTEGER PRIMARY KEY,
-    screening_id INTEGER NOT NULL,
-    seat_number TEXT NOT NULL,
-    customer_name TEXT NOT NULL,
-    UNIQUE (screening_id, seat_number)
+CREATE TABLE basket_lines (
+    order_id    INTEGER NOT NULL REFERENCES baskets (order_id),
+    line_number INTEGER NOT NULL,
+    product_id  INTEGER NOT NULL REFERENCES products (product_id),
+    PRIMARY KEY (order_id, line_number)
 );
-INSERT INTO integrity_bookings VALUES (1, 100, 'A1', 'Alice');
-INSERT INTO integrity_bookings VALUES (2, 101, 'A1', 'Bob');
-SELECT screening_id, seat_number FROM integrity_bookings ORDER BY screening_id;
+
+BEGIN;
+INSERT INTO baskets (order_id) VALUES (201);
+COMMIT;
+ROLLBACK;
+
+BEGIN;
+INSERT INTO baskets (order_id) VALUES (202);
+INSERT INTO basket_lines VALUES (202, 1, 10);
+COMMIT;
+
+DELETE FROM basket_lines WHERE order_id = 202;
+SELECT order_id, count(*) AS lines FROM basket_lines GROUP BY order_id;
+```
+```text
+Error: FOREIGN KEY constraint failed
+Error: FOREIGN KEY constraint failed
+╭──────────┬───────╮
+│ order_id │ lines │
+╞══════════╪═══════╡
+│      202 │     1 │
+╰──────────┴───────╯
 ```
 
-| screening_id | seat_number |
+`DEFERRABLE INITIALLY DEFERRED` moves the check from the end of the statement to the end of the transaction. In between, order 202 may be without a line for a moment. The empty order 201 fails at its `COMMIT`, and the only line of 202 cannot be deleted either. PostgreSQL knows the same words. MySQL does not, and checks foreign keys at once.
+
+## Data from outside
+
+The publisher sends a list with 5,000 titles, and it contains errors. The tempting way is to switch the rules off, load everything, and switch them on again:
+
+```sql
+PRAGMA foreign_keys = OFF;
+INSERT INTO order_items VALUES (101, 9, 99, 1, 1800);
+PRAGMA foreign_keys = ON;
+SELECT count(*) AS lines_without_a_book FROM order_items
+WHERE product_id NOT IN (SELECT product_id FROM products);
+PRAGMA foreign_key_check;
+```
+```text
+╭──────────────────────╮
+│ lines_without_a_book │
+╞══════════════════════╡
+│                    1 │
+╰──────────────────────╯
+╭─────────────┬───────┬──────────┬──────╮
+│    table    │ rowid │  parent  │ fkid │
+╞═════════════╪═══════╪══════════╪══════╡
+│ order_items │     5 │ products │    0 │
+╰─────────────┴───────┴──────────┴──────╯
+```
+
+Switching on again does not check what came in meanwhile. The line for the unknown book 99 is there, and only `PRAGMA foreign_key_check` finds it. (Remember also that in SQLite the rule is off [in every new connection](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/01_sqlite.md) until the program switches it on.)
+
+Better load the list into a table of its own without rules, where all columns are text. Look there for what does not fit, with ordinary queries: dates that are none, books that are unknown, addresses that occur twice. Then copy the good rows into the real tables with all rules switched on, and send the others back with a reason. Decide beforehand whether one bad line stops the whole list.
+
+SQLite needs a second look for another reason. It has no type for dates, and it takes whatever comes:
+
+```sql
+INSERT INTO orders VALUES (104, 2, '9.1.2025', 'open'), (105, 2, '2025-1-9', 'open');
+SELECT order_id, order_date FROM orders ORDER BY order_date;
+SELECT order_id FROM orders WHERE date(order_date) IS NOT order_date;
+```
+```text
+╭──────────┬────────────╮
+│ order_id │ order_date │
+╞══════════╪════════════╡
+│      101 │ 2025-01-10 │
+│      102 │ 2025-01-12 │
+│      103 │ 2025-01-12 │
+│      105 │ 2025-1-9   │
+│      104 │ 9.1.2025   │
+╰──────────┴────────────╯
+╭──────────╮
+│ order_id │
+╞══════════╡
+│      104 │
+│      105 │
+╰──────────╯
+```
+
+Both new orders are from 9 January, the oldest of all, and as texts they stand at the end. `CHECK (date(order_date) IS order_date)` in the table would have refused them.
+
+## Which rule goes where?
+
+| The rule | Its place |
 |---|---|
-| 100 | A1 |
-| 101 | A1 |
+| what kind of value it is | the type |
+| there must be one | `NOT NULL` |
+| something about one row, "the quantity is positive" | `CHECK` |
+| not twice, also over several columns or only among the valid rows | `UNIQUE`, a [partial unique index](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/08_covering_partial_and_expression_indexes.md) |
+| it exists in another table | `FOREIGN KEY` |
+| only at the end of several steps | a deferred constraint |
+| something about many rows, "at most 100 copies a week" | a transaction that [locks or is serializable](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/03_consistency.md) |
+| something that a person must be asked about, "ten atlases, are you sure?" | the program |
 
-The pair is unique, not each field individually. The **correct** second booking is `(101, 'A1')`, because it belongs to a different screening.
+Take the first line from above that fits. The higher a rule stands in this table, the fewer people have to remember it. The website may of course check the same things once more, because it can explain an error in friendlier words. But the website is not the only one who writes, and two of its processes can check at the same moment, both find the address free, and both store it. Only the database sees all.
 
-**Incorrect — the following separate attempt should fail:**
+And some errors no rule can find. That Alice's name is misspelled, or that somebody typed 12 instead of 21, are perfectly valid rows. The rules guarantee that the data *could* be true. For the rest it helps to compare now and then with the world outside: the cash with the sales, the shelf with the stock, the bank with the invoices. The 836.60 dollars were found in this way.
 
-```sql
--- Run this independently after the valid booking inserts:
-INSERT INTO integrity_bookings
-VALUES (3, 100, 'A1', 'Carol');
--- UNIQUE constraint failed: integrity_bookings.screening_id,
--- integrity_bookings.seat_number
-```
+## Questions
 
-Two concurrent attempts to reserve `(100, A1)` must pass the same database rule, so only one can be accepted under the constraint. A preliminary application check for availability is useful for messaging but cannot replace the unique constraint: another writer can act after the check.
+<details>
+<summary>1. A colleague stores prices as <code>double precision</code> and rounds to two digits whenever a sum is shown. The sums have always been right so far. Is that good enough?</summary>
 
-A global rule such as “at most ten active reservations per customer” is more complex. A row-level check normally cannot count other rows safely. Consider a redesigned counter or allocation structure, locking the owning entity, or serializable transactions with retry, according to the engine.
+With 100,000 prices of 19.99 the sum of double precision numbers is off by less than a millionth of a dollar, so rounding hides the error in the display. What rounding in the display does not help are comparisons. `WHERE total = 0.3` finds nothing if the total was made from 0.1 and 0.2, and "paid minus owed" leaves a rest of `5.5e-17` that counts as an open invoice. Everybody who writes a query has to remember to round. With cents nobody has to.
 
-## Type declarations are engine-specific enforcement
+</details>
 
-PostgreSQL normally rejects a text value for an integer amount unless an appropriate conversion succeeds. Ordinary SQLite tables use type affinity rather than treating every type declaration as strict enforcement. For supported SQLite versions, strict tables are an option:
+<details>
+<summary>2. A report counts the orders of each day with <code>GROUP BY with_zone::date</code>. The evening report from New York and the morning report from Berlin differ, although nothing was sold in between. Why?</summary>
 
-```sql
-CREATE TABLE integrity_strict_amounts (
-    amount_id INTEGER PRIMARY KEY,
-    amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0)
-) STRICT;
-INSERT INTO integrity_strict_amounts VALUES (1, 1500);
-```
+The conversion to a date uses the time zone of the connection. An order from 20:30 in New York counts for the 10th there and for the 11th in Berlin. The query does not say whose day it means, so each reader gets an answer of his own. Write the zone into the query, `(with_zone AT TIME ZONE 'America/New_York')::date`, and both get the same numbers.
 
-SQLite 3.37 or later is required. Even strict typing does not prove the amount is the correct price or uses the correct currency. Syntax validation, domain checks, and business calculation are different layers. See [SQLite strict tables](https://www.sqlite.org/stricttables.html).
+</details>
 
-## Import, repair, and monitor without silently weakening the model
+<details>
+<summary>3. The table <code>orders</code> has <code>ON DELETE CASCADE</code> to <code>customers</code>, and <code>order_items</code> has it to <code>orders</code>. Somebody deletes a customer who has 700 orders with 1,300 lines. What is reported, and what has happened?</summary>
 
-**Incorrect:** turn off foreign-key enforcement to load an import, switch it back on, and assume the previously imported rows have now been validated.
+`DELETE 1` is reported, for the one customer. In fact 2,000 more rows have disappeared, and with them the sales of these books from all reports of the past years. The message gives no hint of it. That is the reason why one uses `CASCADE` only for things that are really a part of the parent. The lines of an order are a part of the order. The order is not a part of the customer.
 
-**Correct:** stage records, validate them, report rejected rows, and load accepted records through a controlled transaction policy. In SQLite, check any data loaded without enforcement with `PRAGMA foreign_key_check` after re-enabling foreign keys; investigate each reported row instead of treating the pragma as an automatic repair.
+</details>
 
-Decide whether the batch is all-or-nothing or whether partial acceptance is allowed and recorded. Enabling constraints after an unchecked import is not a substitute for validating rows that were already written.
+<details>
+<summary>4. "An e-mail address must contain an @" is written as <code>CHECK (email LIKE '%@%')</code>. Which wrong addresses does this let through, and would you make the rule stricter?</summary>
 
-If data was written while checks were absent, use engine-supported integrity checks and explicit reconciliation queries. Record the rule being checked, the affected identifiers, and an owner for remediation.
+`@`, `alice@`, `alice@@example.com` and every address with a typing error in it, and also `NULL`, if the column allows it. A stricter pattern catches a few more, but it also begins to refuse addresses that are unusual and valid. No pattern can find out whether the address belongs to Alice. The shop has to send a message to it and wait for the answer. A simple rule in the table against obvious nonsense, and a confirmation by mail for the truth, is a good division of work.
 
-Constraints use work: foreign-key checks, uniqueness searches, and cascading operations can need indexes and acquire locks. Measure those costs, but first preserve the correctness requirement. An appropriate index on referencing columns can make related checks and deletions much cheaper than repeatedly scanning the child table.
-
-Translate failures into useful application outcomes: duplicate email, missing referenced product, or unavailable seat are different causes. Do not expose raw database internals as the only user feedback. A constraint error inside a transaction also needs a rollback or retry decision; the statement failure alone does not complete the business workflow.
-
-## Check your understanding
-
-1. Why is a required unique email declared with both `NOT NULL` and `UNIQUE`?
-2. What stock value does the valid product insert produce?
-3. Why does a foreign key not prove that an order contains at least one item?
-4. Should deleting a customer automatically delete their financial history? Explain the policy your application needs.
-
-Continue with the [SQL introduction](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/01_intro_to_sql.md) to practice querying and changing these structures.
+</details>

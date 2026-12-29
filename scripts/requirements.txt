@@ -1,8 +1,5 @@
 # Python dependencies for database demonstration scripts
 
-# Required for hash ring visualization (scripts/diagrams/hash_ring.py)
-matplotlib>=3.5.0
-
 # Required for PostgreSQL demos (scripts/postgres/*.py)
 psycopg2-binary>=2.9.0
 
@@ -11,9 +8,6 @@ mysql-connector-python>=8.0.0
 
 # Required for MongoDB demos (scripts/mongo/*.py)
 pymongo>=4.0.0
-
-# Required for Neo4j demos (scripts/neo4j/*.py)
-neo4j>=5.0.0
 
 # Required for the SQL Server multiline console (scripts/sqlserver/sql_docker_console.py)
 prompt-toolkit>=3.0.0
