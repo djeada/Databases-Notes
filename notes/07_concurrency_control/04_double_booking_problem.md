@@ -1,423 +1,461 @@
-# Handling the Double-Booking Problem in Databases
+# The Double-Booking Problem
 
-The double-booking problem is a common issue in database systems, particularly in applications like booking platforms, reservation systems, and inventory management. It occurs when multiple transactions simultaneously attempt to reserve or modify the same resource, leading to conflicts and inconsistencies. This can result in overbooked flights, double-sold tickets, or oversold inventory, causing significant problems for both businesses and customers.
+The bookshop has one copy of *SQL Practice* left. Alice and Bob both have it on their screens, and both press "buy" in the same second. If the shop is unlucky, both get a confirmation, and one of them will get an apology tomorrow. The same accident sells one seat to two passengers and one hotel room to two families.
 
-## Understanding the Double-Booking Problem
+It happens because the program looks first and acts later, and the world changes in between. This note shows the accident in a real database, measures how often it happens, and compares four ways to prevent it. Usually one of them is a single line.
 
-At its core, the double-booking problem arises due to concurrent transactions accessing and modifying shared resources without proper synchronization. When two or more transactions read the same data and proceed to update it based on the initial value, they can inadvertently overwrite each other's changes.
+## Watching it happen
 
-**Illustrative Scenario:**
+These are two connections to PostgreSQL, `A` for Alice and `B` for Bob. The program reads the stock, sees that there is a copy, and writes the new stock that it has calculated.
 
-Imagine two customers, Alice and Bob, trying to book the last available seat on a flight at the same time.
-
+<!-- run: postgres -->
+```sql
+UPDATE products SET stock = 1 WHERE product_id = 20;
 ```
-Time    Transaction by Alice            Transaction by Bob
---------------------------------------------------------------
-T1      Read available seats = 1
-T2                                      Read available seats = 1
-T3      Book seat (available seats = 0)
-T4                                      Book seat (available seats = -1)
+```text
+UPDATE 1
 ```
 
-In this timeline:
+```text
+A> BEGIN;
+BEGIN
+B> BEGIN;
+BEGIN
+A> SELECT stock FROM products WHERE product_id = 20;
+ stock
+-------
+     1
+(1 row)
+B> SELECT stock FROM products WHERE product_id = 20;
+ stock
+-------
+     1
+(1 row)
+A> UPDATE products SET stock = 0 WHERE product_id = 20;
+UPDATE 1
+B> UPDATE products SET stock = 0 WHERE product_id = 20;
+(B waits)
+A> COMMIT;
+COMMIT
+(B goes on)
+UPDATE 1
+B> COMMIT;
+COMMIT
+A> SELECT stock FROM products WHERE product_id = 20;
+ stock
+-------
+     0
+(1 row)
+```
 
-- At T1, Alice's transaction reads that there is 1 seat available.
-- At T2, Bob's transaction also reads 1 seat available.
-- At T3, Alice books the seat, updating the available seats to 0.
-- At T4, Bob, unaware of Alice's booking, also books the seat, reducing the available seats to -1.
+Bob's `UPDATE` had to wait until Alice had committed, but then it went through. Both programs have seen a successful `UPDATE 1`, both send a confirmation, and the stock is 0. Nothing in the table shows that anything went wrong. This is called a **lost update**: Bob has overwritten Alice's change without knowing about it.
 
-This results in an overbooking situation where the system has allowed more bookings than available seats.
+![Alice and Bob both read a stock of 1. Alice writes 0 and commits, Bob waits for her lock and then writes 0 as well](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/07_concurrency_control/04_double_booking_problem_race.svg)
 
-## Causes of the Double-Booking Problem
+Both programs used transactions, and it did not help. A transaction makes sure that all of its changes arrive or none, and that nobody sees them half done. It does not promise that what you read a moment ago is still true when you write. PostgreSQL works at the isolation level READ COMMITTED unless you ask for more, and there every statement sees the newest committed data. The number in the program's memory gets no such update.
 
-Several factors contribute to the occurrence of double-booking in databases:
+## How often does it happen?
 
-- The presence of race conditions allows transactions to operate on the same data concurrently without proper synchronization, resulting in unpredictable and conflicting outcomes.
-- **Inadequate locking mechanisms** fail to restrict access effectively, enabling multiple transactions to simultaneously read and write to the same resource, leading to inconsistencies.
-- Utilizing insufficient isolation levels, such as read-uncommitted, permits undesirable phenomena like dirty reads and non-repeatable reads, increasing the likelihood of data conflicts.
-- **Delayed writes** occur when transactions read data, perform computations, and then write back changes after a delay, potentially overwriting updates made by other transactions in the interim.
+Between reading and writing there is a gap of $w$ seconds. Suppose that customers for this book arrive independently at a rate of $\lambda$ per second. Then the chance that somebody else reads the old number during the gap is
 
-## Preventing Double-Booking
+$$
+P=1-e^{-\lambda w} .
+$$
 
-Preventing double-booking is essential for systems where concurrent users compete for limited resources. By implementing proper locking strategies and transaction controls, you can ensure data integrity and provide a reliable user experience even under high concurrency.
+On a normal day two customers per minute buy the book, $\lambda=1/30$, and the program needs 50 ms between the two statements. That gives $1-e^{-0.05/30}=0.0017$, or about five accidents among 2,880 orders a day. No test with a single user will ever find this. On the day of a new release 20 customers per second want the book, and the chance is $1-e^{-1}=0.63$. If the program asks for the payment inside the gap and the customer needs a minute to find the credit card, two customers per minute are enough for $1-e^{-2}=0.86$.
 
-### Use the Right Lock for the Situation
+![Probability that another customer reads the old stock, against the length of the gap, for one customer in 30 seconds, one per second and 20 per second](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/07_concurrency_control/04_double_booking_problem_gap.svg)
 
-Locks allow you to control how multiple transactions interact with the same data. Choosing the right lock type helps balance concurrency and safety: exclusive locks prevent other operations from interfering, while shared locks permit safe reads from multiple transactions.
+The gap can be made shorter, but not zero, and the number of customers is hopefully growing. So we need a rule that holds however unlucky the timing is.
 
-| Lock type             | What it does              | Works in                                       | Typical syntax                                                                                                                           | How to verify                                                                                                                                                                       |
-| --------------------- | ------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Exclusive / Write** | Excludes conflicting lock holders; MVCC snapshot reads may continue.   | PostgreSQL, MySQL (InnoDB), SQL Server, Oracle | `SELECT … FOR UPDATE;`  (PG/MariaDB)<br>`SELECT … FOR UPDATE;` (MySQL InnoDB)<br>`SELECT … WITH (UPDLOCK, HOLDLOCK);` (SQL Server) | Open two sessions. In session A run the locking `SELECT`. In session B run the same statement—observe it block (PG/SQL Server) or fail when `NOWAIT` is explicitly requested. |
-| **Shared / Read**     | Many readers, no writers. | Same engines as above                          | `SELECT … FOR SHARE;` (PG)<br>`SELECT … FOR SHARE;` (MySQL InnoDB)<br>`SELECT … WITH (HOLDLOCK);` (SQL Server, lock-based reads)                        | Keep session A busy with `SELECT … FOR SHARE`, attempt an `UPDATE` in session B—update waits until session A commits.                                                               |
+## One statement
 
-> **Tip for PostgreSQL:** Inspect current locks with
->
-> ```sql
-> SELECT pid, locktype, relation::regclass, mode, granted
-> FROM pg_locks l JOIN pg_stat_activity a USING(pid);
-> ```
-
-### Pick an Isolation Level You Can Live With
-
-Isolation levels define how visible changes in one transaction are to others. Stricter levels prevent more anomalies but can reduce performance by increasing locking and blocking. Choose the level that meets your consistency needs without unnecessarily hindering throughput.
-
-| Level               | Guarantees                                                                                                                   | Supported by                                                                         | Set with                                           | Quick test                                                                                                                                                                                       |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **SERIALIZABLE**    | No dirty, non-repeatable or phantom reads. Behaves as if transactions ran one-after-another.                                 | PostgreSQL, SQL Server, MySQL InnoDB; implementations differ | `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;`    | Run a concurrent read-check-write workload; expect blocking or an abort. Duplicate inserts may instead fail on a unique constraint.                                                                    |
-| **REPEATABLE READ** | Prevents dirty and non-repeatable reads. PostgreSQL and InnoDB ordinary snapshot reads also prevent phantoms. Default in InnoDB. | PostgreSQL, MySQL InnoDB, MariaDB, SQL Server (`SNAPSHOT` is separate)                         | `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;` | Repeat an ordinary count while another session inserts. PostgreSQL and InnoDB retain the snapshot; SQL Server Repeatable Read can see a phantom. `FOR KEY SHARE` does not protect an absent row. |
-
-*Verification script for MySQL*
+The simplest cure is to have no gap. Let the database do the looking and the acting in one statement:
 
 ```sql
--- Session A
-SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE;
-START TRANSACTION;
-SELECT * FROM seats WHERE seat_id = 42 FOR UPDATE;
-
--- Session B (should block or fail)
-START TRANSACTION;
-UPDATE seats SET user_id = 99 WHERE seat_id = 42;
+UPDATE products SET stock = 1 WHERE product_id = 20;
 ```
 
-### Optimistic Concurrency Control (OCC)
-
-When conflicts are rare, OCC lets you avoid heavy locking by using a version or timestamp column to detect concurrent updates. If a version-checked update affects zero rows, the application rolls back and retries, yielding higher throughput under low contention.
-
-```sql
--- Application-level SQL sketch: use a normal integer version column.
--- :new_qty and :old_version are bound parameters, not SQL variables.
-BEGIN;
-SELECT quantity, version
-FROM inventory
-WHERE product_id = 101;
-
--- business logic here …
-
-UPDATE inventory
-SET quantity = :new_qty,
-    version  = version + 1
-WHERE product_id = 101
-  AND version   = :old_version;      -- affects 0 rows if someone changed it
--- Application: require one affected row; otherwise ROLLBACK and retry.
-COMMIT;
+```text
+A> BEGIN;
+BEGIN
+B> BEGIN;
+BEGIN
+A> UPDATE products SET stock = stock - 1 WHERE product_id = 20 AND stock >= 1;
+UPDATE 1
+B> UPDATE products SET stock = stock - 1 WHERE product_id = 20 AND stock >= 1;
+(B waits)
+A> COMMIT;
+COMMIT
+(B goes on)
+UPDATE 0
+B> ROLLBACK;
+ROLLBACK
 ```
 
-*Verify it*:
+An `UPDATE` locks the row that it changes, so Bob has to wait again. When Alice commits, PostgreSQL does not continue with the row that Bob's statement had found at first. It fetches the new version and checks the `WHERE` condition once more. Now `stock >= 1` is false, and the answer is `UPDATE 0`.
 
-1. Run above block in two psql sessions simultaneously.
-2. One commit succeeds, the other sees `UPDATE 0`, signaling a retry.
+That zero is the message "sold out", and the program has to read it. In Python it is `cursor.rowcount`, in Java the return value of `executeUpdate`. A program that ignores the number and sends the confirmation anyway has gained nothing. The order itself is inserted in the same transaction, after the check, so that a sold copy and its order appear together or not at all.
 
-### Pessimistic Lock First, Work Later
-
-Sometimes you need to lock resources immediately to prevent any concurrent modifications. This approach acquires an exclusive lock up front, ensuring that no one else can read or write the locked rows until you commit.
+`stock = stock - 1` without the condition would be stopped too, but only because our table says `CHECK (stock >= 0)`:
 
 ```sql
--- SQL Server style
-BEGIN TRAN;
-SELECT * FROM seats
-    WITH (UPDLOCK, HOLDLOCK)        -- upgrade immediately
-    WHERE seat_id = 101;
-/* proceed with booking */
-COMMIT;
+UPDATE products SET stock = stock - 1 WHERE product_id = 20;
+```
+```text
+ERROR:  new row for relation "products" violates check constraint "products_stock_check"
+DETAIL:  Failing row contains (20, SQL Practice, 2500, -1).
 ```
 
-* **Where this shines:** hotel room or flight-seat tables during a flash sale.
-* **Where it hurts:** large report queries (locks too many rows & slows everyone).
-* **Verification:** Watch `sys.dm_tran_locks`; you’ll see an `X` lock on that row.
+Keep such a constraint in any case. It protects against programs that nobody has written yet. But note what it cannot do: the accident at the beginning wrote a perfectly legal 0.
 
-### Enforce Invariants with Constraints & Indexes
+## Lock first, then think
 
-Constraints and indexes enforce business rules at the database level, preventing invalid or conflicting data regardless of application logic. They serve as a final safety net against double-booking and other anomalies.
-
-| Technique                                                       | Engines                                      | Sample SQL                                                                                | How to test                                                                              |
-| --------------------------------------------------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| **Unique constraint** on `(seat_number, flight_id)`             | All relational DBs; MongoDB via unique index | `ALTER TABLE bookings ADD CONSTRAINT u_flight_seat UNIQUE(seat_number, flight_id);`       | Insert same seat twice ⇒ expect `ERROR: duplicate key value violates unique constraint`. |
-| **Check constraint** to keep counters ≥ 0                       | PostgreSQL, SQL Server, Oracle, MySQL 8.0+   | `ALTER TABLE flights ADD CONSTRAINT chk_available_seats CHECK (available_seats >= 0);`    | Try manual `UPDATE flights SET available_seats = -1` ⇒ fails.                            |
-| **Partial / filtered unique index** to ignore cancelled tickets | PostgreSQL, SQL Server                       | `CREATE UNIQUE INDEX u_active_seat ON bookings(seat,flight_id) WHERE status='CONFIRMED';` | Insert two rows with `status='CONFIRMED'` ⇒ second insert fails.                         |
-
-### Consistent Lock Ordering to Avoid Deadlocks
-
-Deadlocks occur when transactions lock resources in different orders. By enforcing a global lock acquisition order in all your transactions, you eliminate the circular dependencies that lead to deadlocks.
-
-1. Decide on a global order (e.g., always lock `flights` before `seats`).
-2. Code every transaction to follow that order.
-3. **Verify:** turn on deadlock logging (`log_lock_waits=on` in PostgreSQL) and run parallel stress tests; no deadlocks should appear.
-
-## Monitor & Tune Locking in Production
-
-*Proactive, continuous monitoring is the cheapest insurance you can buy against “everything-is-stuck” incidents.  The goal is to notice lock contention **while it is still a warning sign**—long before users start calling, background jobs fall behind, or an outage page lights up.*
-
-### Why you watch
-
-| What you’re looking for               | Why it matters                                                                                  | Typical symptom in the app                     |
-| ------------------------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| **Long-running transactions**         | They hold locks far beyond the “polite” window, slowing everyone else.                          | Pages hang, batch jobs back up.                |
-| **Lock-wait time & blocked sessions** | Indicates immediate pain and the exact sessions involved.                                       | Sudden latency spikes.                         |
-| **Deadlocks**                         | Proof the workload has crossed a concurrency threshold where simple waiting will never resolve. | Intermittent 400/500 errors, rolled-back work. |
-| **Changing hotspot objects**          | Which tables/rows/indexes get hotter over time?                                                 | Emerging scalability bottlenecks.              |
-
-### Instant health-check queries  (engine specifics)
-
-| Engine             | Handy views / commands                                                                                                    | What to keep on the big screen                                                             | Sample “grab-it-now” query                                                                                                                                                                             |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **PostgreSQL**     | `pg_stat_activity`, `pg_locks`, `pg_blocking_pids()`                                                                      | • Active vs idle in txn<br>• `wait_event = lock` count<br>• Blocking tree                  | `SELECT pid, state, now() - xact_start AS age, wait_event_type, wait_event, query FROM pg_stat_activity WHERE state = 'active' AND now() - xact_start > interval '30s';`                               |
-| **SQL Server**     | `sys.dm_exec_sessions`, `sys.dm_exec_requests`, `sys.dm_tran_locks`, `sys.dm_os_waiting_tasks`                            | • `waiting_tasks_count` on **LCK\_**\* waits<br>• Top blockers from `sys.dm_exec_sessions` | `SELECT TOP 10 blocking_session_id, wait_time_ms, wait_type, [text] FROM sys.dm_exec_requests CROSS APPLY sys.dm_exec_sql_text(sql_handle) WHERE blocking_session_id <> 0 ORDER BY wait_time_ms DESC;` |
-| **MySQL / InnoDB** | `SHOW ENGINE INNODB STATUS\G`, `information_schema.innodb_trx` / `innodb_locks` / `innodb_lock_waits`, Performance Schema | • “LATEST DETECTED DEADLOCK” section<br>• `trx_wait_started` age                           | `SELECT waiting_trx_id, waiting_pid, blocking_pid, waiting_query FROM information_schema.innodb_lock_waits;`                                                                                           |
-| **Oracle**         | `V$LOCK`, `V$SESSION`, `DBA_BLOCKERS`, `DBA_WAITERS`, `V$ASH`                                                             | • `BLOCKING_SESSION_STATUS = 'VALID'` count<br>• Session trees from `DBA_BLOCKERS`         | `SELECT s.sid, s.serial#, l.id1 AS resource1, l.id2 AS resource2, s.seconds_in_wait FROM v$session s JOIN v$lock l ON s.sid = l.sid WHERE l.block = 1;`                                                |
-> **Tip** Save each snippet in a “first-aid” script kit (one per engine) so on-call staff can paste-and-go.
-
-### Alert thresholds that catch trouble early  (*tune for your SLA*)
-
-| Symptom                           | OLTP starting point | Analytic/ETL starting point | How to alert                                    |
-| --------------------------------- | ------------------- | --------------------------- | ----------------------------------------------- |
-| **Transaction age**               | 30 s                | 5 min                       | gauge, page on P95>threshold for 10 min         |
-| **Lock wait**                     | 2 s                 | 30 s                        | histogram + alert on >N waits > threshold / min |
-| **Deadlocks**                     | 1/min               | 5/min                       | count(\*) from deadlock view over 5 min window  |
-| **% time spent waiting on locks** | 5 %                 | 15 %                        | ratio of lock-wait time to total session time   |
-
-A good rule of thumb: **alert on a trend, not a single incident**—except for deadlocks, which deserve immediate attention because they roll back user work.
-
-### When an alert fires—triage playbook
-
-I. **Grab blocker details** (queries above) and write them to an incident doc.
-
-II. **Decide: kill vs wait**
-
-* OLTP?  Kill or nudge the blocker; user impact is measured in seconds.
-* Batch/ETL?  Often OK to wait unless the blocker exceeds a soft limit (e.g., 10 min).
-
-III. **Collect forensic artefacts**
-
-* PostgreSQL — enable `log_lock_waits`, `deadlock_timeout = 500ms` temporarily.
-* SQL Server — run an Extended Events session with `xml_deadlock_report`.
-* MySQL — dump `SHOW ENGINE INNODB STATUS` every 30 s until clear.
-* Oracle — generate an AWR or ASH report over the incident window.
-
-IV. **Mitigate**
-
-* Shorten transaction scopes (commit early, avoid open cursors).
-* Add or refine indexes so readers don’t escalate to page/extent locks.
-* Re-order statements to access tables in a consistent order.
-* Consider optimistic isolation (PostgreSQL `READ COMMITTED` + `statement_timeout`, SQL Server `READ_COMMITTED_SNAPSHOT`, Oracle `FOR UPDATE SKIP LOCKED`).
-
-### Automating the watch
-
-| Layer                   | Tooling ideas                                                                                                                           | Notes & nice-to-haves                                                                                                                                         |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **DB native**           | PostgreSQL `pg_stat_statements`, `pgwatch2`; SQL Server Agent alerts + Query Store; MySQL Performance Schema; Oracle Enterprise Manager | Fire alerts directly from the database when possible—latency-free and resilient to network loss.                                                              |
-| **Metrics/time-series** | Prometheus + Grafana, Datadog DBM, New Relic, AWS CloudWatch RDS metrics                                                                | Export `lock_wait_time`, `deadlocks_total`, `xact_age_seconds` as counters/gauges.  Grafana’s state-timeline panel is perfect for showing blockers over time. |
-| **Notification**        | PagerDuty, Opsgenie, Slack/Teams webhook                                                                                                | Include the SQL text & locks held so the first responder can act without shell access.                                                                        |
-
-### Continuous improvement loop
-
-1. **Review weekly** the “top ten longest blockers” list.
-2. **Refactor** high-contended code paths (break up batch jobs, swap row for key-value store where feasible).
-3. **Tune thresholds** as usage grows—successful apps outgrow yesterday’s idea of “long”.
-4. **Educate developers**: share post-mortems, highlight how small design choices (e.g., “always write parent then child”) reduce deadlock risk.
-
-> *“A lock issue once a quarter is a blameless learning opportunity.  The same lock issue every week is a monitoring failure.”*
-
-## Real-World Example: Ticket Booking System
-
-Below is a self-contained, “copy-paste-ready” walk-through you can run on your laptop to **see the double-booking bug happen, then fix it, and finally prove the fix works**.
-
-### Stack & prerequisites
-
-| Layer                       | Why we pick it                                                                    | Other options                                                                                                   |
-| --------------------------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| **PostgreSQL ≥ 10**         | Mature row-level locks (`SELECT … FOR UPDATE`) and full ACID isolation levels.    | MySQL (InnoDB), SQL Server (`WITH (UPDLOCK)`), Oracle (`SELECT … FOR UPDATE`), MariaDB, CockroachDB, YugabyteDB |
-| **Python 3.9+**             | Quick to script concurrent threads; `psycopg2-binary` client is ubiquitous.       | Node.js + pg, Java + JDBC, Go + pgx                                                                             |
-| **psycopg2-binary**         | PostgreSQL driver.                                                                | pg-8000, asyncpg                                                                                                |
-| **Threading** (not asyncio) | Easiest to show true race with two parallel transactions in separate connections. | multiprocessing, separate psql shells                                                                           |
-
-> **Install once**
->
-> ```bash
-> pip install psycopg2-binary
-> # PostgreSQL: brew install postgresql or apt install postgresql
-> ```
-
-The same SQL works, almost verbatim, on the other databases listed above (the locking keywords differ slightly—see § 5).
-
-### Build a miniature ticket system
+Sometimes the decision does not fit into a `WHERE` condition. Perhaps the price depends on what the customer has bought before, or five books of a parcel must all be there. Then tell the database at the moment of reading that you intend to write:
 
 ```sql
--- file: setup.sql
-DROP TABLE IF EXISTS concerts CASCADE;
-CREATE TABLE concerts (
-    id          SERIAL PRIMARY KEY,
-    title       TEXT NOT NULL,
-    tickets_left INTEGER NOT NULL CHECK (tickets_left >= 0)
+UPDATE products SET stock = 1 WHERE product_id = 20;
+```
+
+```text
+A> BEGIN;
+BEGIN
+B> BEGIN;
+BEGIN
+A> SELECT stock FROM products WHERE product_id = 20 FOR UPDATE;
+ stock
+-------
+     1
+(1 row)
+B> SELECT stock FROM products WHERE product_id = 20 FOR UPDATE;
+(B waits)
+A> UPDATE products SET stock = 0 WHERE product_id = 20;
+UPDATE 1
+A> COMMIT;
+COMMIT
+(B goes on)
+ stock
+-------
+     0
+(1 row)
+B> ROLLBACK;
+ROLLBACK
+```
+
+`FOR UPDATE` locks the row as an `UPDATE` would. Bob's `SELECT` waits, and when it answers, it shows the stock *after* Alice's purchase. In PostgreSQL and MySQL an ordinary `SELECT` without `FOR UPDATE` does not wait, so the shop window keeps working. For the same reason the lock only helps if *every* program that sells books asks for it.
+
+The price is the waiting. While Alice's transaction is open, nobody else can buy this book. So do everything slow before the lock or after it, and never wait for a human being or another company's server while holding one. If several rows are needed, lock them in a fixed order, for example by `product_id`. Otherwise two customers with the same two books in their baskets can block each other for good, which is the subject of the note on [deadlocks](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/02_deadlocks.md).
+
+## Write only if nothing has changed
+
+The third way does not lock while thinking. Each row carries a version number, and whoever writes must name the version that the decision was based on:
+
+```sql
+ALTER TABLE products ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+UPDATE products SET stock = 1 WHERE product_id = 20;
+```
+
+```text
+A> SELECT stock, version FROM products WHERE product_id = 20;
+ stock | version
+-------+---------
+     1 |       0
+(1 row)
+B> SELECT stock, version FROM products WHERE product_id = 20;
+ stock | version
+-------+---------
+     1 |       0
+(1 row)
+A> UPDATE products SET stock = 0, version = 1 WHERE product_id = 20 AND version = 0;
+UPDATE 1
+B> UPDATE products SET stock = 0, version = 1 WHERE product_id = 20 AND version = 0;
+UPDATE 0
+B> SELECT stock, version FROM products WHERE product_id = 20;
+ stock | version
+-------+---------
+     0 |       1
+(1 row)
+```
+
+Bob's `UPDATE 0` means "somebody was faster". He reads again, sees the stock of 0 and learns that the book is gone. If there were copies left, he would try again with version 1. This is **optimistic** locking: one hopes that nothing happens and checks at the end. It needs no open transaction between reading and writing, so it is the natural choice when a person edits a form for ten minutes. If many customers want the same row, most attempts fail and are repeated, as we shall see.
+
+## A room that is not in the table yet
+
+The shop also rents out its reading room for evenings. A booking is a new row, and here the trap is deeper. Alice and Bob both want the room on 14 March, she from 18 to 20 o'clock and he from 19 to 21.
+
+```sql
+CREATE TABLE room_bookings (
+    room_id     INTEGER NOT NULL,
+    during      TSRANGE NOT NULL,
+    customer_id INTEGER NOT NULL REFERENCES customers (customer_id)
+);
+```
+
+```text
+A> BEGIN;
+BEGIN
+B> BEGIN;
+BEGIN
+A> SELECT * FROM room_bookings WHERE room_id = 1 AND during && '[2026-03-14 18:00, 2026-03-14 20:00)' FOR UPDATE;
+ room_id | during | customer_id
+---------+--------+-------------
+(0 rows)
+B> SELECT * FROM room_bookings WHERE room_id = 1 AND during && '[2026-03-14 19:00, 2026-03-14 21:00)' FOR UPDATE;
+ room_id | during | customer_id
+---------+--------+-------------
+(0 rows)
+A> INSERT INTO room_bookings VALUES (1, '[2026-03-14 18:00, 2026-03-14 20:00)', 1);
+INSERT 0 1
+B> INSERT INTO room_bookings VALUES (1, '[2026-03-14 19:00, 2026-03-14 21:00)', 2);
+INSERT 0 1
+A> COMMIT;
+COMMIT
+B> COMMIT;
+COMMIT
+```
+
+Nobody waited. `FOR UPDATE` locks the rows that it finds, and it found none. An absence cannot be locked this way.
+
+What helps is a constraint, because the database checks it against rows that other transactions are just inserting. For periods PostgreSQL has the exclusion constraint. This one says that no two rows may have the same room (`=`) and overlapping times (`&&`):
+
+```sql
+TRUNCATE room_bookings;
+CREATE EXTENSION btree_gist;
+ALTER TABLE room_bookings
+    ADD CONSTRAINT one_group_at_a_time EXCLUDE USING gist (room_id WITH =, during WITH &&);
+```
+
+```text
+A> BEGIN;
+BEGIN
+B> BEGIN;
+BEGIN
+A> INSERT INTO room_bookings VALUES (1, '[2026-03-14 18:00, 2026-03-14 20:00)', 1);
+INSERT 0 1
+B> INSERT INTO room_bookings VALUES (1, '[2026-03-14 19:00, 2026-03-14 21:00)', 2);
+(B waits)
+A> COMMIT;
+COMMIT
+(B goes on)
+ERROR:  conflicting key value violates exclusion constraint "one_group_at_a_time"
+DETAIL:  Key (room_id, during)=(1, ["2026-03-14 19:00:00","2026-03-14 21:00:00")) conflicts with existing key (room_id, during)=(1, ["2026-03-14 18:00:00","2026-03-14 20:00:00")).
+B> ROLLBACK;
+ROLLBACK
+```
+
+Bob waits because the database does not know yet whether Alice's row will stay. If she had rolled back, his booking would have gone through.
+
+Few other databases can compare periods. But if the room is rented by the hour, or a seat belongs to one flight, an ordinary unique constraint does the same everywhere: one row per hour, and `UNIQUE (room_id, starts_at)`. A cancelled booking has to make room for a new one. In PostgreSQL, SQLite and SQL Server a unique index with a condition such as `WHERE status = 'confirmed'` allows for that; elsewhere move the cancelled bookings to another table.
+
+## Leave it to the isolation level
+
+At the level SERIALIZABLE the database promises that the result is the same as if the transactions had run one after the other. The program of the beginning then becomes correct without any lock in the code:
+
+```sql
+UPDATE products SET stock = 1 WHERE product_id = 20;
+```
+
+```text
+A> BEGIN ISOLATION LEVEL SERIALIZABLE;
+BEGIN
+B> BEGIN ISOLATION LEVEL SERIALIZABLE;
+BEGIN
+A> SELECT stock FROM products WHERE product_id = 20;
+ stock
+-------
+     1
+(1 row)
+B> SELECT stock FROM products WHERE product_id = 20;
+ stock
+-------
+     1
+(1 row)
+A> UPDATE products SET stock = 0 WHERE product_id = 20;
+UPDATE 1
+B> UPDATE products SET stock = 0 WHERE product_id = 20;
+(B waits)
+A> COMMIT;
+COMMIT
+(B goes on)
+ERROR:  could not serialize access due to concurrent update
+B> ROLLBACK;
+ROLLBACK
+```
+
+The promise is kept by refusing. Bob's program gets an error with the code 40001 and must start the whole transaction again, from the reading on. So every transaction needs a loop around it, and all transactions that touch the stock have to run at this level. What the levels promise, and how databases differ, is explained in the note on [isolation levels](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/05_serializable_vs_repeatable_read.md).
+
+## Two hundred customers, one hundred copies
+
+How do the methods compare when it gets crowded? The program [`double_booking.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/07_concurrency_control/double_booking.py) lets 200 customers buy at the same time through 20 connections. There are 100 copies, and the program needs 5 ms for its own work between reading and writing.
+
+<!-- run: postgres varies: number -->
+```console
+$ python -m double_booking
+method            confirmed  stock left  attempts  seconds
+read_then_write         200          89       200     0.07
+one_statement           100           0       200     0.07
+lock_first              100           0       200     0.60
+compare_version         100           0      2093     0.57
+serializable            100           0      1978     0.67
+```
+
+The first line is the program from the beginning. It has confirmed all 200 orders for 100 copies, and it still believes that most of the copies are there, because up to twenty customers at a time read the same number and wrote the same result.
+
+The other four sell exactly 100 copies, at different prices. With one statement the row is locked only for an instant, and the 5 ms of work happen before that, side by side. `lock_first` puts the work inside the lock, so the purchases queue up, and 100 of them take at least $100\cdot5\text{ ms}=0.5$ s. The last two have no queue. But of up to twenty customers who start from the same number only one succeeds, and the others have worked their 5 ms for nothing. So again one copy is sold every 5 ms, as in the queue, with ten times as many attempts.
+
+This is the worst case, one row that everybody wants. With 500 books and customers who want different ones, conflicts are rare, and the four methods take about the same time.
+
+![Sold copies and attempts of the five methods: only the first sells more than there is, and the last two need about 2,000 attempts for 200 customers](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/07_concurrency_control/04_double_booking_problem_methods.svg)
+
+## The same shop on MySQL
+
+MySQL starts transactions at the level REPEATABLE READ, which sounds safer than PostgreSQL's default. For this problem it is not:
+
+<!-- run: mysql -->
+```sql
+UPDATE products SET stock = 1 WHERE product_id = 20;
+```
+
+```text
+A> START TRANSACTION;
+Query OK, 0 rows affected
+B> START TRANSACTION;
+Query OK, 0 rows affected
+A> SELECT stock FROM products WHERE product_id = 20;
++-------+
+| stock |
++-------+
+|     1 |
++-------+
+1 row in set
+B> SELECT stock FROM products WHERE product_id = 20;
++-------+
+| stock |
++-------+
+|     1 |
++-------+
+1 row in set
+A> UPDATE products SET stock = 0 WHERE product_id = 20;
+Query OK, 1 row affected
+Rows matched: 1  Changed: 1  Warnings: 0
+B> UPDATE products SET stock = 0 WHERE product_id = 20;
+(B waits)
+A> COMMIT;
+Query OK, 0 rows affected
+(B goes on)
+Query OK, 0 rows affected
+Rows matched: 1  Changed: 0  Warnings: 0
+B> SELECT stock FROM products WHERE product_id = 20;
++-------+
+| stock |
++-------+
+|     1 |
++-------+
+1 row in set
+B> COMMIT;
+Query OK, 0 rows affected
+```
+
+There is no error. Bob's `SELECT` even goes on showing 1 after his own `UPDATE`, since the row already contained the 0 that he wanted to write. MySQL reports `Changed: 0`, and his snapshot still holds the old value. In PostgreSQL the same steps at REPEATABLE READ end with "could not serialize access due to concurrent update".
+
+The cures are the same as before. The single statement with `stock >= 1` and `SELECT ... FOR UPDATE` work in MySQL as they do in PostgreSQL. SQLite allows only one writer at a time in the whole database. There `BEGIN IMMEDIATE` makes a transaction take that place before it reads, and a second one waits as long as its timeout allows. In SQL Server a reader announces its intention with the hint `WITH (UPDLOCK)` after the table name, which was not run for this note.
+
+## When paying takes ten minutes
+
+A customer who has put the last copy into the basket needs time to pay. A lock is the wrong tool for this, because it lives only as long as the transaction and stops everybody else. What the customer needs is a reservation, and that is a row like any other:
+
+<!-- run: postgres varies: time -->
+```sql
+CREATE TABLE reservations (
+    reservation_id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    product_id     INTEGER NOT NULL REFERENCES products (product_id),
+    customer_id    INTEGER NOT NULL REFERENCES customers (customer_id),
+    expires_at     TIMESTAMPTZ NOT NULL
 );
 
-INSERT INTO concerts (title, tickets_left) VALUES ('RockFest 2025', 1);
+BEGIN;
+UPDATE products SET stock = stock - 1 WHERE product_id = 10 AND stock >= 1;
+INSERT INTO reservations (product_id, customer_id, expires_at)
+    VALUES (10, 1, now() + interval '10 minutes') RETURNING reservation_id, expires_at;
+COMMIT;
+```
+```text
+CREATE TABLE
+BEGIN
+UPDATE 1
+ reservation_id |          expires_at
+----------------+-------------------------------
+              1 | 2026-12-29 10:15:07.226928+00
+(1 row)
+
+INSERT 0 1
+COMMIT
 ```
 
-```bash
-psql -U postgres -f setup.sql
-```
-
-We start with **exactly one ticket** left, which is the classic “last-seat” problem.
-
-### Reproduce the double-booking bug
-
-Create `race_demo.py`:
-
-```python
-import psycopg2, threading, time, random
-
-DSN = "dbname=postgres user=postgres host=localhost"
-
-def buy_ticket(name):
-    conn = psycopg2.connect(DSN)
-    conn.set_session(isolation_level='READ COMMITTED', autocommit=False)
-    cur = conn.cursor()
-
-    try:
-        cur.execute("BEGIN;")                         # open txn
-        cur.execute("SELECT tickets_left FROM concerts WHERE id = 1;")
-        tickets = cur.fetchone()[0]
-        print(f"{name}: saw {tickets} ticket(s) left")
-
-        if tickets > 0:
-            # simulate user thinking
-            time.sleep(random.uniform(0.5, 1.5))
-            cur.execute("UPDATE concerts SET tickets_left = tickets_left - 1 WHERE id = 1;")
-            print(f"{name}: bought the ticket!")
-        else:
-            print(f"{name}: no tickets left")
-
-        conn.commit()
-    except Exception as e:
-        print(f"{name}: ERROR {e}")
-        conn.rollback()
-    finally:
-        conn.close()
-
-threads = [threading.Thread(target=buy_ticket, args=(f"User{i}",)) for i in (1, 2)]
-for t in threads: t.start()
-for t in threads: t.join()
-
-with psycopg2.connect(DSN) as check_conn:
-    with check_conn.cursor() as cur:
-        cur.execute("SELECT tickets_left FROM concerts WHERE id = 1;")
-        print("After race, tickets_left =", cur.fetchone()[0])
-```
-
-Run it twice:
-
-```bash
-python race_demo.py
-```
-
-**Expected output without locks (typical run)**
-
-```
-User1: saw 1 ticket(s) left
-User2: saw 1 ticket(s) left
-User1: bought the ticket!
-User2: bought the ticket!
-After race, tickets_left = -1        <-- Over-sale!
-```
-
-Both threads decremented the same row because they **read before each other updated**, demonstrating a real-world overbooking.
-
-### Prevent it (pessimistic locking)
-
-Patch the critical section with `SELECT … FOR UPDATE`:
-
-```python
-# ---------- only the changed part ----------
-cur.execute("SELECT tickets_left FROM concerts WHERE id = 1 FOR UPDATE;")
-```
-
-(Full fixed file: `race_demo_fixed.py` in the repo below.)
-
-Reset stock then test again:
-
-```bash
-psql -U postgres -c "UPDATE concerts SET tickets_left = 1 WHERE id = 1;"
-python race_demo_fixed.py
-```
-
-**Expected output with lock**
-
-```
-User1: saw 1 ticket(s) left
-User1: bought the ticket!
-User2: waiting for row lock...
-User2: saw 0 ticket(s) left
-User2: no tickets left
-After race, tickets_left = 0         <-- Correct
-```
-
-> In practice you’d intercept “no tickets left” on the application layer and return an *HTTP 409 – Sold Out*.
-
-Why it works:
-
-* `FOR UPDATE` grabs an exclusive row-level lock.
-* While User 1 holds it, User 2 blocks until the lock is released.
-* Once User 2 enters, the row value is already updated, so it sees `0` and aborts its purchase path.
-
-### At a glance: equivalents in other engines
-
-| Engine         | Pessimistic lock syntax                                              | Notes                                                               |
-| -------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| PostgreSQL     | `SELECT … FOR UPDATE`                                                | Recommended. Use `FOR NO KEY UPDATE` if only updating non-key cols. |
-| MySQL (InnoDB) | `SELECT … FOR UPDATE`                                                | Works only in a transaction; default isolation `REPEATABLE READ`.   |
-| SQL Server     | `SELECT … WITH (UPDLOCK, ROWLOCK)`                                   | Or table hint in `UPDATE …`.                                        |
-| Oracle         | `SELECT … FOR UPDATE`                                                | Same behavior as Postgres.                                          |
-| MongoDB        | Use a **transaction** plus an `$inc` with `$cond` or `findAndModify` | Replica sets/sharded clusters only.                                 |
-| Redis          | `EVAL` Lua script implementing `GET tickets; DECR ticket` atomically | Single-threaded nature keeps atomicity.                             |
-
-### Alternative: optimistic locking
-
-If you dislike blocking, add a **version column**:
+When the payment arrives, the program turns the reservation into an order, but only if it is still there:
 
 ```sql
-ALTER TABLE concerts ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+DELETE FROM reservations WHERE reservation_id = 1 AND expires_at > now() RETURNING product_id, customer_id;
+```
+```text
+ product_id | customer_id
+------------+-------------
+         10 |           1
+(1 row)
+
+DELETE 1
 ```
 
-Application flow:
-
-I. `SELECT tickets_left, version FROM concerts WHERE id = 1;`
-
-II. If tickets\_left > 0, run
+One row means that the copy is Alice's, and the order is inserted in the same transaction. No row means that she was too late and gets her money back. A small job runs every minute and returns the copies of expired reservations to the stock:
 
 ```sql
-UPDATE concerts
-   SET tickets_left = tickets_left - 1,
-       version = version + 1
- WHERE id = 1
-   AND version = :previous_version;
+WITH expired AS (
+    DELETE FROM reservations WHERE expires_at <= now() RETURNING product_id
+)
+UPDATE products SET stock = stock + returned.copies
+FROM (SELECT product_id, count(*) AS copies FROM expired GROUP BY product_id) AS returned
+WHERE products.product_id = returned.product_id;
+```
+```text
+UPDATE 0
 ```
 
-III. Check `cursor.rowcount`:
+The payment and the cleaning job cannot both get the same reservation, since only one `DELETE` can remove a row. It is the first cure again, one statement that looks and acts.
 
-* `1` → success
-* `0` → someone modified the row first ⇒ retry or inform user.
+A related accident has a single customer. Alice presses "buy" twice, or her phone repeats a request that got no answer. No stock check can notice that, because both orders are valid. Let the page create a random number when it is loaded, send it along with the order, and store it in a column with a `UNIQUE` constraint. The second request then fails, and the program shows the order that already exists.
 
-Works everywhere a single `UPDATE` can match on the old version.
+## Which one?
 
-### Quick checklist for your project
+Start with the single statement. It is the shortest, the fastest, and hard to get wrong. If the thing being sold is a row that does not exist yet, use a constraint, because nothing else in this list protects an absence except SERIALIZABLE. If the decision needs several steps in the program, lock first and keep the transaction short. If a human being thinks between reading and writing, compare versions. SERIALIZABLE is the choice when the rules are so entangled that you cannot say which row to lock, provided that every transaction can be repeated.
 
-I. **Pick your strategy**
+All of this protects one database. If the stock is in one system and the payment in another, no lock covers both, and the reservation with its expiry date is the part of this note that still works.
 
-* Low traffic → pessimistic lock is simplest.
-* High traffic / micro-services → optimistic retries scale better.
+## Questions
 
-II. **Keep the critical section tiny** – read, validate, update, commit.
+<details>
+<summary>1. A colleague moves the check into the application: a lock in the Python program makes sure that only one thread at a time sells a book. Is the shop safe?</summary>
 
-III. **Always wrap in a transaction**; otherwise `FOR UPDATE` does nothing.
+Only as long as there is a single process that sells books. With a second server, or a script that corrects the stock at night, the lock in one program's memory means nothing to the other. The database is the only place that all of them pass through.
 
-IV. Add **monitoring**: alert if `tickets_left` ever < 0 or if conflicts exceed a threshold.
+</details>
 
-V. Unit-test with **concurrency harness** (exactly like `race_demo.py`) in CI.
+<details>
+<summary>2. An order contains 2 copies of product 10 and 1 copy of product 20. How do you sell it with single statements?</summary>
 
-## Review questions
+One `UPDATE` per product in one transaction, `stock = stock - 2 ... AND stock >= 2` for the first and `stock = stock - 1 ... AND stock >= 1` for the second. If either answers with 0 rows, roll back, and the copies of the other product return to the shelf. Go through the products in the order of their numbers in every order. Otherwise a customer with 10 and 20 and another with 20 and 10 can wait for each other.
 
-1. What is the double-booking problem in database systems, and in which types of applications is it commonly encountered?
-2. What are the primary causes of the double-booking problem, such as race conditions and inadequate locking mechanisms?
-3. How do shared and exclusive locks help prevent the double-booking problem, and what is the difference between them?
-4. What concurrency control strategies can be implemented to avoid double-booking, including proper locking, setting appropriate isolation levels, and using optimistic concurrency control?
-5. What are some best practices for designing transactions and managing locks to minimize the risk of double-booking in high-concurrency environments?
+</details>
+
+<details>
+<summary>3. The table of the experiment shows 0.07 s for one statement and 0.6 s for locking first. What would they be with 50 ms of work instead of 5 ms?</summary>
+
+With the lock, the 100 purchases follow each other, so at least $100\cdot0.05=5$ s. With one statement the work is done by 20 connections side by side before any lock is taken. The 200 customers are ten rounds of 50 ms, about 0.5 s. The difference between the two is not the lock itself but what happens while it is held.
+
+</details>
+
+<details>
+<summary>4. Why does comparing the stock itself, <code>UPDATE ... SET stock = 4 WHERE product_id = 20 AND stock = 5</code>, work here without a version column, and when would it fail?</summary>
+
+If the stock is still 5, writing 4 is right, no matter what has happened in between. For a counter that is enough. It fails if the same value can return with a different meaning. Suppose that the decision also depended on the price, and somebody changed the price while one copy was sold and another returned. The stock is 5 again, and the condition notices nothing. A version number only ever goes up, so it notices every change of the row.
+
+</details>

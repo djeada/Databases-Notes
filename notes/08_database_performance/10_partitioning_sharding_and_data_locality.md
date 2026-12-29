@@ -1,483 +1,105 @@
-# Partitioning, Sharding, and Data Locality for Performance
+# Data Locality, or Which Rows Lie Together
 
-Large datasets can be divided so queries touch less data and maintenance works on smaller units. The terms are related but not interchangeable.
+A database never fetches a row. It fetches the page on which the row lies, with some 150 others, and whether those others are of any use decides what a query costs. If the 660 rows of an answer lie side by side, five pages are enough. If they are strewn over the table, it takes hundreds. The rows are the same and so is the index.
 
-## Partitioning versus sharding
+This is the thread that connects sorted tables, partitions and shards. All three decide which rows are neighbors, on a page, in a file, or on a server. In this note we arrange the same sales in five ways, put the same four questions to each, and then follow the idea across the network.
 
-Partitioning usually means dividing one logical table into pieces.
+## One table, five arrangements
 
-~~~text
-orders
-├── orders_2026_01
-├── orders_2026_02
-└── orders_2026_03
-~~~
+The program [`layouts.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/08_database_performance/layouts.py) writes the 1.8 million lines of all orders into a table `sales`, each with its order, customer, date and book. It does so five times: in the order of time, as a shop writes them, then sorted by customer, then sorted by book. The fourth table is divided into a [partition](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/02_partitioning.md) for each month, and within the month the rows are sorted by customer. The fifth has sixteen partitions, chosen by a hash of the customer. Each has the same four indexes, on the order, the customer, the book and the date. Then the program asks for the sales of one order, one customer, one book and one month, and counts the pages.
 
-Sharding usually means distributing data across independent servers or database instances.
+<!-- run: postgres big -->
+```console
+$ python -m layouts
+pages read for                     one order  one customer      one book     one month
+(rows in the answer)                       4           660         1,204        99,890
+by time                                    4           354         1,136           726
+by customer                                4             8         1,149         9,881
+by book                                    7           649            13         1,226
+months, by customer inside                73           108         1,218           637
+16 parts by hash of customer              33           286         1,178           770
+the whole table has 11,605 pages
+```
 
-~~~text
-tenant A-C -> shard 1
-tenant D-M -> shard 2
-tenant N-Z -> shard 3
-~~~
+![A table of five arrangements and four questions, colored by the number of pages. Each arrangement is pale for its own question and dark for the others](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/08_database_performance/10_partitioning_sharding_and_data_locality_matrix.svg)
 
-Partitioning can exist on one server. Sharding introduces distributed-system costs.
+Take the second column. Noah Brown, customer 4, has bought 660 lines. A page holds 157 of them, so they fit on five pages, and with the three pages of the index that makes the 8 that we see in the table sorted by customer. In the table sorted by time his 360 orders lie wherever they happened to fall. If $k$ things are thrown at random onto $N$ pages, they hit
 
-## Why partition
+$$
+P=N\left(1-\left(1-\frac1N\right)^{k}\right)
+$$
 
-Useful goals include:
+different ones, as derived in the note on [heaps and clustered tables](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/09_clustered_indexes_heap_tables_and_row_locality.md). With $N=11{,}605$ and $k=360$ this gives 354, and 354 were read. Practically every order costs a page of its own.
 
-- partition pruning,
-- smaller indexes,
-- easier archival/drop,
-- lower maintenance scope,
-- time-based lifecycle management.
+Now read along the rows. Sorting by customer makes one customer 44 times cheaper and one month 14 times more expensive. Sorting by book brings a book from 1,136 pages to 13 and nearly doubles the cost of the customer. A table can lie in only one order. Whatever we move together, we tear something else apart, and the question for the best arrangement has no answer until somebody says which query matters.
 
-Partitioning does not automatically make every query faster.
+Two entries are free gifts. An order costs four pages in the first two tables, because its lines came in at the same moment and belong to the same customer. And in the table by time a whole month is read almost as cheaply as from the partition made for it, 726 pages against 637. A shop writes its sales in the order of time anyway. As long as nobody shuffles them, an ordinary index on the date finds a month in one piece, or a tiny [BRIN index](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/10_specialized_index_structures.md).
 
-## Partition pruning
+## The compromise
 
-Suppose events are partitioned by month.
+The fourth table is the interesting one. The month is perfect there, and the customer costs 108 pages instead of 354, although the table is not sorted by customer as a whole. There are 36 months, and in each of them his rows lie together on one or two pages. Added to this are two index pages per partition. So with $m$ partitions a customer costs about
 
-Query:
+$$
+m\cdot(2+1)=36\cdot3=108 .
+$$
 
-~~~sql
-WHERE event_time >= '2026-10-01'
-  AND event_time <  '2026-11-01'
-~~~
+The rough order is by time and the fine order by customer, and both questions profit. The price stands in the first column. The number of an order says nothing about its month, so the database must look into all 36 indexes, and the four pages become 73. Give the query the date as well, and it is cheap again.
 
-A compatible partition key can let the engine avoid unrelated months.
+The fine order does not come by itself. New sales arrive in the order of time, and only when a month is over can it be sorted once, with [`CLUSTER`](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/09_clustered_indexes_heap_tables_and_row_locality.md) on its partition. This is one of the good reasons for partitions: the finished months stay sorted, because nobody writes to them any more.
 
-~~~text
-12 monthly partitions
-query needs October
-        |
-        v
-scan October only
-~~~
+The sixteen parts by hash are disappointing on one server. All of Noah's rows lie in one sixteenth of the table, but strewn over it, and 286 pages are hardly better than 354. The formula knows this too: $N=725$ pages in a part and $k=360$ orders give 284. A partition is a fence and not an order. It pays only if a query wants a large part of what is inside. The hash is made for something else, for spreading the work over several machines.
 
-This reduces work when pruning is effective.
+## What a page costs
 
-## Partition key must match access patterns
+Why do we count pages and not milliseconds? Because the time is the number of pages times the price of one, and the price depends on where the page lies. If it is in memory, a page costs well under a microsecond, and 354 of them are not worth talking about. If it has to come from an SSD at 100 microseconds, Noah's page takes 35 ms instead of 0.8. From a rotating disk with 8 ms for each jump it would be almost three seconds.
 
-If most queries filter by tenant but the table is partitioned only by year, pruning may not help tenant queries.
+This is why bad locality stays hidden for so long. While the whole table fits into memory, all arrangements are fast. As the shop grows, the memory holds less and less of it, and one day the page "my orders" is slow, although nobody has changed a line. Good locality also makes the memory go further. If the wanted rows lie together, a cached page carries 150 of them, and otherwise one, with 149 passengers.
 
-Choose from real access patterns and lifecycle requirements.
+## Tables that belong together
 
-## Range partitioning
+A join is a question of locality for two tables. An order and its lines are always read together. In our shop they are written at the same moment, so the lines of neighboring orders are neighbors too, and a join over one month reads both tables in one piece.
 
-Natural for:
+If you want everything about a *customer* in one place, the lines have to know him. In the shop's schema they do not, they only know their order. The table `sales` has copied the customer and the date into each line. This costs eight bytes per row and is against the rules of [normalization](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/02_normalization.md), but these two values never change once the order is placed. This is the usual price: for rows to lie together, both must carry the key by which they are arranged. MySQL's InnoDB gives the same thing for the asking, if the primary key of the lines begins with the customer. [Document databases](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/05_document_modeling.md) go the whole way and store the order with its lines as one piece.
 
-- time,
-- ordered numeric ranges,
-- archival windows.
+## Across the network
 
-Example:
+With [shards](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/03_sharding.md) the neighbors live on the same server, and the difference between near and far is no longer a page but a trip through the network, of perhaps half a millisecond. A join that finds both partners on the same server needs no trip. If the orders are divided by their number and the customers by theirs, the partner of a row is on the same server only by chance, with probability $1/n$. The rest must travel.
 
-~~~text
-2026-01
-2026-02
-2026-03
-~~~
+There are two ways to organize this. One can divide both tables anew by the common key, and then $(n-1)/n$ of all bytes go through the network. Or each server sends its part of the small table $S$ to all the others, and the large one $L$ stays where it is:
 
-Advantages:
+$$
+\text{divide anew: }\frac{n-1}{n}(S+L),\qquad \text{copy the small one: }(n-1)\thinspace S .
+$$
 
-- simple retention,
-- easy time-window pruning.
+The factor $n-1$ is in both, so copying is cheaper as long as $n<(S+L)/S$. For the sales by country the shop joins 3.6 MB of customers with 50 MB of orders, and $53.6/3.6=14.9$. With four servers dividing anew moves 40 MB, and copying only 11 MB. With 16 servers it is 50 against 54 MB. And if both tables had been divided by the customer from the beginning, it would be nothing at all.
 
-Risk:
+![Megabytes sent for one join against the number of servers: dividing both tables anew rises quickly to 50 and stays there, copying the small table grows in a straight line and overtakes it at 15 servers, and tables that already lie together send nothing](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/08_database_performance/10_partitioning_sharding_and_data_locality_travel.svg)
 
-- hottest writes may concentrate in newest partition.
+But data can also lie together too well. If all sales of a customer live on one server, the largest customer is one server's problem, and if all sales of today lie in one place, all the writing goes there, while the other servers watch. The note on [sharding](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/03_sharding.md) measures both. So one wants together what is *read* together, and apart what is *written* at the same time by many. For a shop the customer is a good key because he satisfies both: he reads his own orders and nobody else's, and there are 50,000 of him.
 
-## Hash partitioning
+## How to find the arrangement
 
-Hashing a key can spread rows more evenly.
+Write down the five queries that read the most pages, [pg_stat_statements](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/01_query_optimization_techniques.md) knows them, and beside each the number of rows it returns. Where a query reads about as many pages as rows, its rows are strewn. Then try the cheaper cures first. An [index that contains all columns](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/08_covering_partial_and_expression_indexes.md) of the query is nothing but a second copy, sorted differently, that the database maintains by itself. In our table an index on the customer with quantity and price would answer the second question with a handful of pages and leave the table as it is. A [summary](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/04_materialized_views.md) takes the reports away from it altogether. Only when neither is enough, arrange the table itself, by the key of the one query that matters most.
 
-~~~text
-hash(customer_id) % 16
-~~~
+## Questions
 
-Advantages:
+<details>
+<summary>1. A sensor table gets one row per minute from each of 1,000 devices, in the order of time, with 100 rows on a page. The usual query wants the last 24 hours of one device. How many pages does it read, and what would you change?</summary>
 
-- distribution.
+It wants 1,440 rows. Each minute fills 10 pages with 1,000 rows, and the device has one row among them. So all 1,440 lie on different pages, and it reads 1,440 pages where 15 would do. Partition by day and sort each finished day by device and time. For today, an index on (device, time) that contains the measured value does the same, without touching the table.
 
-Trade-off:
+</details>
 
-- range/time pruning may be weaker,
-- reading one time window may touch many partitions.
+<details>
+<summary>2. In the table with 36 months, how many pages does the question for customer 4 read if it is limited to the last three months?</summary>
 
-## List partitioning
+Only three partitions remain, with about three pages each, so 9. This is less than a tenth of the 108, and nearly as good as the table sorted by customer. If the page "my orders" shows the last three months first, the partitions by month are no disadvantage for it.
 
-Useful for discrete groups:
+</details>
 
-~~~text
-region = EU
-region = US
-region = APAC
-~~~
+<details>
+<summary>3. Two tables of 200 GB each are joined on 10 servers and are divided by different keys. How much travels, and how long does it take if each server can send 1 GB per second?</summary>
 
-Be careful with uneven groups.
+Dividing both anew moves $0.9\cdot400=360$ GB. All ten servers send at the same time, 36 GB each, so it takes 36 seconds. To copy one of the tables everywhere would be $9\cdot200=1{,}800$ GB. If the join runs every hour, divide one of the tables by the key of the other for good.
 
-## Too many partitions
-
-Thousands of tiny partitions can increase:
-
-- planning overhead,
-- metadata overhead,
-- maintenance complexity,
-- open-file/object count.
-
-A partitioning scheme needs a bounded lifecycle.
-
-## Too few partitions
-
-One giant partition defeats many benefits.
-
-Estimate:
-
-- rows per partition,
-- bytes per partition,
-- index size,
-- maintenance duration.
-
-## Local indexes versus global indexes
-
-Index behavior differs by engine.
-
-Some systems maintain indexes per partition; others support global structures.
-
-Operational implications include:
-
-- partition detach/drop behavior,
-- unique constraints,
-- rebuild cost.
-
-Check exact engine semantics.
-
-## Unique constraints across partitions
-
-A uniqueness rule such as:
-
-~~~text
-email must be unique globally
-~~~
-
-may be difficult if the partition key does not participate in the unique index.
-
-Partitioning is a correctness/schema decision too.
-
-## Partition maintenance
-
-Time-based retention can be cheap:
-
-~~~text
-DROP old partition
-~~~
-
-instead of:
-
-~~~text
-DELETE billions of old rows
-~~~
-
-Dropping a partition can avoid enormous row-by-row delete and vacuum work.
-
-## Partitioning is not sharding
-
-Partitioning a PostgreSQL table into 100 pieces on one host does not create 100 machines.
-
-CPU, memory, and storage limits still belong to that server.
-
-## Sharding
-
-Sharding routes each row/entity to one database node or group.
-
-Common shard keys:
-
-- tenant ID,
-- customer ID,
-- account ID,
-- hashed identifier.
-
-Good shard keys provide:
-
-- balanced load,
-- data locality,
-- predictable routing.
-
-## Data locality
-
-If one transaction needs rows that share a shard key, those rows can stay together.
-
-~~~text
-customer 42
-├── profile
-├── cart
-└── orders
-       |
-       v
-same shard
-~~~
-
-This reduces distributed coordination.
-
-## Cross-shard query
-
-Global query:
-
-~~~text
-top 100 products across all shards
-~~~
-
-may require:
-
-1. query each shard,
-2. transfer partial results,
-3. merge/sort globally.
-
-Distributed data movement can dominate local SQL time.
-
-## Cross-shard transaction
-
-A transaction spanning shards requires coordination.
-
-~~~text
-shard A
-   \
-    coordinator
-   /
-shard B
-~~~
-
-This increases latency and failure handling complexity.
-
-Design shard boundaries around high-value transaction locality when possible.
-
-## Hot shards
-
-A shard key can be logically correct but uneven.
-
-Example:
-
-~~~text
-tenant_id
-~~~
-
-when one tenant represents 60 percent of traffic.
-
-That tenant becomes a hot shard.
-
-Possible solutions:
-
-- dedicated shard for large tenant,
-- sub-shard by another key,
-- workload isolation,
-- rebalance.
-
-## Hash distribution trade-off
-
-Hashing often improves balance.
-
-But it can destroy locality for range queries.
-
-~~~text
-good:
-point lookup by customer_id
-
-harder:
-scan customers 1000 through 2000 in key order
-~~~
-
-Choose based on workload.
-
-## Time-series write hotspot
-
-Partitioning by event date can place all current writes in one partition.
-
-That may be fine on one database if the partition is not itself a separate node.
-
-In distributed systems, monotonically increasing range keys can create a single hot range/node.
-
-Understand the engine's physical distribution.
-
-## Secondary indexes in sharded systems
-
-An index lookup may need to fan out if the shard key is unknown.
-
-Example:
-
-~~~text
-WHERE email = ?
-~~~
-
-but shards are routed by:
-
-~~~text
-customer_id
-~~~
-
-Possible strategies:
-
-- global secondary index,
-- lookup directory,
-- duplicate mapping table,
-- broadcast query.
-
-Each adds maintenance or coordination cost.
-
-## Resharding
-
-Data distribution changes as the system grows.
-
-Plan for:
-
-- adding shards,
-- moving ranges/tenants,
-- balancing,
-- routing updates,
-- background copy/replay,
-- validation.
-
-A shard key that cannot be changed may become a long-term constraint.
-
-## Replication and sharding
-
-Each shard often has replicas.
-
-~~~text
-shard 1 -> primary + replicas
-shard 2 -> primary + replicas
-~~~
-
-Sharding solves capacity distribution.
-
-Replication solves availability/read scaling.
-
-They are separate dimensions.
-
-## Read replicas
-
-Read replicas can offload some reads without sharding.
-
-This is often simpler when the primary can still handle writes.
-
-Trade-off:
-
-- replica lag,
-- read-after-write semantics.
-
-Do not shard before simpler scaling options are exhausted.
-
-## Vertical scaling first?
-
-Larger CPU/RAM/storage can be the simplest performance improvement.
-
-Vertical scaling has limits, but it preserves operational simplicity.
-
-Compare:
-
-~~~text
-bigger single system
-vs
-distributed sharded system
-~~~
-
-including engineering cost.
-
-## Table partitioning and query design
-
-A query must expose the partition predicate.
-
-Less useful:
-
-~~~sql
-WHERE DATE(event_time) = '2026-10-01'
-~~~
-
-Potentially better:
-
-~~~sql
-WHERE event_time >= '2026-10-01'
-  AND event_time <  '2026-10-02'
-~~~
-
-The second form is easier for many optimizers to prune.
-
-## Partition-wise joins
-
-Some engines can join matching partitions independently when partition schemes align.
-
-This can reduce memory/data movement.
-
-It requires compatible partition keys and engine support.
-
-## Locality in warehouses
-
-Analytical systems also use:
-
-- partitioning,
-- clustering/sort keys,
-- distribution keys.
-
-The goal is the same:
-
-~~~text
-read less data
-move less data
-~~~
-
-but the physical implementation differs from OLTP systems.
-
-## When partitioning helps
-
-Good candidates:
-
-- very large time-series tables,
-- retention by time window,
-- maintenance that needs smaller units,
-- queries that filter strongly by partition key.
-
-## When partitioning may not help
-
-If:
-
-- table is small,
-- queries need all partitions,
-- partition key is rarely filtered,
-- partition count is excessive,
-
-partitioning can add complexity without reducing work.
-
-## Sharding decision checklist
-
-Before sharding:
-
-1. Is the current bottleneck measured?
-2. Can indexes/query changes fix it?
-3. Can vertical scaling help?
-4. Can caching or read replicas help?
-5. What is the natural shard key?
-6. Are writes evenly distributed?
-7. Which transactions cross shards?
-8. Which queries need global fan-out?
-9. How will uniqueness work?
-10. How will resharding work?
-11. What happens during partial shard failure?
-12. Can the team operate distributed backups/restores?
-
-## Common mistakes
-
-- Partitioning with no pruning benefit.
-- Thousands of tiny partitions.
-- Calling partitioning "horizontal scaling" when still on one host.
-- Sharding by tenant without accounting for giant tenants.
-- Ignoring cross-shard transactions.
-- No resharding plan.
-- Assuming replicas replace sharding or backups.
-
-## Related notes
-
-- [Working with billion-row tables](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/06_working_with_billion_row_table.md)
-- [Partitioning](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/02_partitioning.md)
-- [Replication](https://github.com/djeada/Databases-Notes/blob/main/notes/09_database_replication/01_intro_to_replication.md)
-- [Query optimization](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/01_query_optimization_techniques.md)
+</details>

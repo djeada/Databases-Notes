@@ -1,521 +1,466 @@
-# Aggregate Functions in SQL
+# Aggregate Functions: Many Rows, One Number
 
-An **aggregate** reduces qualifying rows to a summary, either once for the whole input or once per `GROUP BY` key. `COUNT(*)` counts rows, while aggregates such as `AVG(column)` generally skip `NULL` inputs. Before writing a report, identify its **grain** (one result per what?), which rows qualify, and whether missing values mean unknown or zero.
+"How did January go?" asks the owner of the bookshop. She does not want to see the orders. She wants a number, or perhaps one line per customer. So far every query in this chapter has returned rows that are somewhere in a table, or pairs of them. Now many rows have to become one.
 
-For example, the bookstore's order items become one total per order when grouped by `order_id`. In this chapter, a separate employee dataset makes grouped salary calculations and missing values easy to inspect. Read [joins and subqueries](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/06_joins_subqueries_and_views.md) first.
+January had four more orders than we have seen so far. To have everything in one place, we make a [view](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/06_joins_subqueries_and_views.md#a-name-for-a-query) with one row per order:
 
-Work through `COUNT`, `SUM`, and `AVG` before combining them with joins and `HAVING`. `WHERE` filters input rows; `HAVING` filters the resulting groups. The final window-function example prepares for the next chapter.
-
-## What aggregates return
-
-### Common Aggregate Functions
-
-Here are the most commonly used aggregate functions in SQL:
-
-- The `COUNT` function calculates the number of rows in a dataset that meet a specified condition or the total number of rows when no condition is provided.
-- The `SUM` function adds together all the numeric values in a specified column.
-- The `AVG` function computes the average of all numeric values in a column by dividing the sum of the values by the number of non-NULL entries.
-- The `MIN` function identifies the smallest value in a dataset, including numeric, string, and date types.
-- The `MAX` function returns the largest value in a dataset, similar to `MIN`, and supports numeric, string, and date types.
-
-## Use one reproducible employee dataset
-
-### Setting Up Example Tables
-
-Run this setup once in a **fresh SQLite database**. It is separate from the bookstore database. Continue using this same database through the chapter; the null-value section explicitly adds one more employee.
-
+<!-- run: sqlite -->
 ```sql
-PRAGMA foreign_keys = ON;
+INSERT INTO orders VALUES
+    (104, 3, '2025-01-13', 'completed'), (105, 2, '2025-01-15', 'completed'),
+    (106, 1, '2025-01-15', 'open'), (107, 3, '2025-01-18', 'cancelled');
+INSERT INTO order_items VALUES
+    (104, 1, 20, 1, 2500), (105, 1, 30, 1, 1800), (105, 2, 10, 1, 1500),
+    (106, 1, 20, 1, 2500), (107, 1, 10, 3, 1500);
 
-CREATE TABLE Departments (
-    DepartmentID INTEGER PRIMARY KEY,
-    DepartmentName TEXT NOT NULL
-);
-CREATE TABLE Employees (
-    EmployeeID INTEGER PRIMARY KEY,
-    FirstName TEXT NOT NULL,
-    LastName TEXT NOT NULL,
-    DepartmentID INTEGER NOT NULL REFERENCES Departments(DepartmentID),
-    Salary REAL
-);
-INSERT INTO Departments VALUES
-    (1, 'Human Resources'), (2, 'Engineering'), (3, 'Marketing');
-INSERT INTO Employees VALUES
-    (1, 'John', 'Doe', 1, 60000),
-    (2, 'Jane', 'Smith', 1, 65000),
-    (3, 'Mike', 'Johnson', 2, 70000),
-    (4, 'Emily', 'Davis', 2, 72000),
-    (5, 'David', 'Wilson', 3, 55000);
+CREATE VIEW january AS
+SELECT o.order_id, c.name, o.order_date, o.status, SUM(i.quantity * i.unit_price_cents) AS cents
+FROM orders AS o
+JOIN customers AS c ON c.customer_id = o.customer_id
+JOIN order_items AS i ON i.order_id = o.order_id
+GROUP BY o.order_id, c.name;
+
+SELECT * FROM january ORDER BY order_id;
+```
+```text
+╭──────────┬───────┬────────────┬───────────┬───────╮
+│ order_id │ name  │ order_date │  status   │ cents │
+╞══════════╪═══════╪════════════╪═══════════╪═══════╡
+│      101 │ Alice │ 2025-01-10 │ completed │  5500 │
+│      102 │ Alice │ 2025-01-12 │ open      │  1500 │
+│      103 │ Bob   │ 2025-01-12 │ completed │  5000 │
+│      104 │ Carol │ 2025-01-13 │ completed │  2500 │
+│      105 │ Bob   │ 2025-01-15 │ completed │  3300 │
+│      106 │ Alice │ 2025-01-15 │ open      │  2500 │
+│      107 │ Carol │ 2025-01-18 │ cancelled │  4500 │
+╰──────────┴───────┴────────────┴───────────┴───────╯
 ```
 
-`REAL` keeps the arithmetic simple for this demonstration; production money fields need an intentional exact representation and rounding policy. The initial tables contain:
-
-**Employees Table**
-
-| EmployeeID | FirstName | LastName | DepartmentID | Salary |
-|------------|-----------|----------|--------------|--------|
-| 1          | John      | Doe      | 1            | 60000  |
-| 2          | Jane      | Smith    | 1            | 65000  |
-| 3          | Mike      | Johnson  | 2            | 70000  |
-| 4          | Emily     | Davis    | 2            | 72000  |
-| 5          | David     | Wilson   | 3            | 55000  |
-
-**Departments Table**
-
-| DepartmentID | DepartmentName      |
-|--------------|---------------------|
-| 1            | Human Resources     |
-| 2            | Engineering         |
-| 3            | Marketing           |
-
-## Count, sum, average, and extrema
-
-### COUNT Function
-
-The `COUNT` function returns the number of rows that match a specified condition.
-
-#### Example: Counting Total Employees
+An **aggregate function** takes the values of a column from all rows and makes one value of them. There are five that every database has:
 
 ```sql
-SELECT COUNT(*) AS TotalEmployees
-FROM Employees;
+SELECT COUNT(*), SUM(cents), AVG(cents), MIN(cents), MAX(cents) FROM january;
+```
+```text
+╭──────────┬────────────┬────────────────────┬────────────┬────────────╮
+│ COUNT(*) │ SUM(cents) │     AVG(cents)     │ MIN(cents) │ MAX(cents) │
+╞══════════╪════════════╪════════════════════╪════════════╪════════════╡
+│        7 │      24800 │ 3542.8571428571427 │       1500 │       5500 │
+╰──────────┴────────────┴────────────────────┴────────────┴────────────╯
 ```
 
-**Result**
+Seven rows went in and one came out: seven orders for 248 dollars together, 35.43 dollars on average, the smallest 15 and the largest 55 dollars. `MIN` and `MAX` also work for texts and dates, so `MAX(order_date)` is the day of the last order.
 
-| TotalEmployees |
-|----------------|
-| 5              |
+## One line for each customer
 
-#### Example: Counting Employees per Department
+Who has bought how much? For this the rows are first sorted into groups, and then each group becomes one row. `GROUP BY` says what the rows of a group have in common. The cancelled order should not count, and the owner wants to see only customers who bought for at least 80 dollars:
 
 ```sql
-SELECT DepartmentID, COUNT(*) AS NumberOfEmployees
-FROM Employees
-GROUP BY DepartmentID;
+SELECT name, COUNT(*) AS orders, SUM(cents) AS cents
+FROM january
+WHERE status <> 'cancelled'
+GROUP BY name
+HAVING SUM(cents) >= 8000
+ORDER BY cents DESC;
+```
+```text
+╭───────┬────────┬───────╮
+│ name  │ orders │ cents │
+╞═══════╪════════╪═══════╡
+│ Alice │      3 │  9500 │
+│ Bob   │      2 │  8300 │
+╰───────┴────────┴───────╯
 ```
 
-**Result**
+There are two filters here, and they work at different moments:
 
-| DepartmentID | NumberOfEmployees |
-|--------------|-------------------|
-| 1            | 2                 |
-| 2            | 2                 |
-| 3            | 1                 |
+![The query in four steps. WHERE crosses out the cancelled order 107. GROUP BY puts the remaining six orders into three groups for Alice, Bob and Carol. Each group becomes one row with its number of orders and its sum. HAVING crosses out Carol, whose sum is 2500](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/03_sql/10_aggregate_functions_groups.svg)
 
-- The `GROUP BY` clause groups the rows by `DepartmentID`.
-- The `COUNT(*)` function counts the number of employees in each department.
-
-### SUM Function
-
-The `SUM` function adds up all the values in a numeric column.
-
-#### Example: Calculating Total Salary Expenditure
+`WHERE` tests single rows, before there are any groups. `HAVING` tests the finished groups. That is why a sum cannot stand in `WHERE`, and the database says so:
 
 ```sql
-SELECT SUM(Salary) AS TotalSalary
-FROM Employees;
+SELECT name FROM january WHERE SUM(cents) >= 8000 GROUP BY name;
+```
+```text
+Parse error: misuse of aggregate: SUM()
+  SELECT name FROM january WHERE SUM(cents) >= 8000 GROUP BY name;
+                   error here ---^
 ```
 
-**Result**
-
-| TotalSalary |
-|-------------|
-| 322000      |
-
-#### Example: Calculating Total Salary per Department
+A mistake without a message is to put a condition into the wrong one of the two. Compare "customers who bought for at least 30 dollars" with this:
 
 ```sql
-SELECT DepartmentID, SUM(Salary) AS TotalSalary
-FROM Employees
-GROUP BY DepartmentID;
+SELECT name, SUM(cents) AS cents FROM january WHERE cents >= 3000 AND status <> 'cancelled' GROUP BY name;
+```
+```text
+╭───────┬───────╮
+│ name  │ cents │
+╞═══════╪═══════╡
+│ Alice │  5500 │
+│ Bob   │  8300 │
+╰───────┴───────╯
 ```
 
-**Result**
+Alice's 5500 is not what she has spent. Her two small orders were removed before the addition. The query answers another question, namely how much each customer spent *in large orders*.
 
-| DepartmentID | TotalSalary |
-|--------------|-------------|
-| 1            | 125000      |
-| 2            | 142000      |
-| 3            | 55000       |
+## The order of the groups
 
-The `SUM(Salary)` function calculates the total salary for each department.
-
-### AVG Function
-
-The `AVG` function calculates the average value of a numeric column.
-
-#### Example: Calculating Average Salary
+In the last answer Alice comes before Bob. That looks natural, and it is an accident. SQLite has sorted the rows in order to form the groups. If it finds an index that brings them in another order, it saves the sorting:
 
 ```sql
-SELECT AVG(Salary) AS AverageSalary
-FROM Employees;
+SELECT status, COUNT(*) FROM orders GROUP BY status;
+CREATE INDEX orders_by_status ON orders (status DESC);
+SELECT status, COUNT(*) FROM orders GROUP BY status;
+```
+```text
+╭───────────┬──────────╮
+│  status   │ COUNT(*) │
+╞═══════════╪══════════╡
+│ cancelled │        1 │
+│ completed │        4 │
+│ open      │        2 │
+╰───────────┴──────────╯
+╭───────────┬──────────╮
+│  status   │ COUNT(*) │
+╞═══════════╪══════════╡
+│ open      │        2 │
+│ completed │        4 │
+│ cancelled │        1 │
+╰───────────┴──────────╯
 ```
 
-**Result**
+The same query, the same data, another order. PostgreSQL can form groups with a hash table, without any sorting, and then the order looks arbitrary from the beginning. (The view and the four orders are there as well.)
 
-| AverageSalary |
-|---------------|
-| 64400         |
+<!-- run: postgres -->
+```sql
+SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id;
+```
+```text
+ customer_id | count
+-------------+-------
+           3 |     2
+           2 |     2
+           1 |     3
+(3 rows)
+```
 
-#### Example: Calculating Average Salary per Department
+So the rule from the [first note](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/01_intro_to_sql.md#the-first-rows-and-which-ones) holds for groups too: if the order matters, write `ORDER BY`.
+
+## What may stand next to a sum?
+
+The owner would like to see the number of an order beside each customer's total. Alice has three orders. Which number should appear in her row? PostgreSQL asks this question back:
 
 ```sql
-SELECT DepartmentID, AVG(Salary) AS AverageSalary
-FROM Employees
-GROUP BY DepartmentID;
+SELECT name, order_id, SUM(cents) FROM january GROUP BY name;
+```
+```text
+ERROR:  column "january.order_id" must appear in the GROUP BY clause or be used in an aggregate function
+LINE 1: SELECT name, order_id, SUM(cents) FROM january GROUP BY name...
+                     ^
 ```
 
-**Result**
+MySQL refuses as well, with different words:
 
-| DepartmentID | AverageSalary |
-|--------------|---------------|
-| 1            | 62500         |
-| 2            | 71000         |
-| 3            | 55000         |
+<!-- run: mysql -->
+```sql
+SELECT name, order_id, SUM(cents) FROM january GROUP BY name;
+```
+```text
+ERROR 1055 (42000): Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'shop.january.order_id' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+```
 
-The `AVG(Salary)` function computes the average salary for each department.
+SQLite answers:
 
-### MIN and MAX Functions
+<!-- run: sqlite -->
+```sql
+SELECT name, order_id, SUM(cents) FROM january GROUP BY name;
+```
+```text
+╭───────┬──────────┬────────────╮
+│ name  │ order_id │ SUM(cents) │
+╞═══════╪══════════╪════════════╡
+│ Alice │      101 │       9500 │
+│ Bob   │      103 │       8300 │
+│ Carol │      104 │       7000 │
+╰───────┴──────────┴────────────╯
+```
 
-The `MIN` and `MAX` functions return the smallest and largest values in a set, respectively.
+It has taken the number from some row of the group. In the list Alice's order 101 stands beside 9500 cents, and somebody will look for an order of 95 dollars that does not exist. MySQL does the same if somebody has taken `ONLY_FULL_GROUP_BY` out of its setting `sql_mode`. So the rule is: a column in `SELECT` either stands in the `GROUP BY` or inside an aggregate function. The one exception is a column that is fixed by the group. If you group by the primary key of `orders`, there is only one status per group, and PostgreSQL and MySQL accept it.
 
-#### Example: Finding Minimum and Maximum Salaries
+SQLite has a [special rule](https://www.sqlite.org/lang_select.html#bare_columns_in_an_aggregate_query) that makes such "bare" columns useful. If there is exactly one `MIN` or `MAX` in the query, they come from the row with that value:
 
 ```sql
-SELECT MIN(Salary) AS MinimumSalary, MAX(Salary) AS MaximumSalary
-FROM Employees;
+SELECT name, order_id, MAX(cents) FROM january WHERE status <> 'cancelled' GROUP BY name;
+```
+```text
+╭───────┬──────────┬────────────╮
+│ name  │ order_id │ MAX(cents) │
+╞═══════╪══════════╪════════════╡
+│ Alice │      101 │       5500 │
+│ Bob   │      103 │       5000 │
+│ Carol │      104 │       2500 │
+╰───────┴──────────┴────────────╯
 ```
 
-**Result**
+These three really are the largest orders. No other database promises that. The [next note](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/11_window_functions.md) shows a way that works everywhere.
 
-| MinimumSalary | MaximumSalary |
-|---------------|---------------|
-| 55000         | 72000         |
+## Counting what is there
 
-#### Example: Finding Minimum and Maximum Salaries per Department
+Customers can rate a book with one to five stars or write only a comment. Then the stars are missing:
 
 ```sql
-SELECT DepartmentID, MIN(Salary) AS MinimumSalary, MAX(Salary) AS MaximumSalary
-FROM Employees
-GROUP BY DepartmentID;
+CREATE TABLE reviews (product_id INTEGER NOT NULL, customer_id INTEGER NOT NULL, stars INTEGER, comment TEXT);
+INSERT INTO reviews VALUES
+    (10, 1, 5, 'helped me a lot'), (10, 2, 4, NULL), (10, 3, NULL, 'arrived with a torn cover'), (20, 2, 5, NULL), (20, 3, 5, NULL);
+
+SELECT product_id, COUNT(*) AS reviews, COUNT(stars) AS with_stars, COUNT(DISTINCT stars) AS different,
+       SUM(stars) AS sum, AVG(stars) AS average, AVG(COALESCE(stars, 0)) AS with_zeros
+FROM reviews GROUP BY product_id;
+```
+```text
+╭────────────┬─────────┬────────────┬───────────┬─────┬─────────┬────────────╮
+│ product_id │ reviews │ with_stars │ different │ sum │ average │ with_zeros │
+╞════════════╪═════════╪════════════╪═══════════╪═════╪═════════╪════════════╡
+│         10 │       3 │          2 │         2 │   9 │     4.5 │        3.0 │
+│         20 │       2 │          2 │         1 │  10 │     5.0 │        5.0 │
+╰────────────┴─────────┴────────────┴───────────┴─────┴─────────┴────────────╯
 ```
 
-**Result**
+`COUNT(*)` counts rows. `COUNT(stars)` counts the rows in which `stars` is not `NULL`, and `COUNT(DISTINCT stars)` counts different values: book 20 was rated twice, both times with 5. All aggregate functions except `COUNT(*)` leave out the missing values, so the average of book 10 is $(5+4)/2=4.5$ and not $9/3=3$. If you replace `NULL` by 0 first, you turn "did not say" into "terrible". For stars this is wrong. For "cents spent" of a customer without orders it would be right. The database cannot know, only you can.
 
-| DepartmentID | MinimumSalary | MaximumSalary |
-|--------------|---------------|---------------|
-| 1            | 60000         | 65000         |
-| 2            | 70000         | 72000         |
-| 3            | 55000         | 55000         |
+## A sum of nothing
 
-The `MIN(Salary)` and `MAX(Salary)` functions find the lowest and highest salaries in each department.
-
-## Group and filter the right rows
-
-### GROUP BY Clause
-
-The `GROUP BY` clause is used with aggregate functions to group the result set by one or more columns.
-
-#### Example: Counting Employees by Department Name
-
-To make the results more readable, let's join the `Employees` and `Departments` tables.
+What does a report show for a month without orders?
 
 ```sql
-SELECT d.DepartmentName, COUNT(*) AS NumberOfEmployees
-FROM Employees e
-JOIN Departments d ON e.DepartmentID = d.DepartmentID
-GROUP BY d.DepartmentName;
+SELECT COUNT(*) AS orders, SUM(cents) AS cents FROM january WHERE order_date >= '2025-02-01';
+```
+```text
+╭────────┬───────╮
+│ orders │ cents │
+╞════════╪═══════╡
+│      0 │ NULL  │
+╰────────┴───────╯
 ```
 
-**Result**
-
-| DepartmentName   | NumberOfEmployees |
-|------------------|-------------------|
-| Human Resources  | 2                 |
-| Engineering      | 2                 |
-| Marketing        | 1                 |
-
-- The `JOIN` clause combines the `Employees` and `Departments` tables.
-- The `GROUP BY` clause groups the results by `DepartmentName`.
-
-### HAVING Clause
-
-The `HAVING` clause is used to filter groups based on a condition, similar to how the `WHERE` clause filters rows.
-
-#### Example: Departments with More Than One Employee
+The number of orders is 0, the sum is `NULL`. If you calculate on with it, everything becomes `NULL`, so write `COALESCE(SUM(cents), 0)` here. With a `GROUP BY` even that does not help, because then there is no row at all:
 
 ```sql
-SELECT DepartmentID, COUNT(*) AS NumberOfEmployees
-FROM Employees
-GROUP BY DepartmentID
-HAVING COUNT(*) > 1;
+SELECT order_date, COUNT(*) AS orders FROM january
+WHERE order_date BETWEEN '2025-01-12' AND '2025-01-15'
+GROUP BY order_date ORDER BY order_date;
+```
+```text
+╭────────────┬────────╮
+│ order_date │ orders │
+╞════════════╪════════╡
+│ 2025-01-12 │      2 │
+│ 2025-01-13 │      1 │
+│ 2025-01-15 │      2 │
+╰────────────┴────────╯
 ```
 
-**Result**
-
-| DepartmentID | NumberOfEmployees |
-|--------------|-------------------|
-| 1            | 2                 |
-| 2            | 2                 |
-
-The `HAVING` clause filters groups where the count of employees is greater than one.
-
-### Combining Aggregate Functions
-
-You can use multiple aggregate functions in a single query to get comprehensive insights.
-
-#### Example: Employee Statistics per Department
+On 14 January nobody bought anything, and the day is missing. Groups are formed from the rows that exist. In a chart, the line would run straight from the 13th to the 15th. If the empty days shall appear, they have to come from somewhere else, from a list of all days, to which the orders are joined with a `LEFT JOIN`. A [recursive query](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/09_hierarchical_data.md) can produce the list:
 
 ```sql
-SELECT
-    d.DepartmentName,
-    COUNT(*) AS NumberOfEmployees,
-    MIN(e.Salary) AS MinimumSalary,
-    MAX(e.Salary) AS MaximumSalary,
-    AVG(e.Salary) AS AverageSalary,
-    SUM(e.Salary) AS TotalSalary
-FROM Employees e
-JOIN Departments d ON e.DepartmentID = d.DepartmentID
-GROUP BY d.DepartmentName;
+WITH RECURSIVE days AS (
+    SELECT '2025-01-12' AS day
+    UNION ALL
+    SELECT date(day, '+1 day') FROM days WHERE day < '2025-01-15'
+)
+SELECT d.day, COUNT(j.order_id) AS orders, COALESCE(SUM(j.cents), 0) AS cents
+FROM days AS d LEFT JOIN january AS j ON j.order_date = d.day
+GROUP BY d.day ORDER BY d.day;
+```
+```text
+╭────────────┬────────┬───────╮
+│    day     │ orders │ cents │
+╞════════════╪════════╪═══════╡
+│ 2025-01-12 │      2 │  6500 │
+│ 2025-01-13 │      1 │  2500 │
+│ 2025-01-14 │      0 │     0 │
+│ 2025-01-15 │      2 │  5800 │
+╰────────────┴────────┴───────╯
 ```
 
-**Result**
+Note the `COUNT(j.order_id)`. The 14th has one row, filled with `NULL`, and `COUNT(*)` would report one order.
 
-| DepartmentName   | NumberOfEmployees | MinimumSalary | MaximumSalary | AverageSalary | TotalSalary |
-|------------------|-------------------|---------------|---------------|---------------|-------------|
-| Human Resources  | 2                 | 60000         | 65000         | 62500         | 125000      |
-| Engineering      | 2                 | 70000         | 72000         | 71000         | 142000      |
-| Marketing        | 1                 | 55000         | 55000         | 55000         | 55000       |
+## The average of averages
 
-The query provides a comprehensive overview of salary statistics for each department.
-
-## Handle unknown and empty inputs
-
-### Dealing with NULL Values
-
-Aggregate functions generally ignore `NULL` values except for the `COUNT(*)` function.
-
-#### Example: Impact of NULL on Aggregate Functions
-
-Now add an employee whose salary is unknown. Run this insert once before the remaining examples:
+How large is an average order? One query computes it directly, the other from the averages of the customers, perhaps because those were already in another report:
 
 ```sql
-INSERT INTO Employees VALUES (6, 'Susan', 'Miller', 1, NULL);
+SELECT AVG(cents) AS average_order FROM january WHERE status <> 'cancelled';
+
+SELECT AVG(their_average) AS average_of_averages
+FROM (SELECT AVG(cents) AS their_average FROM january WHERE status <> 'cancelled' GROUP BY name);
+```
+```text
+╭────────────────────╮
+│   average_order    │
+╞════════════════════╡
+│ 3383.3333333333335 │
+╰────────────────────╯
+╭─────────────────────╮
+│ average_of_averages │
+╞═════════════════════╡
+│  3272.2222222222222 │
+╰─────────────────────╯
 ```
 
-**The additional row**
+![Three bars whose width is the number of orders and whose height is the average order: Alice 3 orders of 3167 cents, Bob 2 of 4150, Carol 1 of 2500. The areas are the sums. The average of all orders is at 3383, the average of the three heights at 3272](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/03_sql/10_aggregate_functions_average.svg)
 
-| EmployeeID | FirstName | LastName | DepartmentID | Salary  |
-|------------|-----------|----------|--------------|---------|
-| 6          | Susan     | Miller   | 1            | NULL    |
+In the second query Carol's single order weighs as much as Alice's three. The true average is the whole area divided by the whole width:
 
-#### Query: Calculating Average Salary with NULL Values
+$$
+\frac{3\cdot3166.67+2\cdot4150+1\cdot2500}{3+2+1}=\frac{20{,}300}{6}=3383.33
+$$
+
+Sums and counts can be added up again later, and so can minima and maxima be compared again. Averages and `COUNT(DISTINCT ...)` cannot. If you store results per day in order to add them up later, store the sum and the count, not the average.
+
+## Several numbers in one pass
+
+Which part of the orders was cancelled? `FILTER` gives a single aggregate a condition of its own:
 
 ```sql
-SELECT DepartmentID, AVG(Salary) AS AverageSalary
-FROM Employees
-GROUP BY DepartmentID;
+SELECT COUNT(*) AS orders,
+       COUNT(*) FILTER (WHERE status = 'cancelled') AS cancelled,
+       COUNT(*) FILTER (WHERE status = 'cancelled') / COUNT(*) AS share,
+       ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'cancelled') / COUNT(*), 1) AS percent
+FROM january;
+```
+```text
+╭────────┬───────────┬───────┬─────────╮
+│ orders │ cancelled │ share │ percent │
+╞════════╪═══════════╪═══════╪═════════╡
+│      7 │         1 │     0 │    14.3 │
+╰────────┴───────────┴───────┴─────────╯
 ```
 
-**Result**
+A share of 0, although one order of seven was cancelled. Both counts are integers, and [an integer divided by an integer](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/01_intro_to_sql.md#three-databases-three-answers) stays an integer in SQLite and PostgreSQL. The `100.0` cures that. MySQL divides with decimals but does not know `FILTER`. There, and everywhere, `SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END)` does the same.
 
-| DepartmentID | AverageSalary |
-|--------------|---------------|
-| 1            | 62500         |
-| 2            | 71000         |
-| 3            | 55000         |
+## Totals under the totals
 
-- The `AVG` function ignores the `NULL` salary for Susan Miller.
-- The average salary for department 1 remains the same.
+A report often has a line for each group and one for everything at the bottom. PostgreSQL computes both at once with `ROLLUP`:
 
-### Using DISTINCT with Aggregate Functions
+<!-- run: postgres -->
+```sql
+SELECT name, status, COUNT(*) AS orders, SUM(cents) AS cents
+FROM january
+GROUP BY ROLLUP (name, status)
+ORDER BY name, status;
+```
+```text
+ name  |  status   | orders | cents
+-------+-----------+--------+-------
+ Alice | completed |      1 |  5500
+ Alice | open      |      2 |  4000
+ Alice |           |      3 |  9500
+ Bob   | completed |      2 |  8300
+ Bob   |           |      2 |  8300
+ Carol | cancelled |      1 |  4500
+ Carol | completed |      1 |  2500
+ Carol |           |      2 |  7000
+       |           |      7 | 24800
+(9 rows)
+```
 
-The `DISTINCT` keyword can be used inside aggregate functions to consider only unique values.
+`ROLLUP (name, status)` groups by both columns, then by `name` alone, and then not at all. An empty place means "all of them". Be careful if a column can be `NULL` itself, for then the two look the same, and only the function `GROUPING(name)` can tell them apart. And do not add up this result, or every order counts three times. MySQL writes `GROUP BY name, status WITH ROLLUP`, SQLite does not have it.
 
-#### Example: Counting Unique Salaries
+## Texts in one row
+
+Not only numbers can be put together. For the packing list, all titles of an order shall stand in one line. The standard name is `LISTAGG`; PostgreSQL and SQLite call it `string_agg`, MySQL `GROUP_CONCAT`:
 
 ```sql
-SELECT COUNT(DISTINCT Salary) AS UniqueSalaries
-FROM Employees;
+SELECT i.order_id, string_agg(p.title, ', ' ORDER BY p.title) AS books
+FROM order_items AS i JOIN products AS p ON p.product_id = i.product_id
+GROUP BY i.order_id ORDER BY i.order_id LIMIT 2;
+```
+```text
+ order_id |             books
+----------+-------------------------------
+      101 | Database Basics, SQL Practice
+      102 | Database Basics
+(2 rows)
 ```
 
-**Result**
+The `ORDER BY` inside the brackets belongs to the list, the one at the end to the rows. In MySQL there is a surprise if the lists get long:
 
-| UniqueSalaries |
-|----------------|
-| 5              |
+<!-- run: mysql -->
+```sql
+SELECT @@group_concat_max_len;
+SET group_concat_max_len = 20;
+SELECT GROUP_CONCAT(title ORDER BY title SEPARATOR ', ') AS books FROM products;
+SHOW WARNINGS;
+```
+```text
++------------------------+
+| @@group_concat_max_len |
++------------------------+
+|                   1024 |
++------------------------+
+1 row in set
 
-The `COUNT(DISTINCT Salary)` function counts the number of unique salary values, excluding `NULL`.
+Query OK, 0 rows affected
 
-### Aggregate Functions with Subqueries
++----------------------+
+| books                |
++----------------------+
+| Database Basics, His |
++----------------------+
+1 row in set, 1 warning
 
-Aggregate functions can be used in subqueries to compare individual rows to aggregate values.
++---------+------+---------------------------------+
+| Level   | Code | Message                         |
++---------+------+---------------------------------+
+| Warning | 1260 | Row 2 was cut by GROUP_CONCAT() |
++---------+------+---------------------------------+
+1 row in set
+```
 
-#### Example: Employees Earning Above Average Salary
+The list was cut after 20 characters, with no more than a warning that most programs never look at. By default this happens after 1,024.
+
+## Before you believe a sum
+
+Three questions find most wrong reports. For what does *one row* of the input stand? In `january` it is an order; after a join with the order lines it would be a line, and `COUNT(*)` would count lines. Has a join [multiplied the rows](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/06_joins_subqueries_and_views.md#the-money-that-was-counted-twice)? And which rows are not in the sum, because they were filtered out, missing or `NULL`? It helps to compute the grand total in a second, simpler way and compare.
+
+What a `GROUP BY` cannot do is show an order *and* the customer's total in the same line, because the single orders are gone afterwards. For that there are [window functions](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/11_window_functions.md). And if a report over many millions of rows takes too long, a [materialized view](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/04_materialized_views.md) or a [column store](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/02_row_based_vs_column_based_databases.md) will help more than another way of writing the sum.
+
+## Questions
+
+<details>
+<summary>1. <code>SELECT COUNT(*) FROM orders WHERE status = 'returned'</code> gives one row with a 0. What does the same query give with <code>GROUP BY status</code> at the end?</summary>
+
+No row at all. Without `GROUP BY` all rows together are one group, and this group exists even if it is empty. With `GROUP BY` there is one group per status that occurs, and none occurs. A program that reads the first row of the answer will fail on the second version.
+
+</details>
+
+<details>
+<summary>2. You want the books that all three customers have bought. How do you ask for that with <code>HAVING</code>?</summary>
+
+Group the order lines by book and count the different customers:
 
 ```sql
-SELECT FirstName, LastName, Salary
-FROM Employees
-WHERE Salary > (
-    SELECT AVG(Salary)
-    FROM Employees
-);
+SELECT i.product_id
+FROM order_items AS i JOIN orders AS o ON o.order_id = i.order_id
+GROUP BY i.product_id
+HAVING COUNT(DISTINCT o.customer_id) = (SELECT COUNT(*) FROM customers);
 ```
 
-**Result**
+`DISTINCT` is needed because Alice has bought book 10 twice. In January these are the books 10 and 20. But Carol's only copies of book 10 were in the cancelled order, and if that does not count, book 20 alone is left. The question did not say which was meant.
 
-| FirstName | LastName | Salary |
-|-----------|----------|--------|
-| Jane      | Smith    | 65000  |
-| Mike      | Johnson  | 70000  |
-| Emily     | Davis    | 72000  |
+</details>
 
-- The subquery calculates the average salary.
-- The outer query selects employees whose salary is greater than this average.
+<details>
+<summary>3. The number of different customers is stored per day: 40 on Monday, 35 on Tuesday. How many different customers were there on the two days?</summary>
 
-## Keep detailed rows with windows
+Somewhere between 40 and 75. If all 35 of Tuesday were there on Monday too, it is 40; if nobody came twice, it is 75. The two numbers do not say. You have to count again from the orders, or store something per day that can be merged, for instance a [HyperLogLog](https://redis.io/docs/latest/develop/data-types/probabilistic/hyperloglogs/), which gives an approximate answer.
 
-### Window Functions (Analytic Functions)
+</details>
 
-In addition to aggregate functions, SQL supports window functions that perform calculations across a set of rows related to the current row.
+<details>
+<summary>4. A book has the reviews 5, 5 and a review without stars; another has a single 5. Both have the average 5. The shop wants to show the best-rated books first. What is missing in the query?</summary>
 
-#### Example: Calculating Running Total of Salaries
+The number of ratings. One happy friend of the author is enough for an average of 5. You could demand a minimum, `HAVING COUNT(stars) >= 10`, or show the count beside the average, or mix in a few imaginary average ratings, so that a book has to earn its distance from the middle. The aggregate function computes the average correctly in all cases. Whether the average is the right number is another question.
 
-```sql
-SELECT
-    EmployeeID,
-    FirstName,
-    LastName,
-    Salary,
-    SUM(Salary) OVER (ORDER BY EmployeeID ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS RunningTotal
-FROM Employees;
-```
-
-**Result**
-
-| EmployeeID | FirstName | LastName | Salary | RunningTotal |
-|------------|-----------|----------|--------|--------------|
-| 1          | John      | Doe      | 60000  | 60000        |
-| 2          | Jane      | Smith    | 65000  | 125000       |
-| 3          | Mike      | Johnson  | 70000  | 195000       |
-| 4          | Emily     | Davis    | 72000  | 267000       |
-| 5          | David     | Wilson   | 55000  | 322000       |
-| 6          | Susan     | Miller   | NULL   | 322000       |
-
-- The `SUM(Salary) OVER (ORDER BY EmployeeID)` calculates a running total of salaries.
-- `SUM` ignores Susan’s null salary, so the running total remains 322000.
-
-## Validate report meaning and grain
-
-### Practical Tips for Using Aggregate Functions
-
-- Assign meaningful aliases to aggregate results to improve the readability of the output.
-- Apply the `WHERE` clause to filter rows before performing aggregation, ensuring only relevant data is included in calculations.
-- Be mindful that most aggregate functions (e.g., `SUM`, `AVG`) ignore `NULL` values, which might lead to unexpected results.
-- Limit the number of columns in the `GROUP BY` clause to only those essential for your analysis, as excessive grouping can increase query complexity and runtime.
-- Use the `HAVING` clause to filter groups after aggregation, allowing conditions based on aggregated results.
-
-### Distinguish no rows, unknown values, and a known zero
-
-A report with no qualifying salaries has a different input from a report containing employees whose salaries are unknown:
-
-```sql
-SELECT COUNT(*) AS row_count,
-       COUNT(Salary) AS known_salary_count,
-       SUM(Salary) AS salary_sum,
-       AVG(Salary) AS salary_average,
-       COALESCE(SUM(Salary), 0) AS displayed_sum
-FROM Employees
-WHERE EmployeeID < 0;
-```
-
-Result:
-
-| row_count | known_salary_count | salary_sum | salary_average | displayed_sum |
-| ---: | ---: | --- | --- | ---: |
-| 0 | 0 | NULL | NULL | 0 |
-
-An aggregate without `GROUP BY` still returns a result row on empty input: counts are zero, while `SUM` and `AVG` are null. With a grouping key, empty input has no groups and therefore produces no result rows.
-
-Displaying zero may be appropriate for “no payroll entries this period.” It can be misleading for “payroll total unavailable,” so choose the fallback from the report's meaning. `AVG(COALESCE(Salary, 0))` treats unknown salaries as actual zero salaries and changes the denominator. `COALESCE(AVG(Salary), 0)` leaves unknown salaries out of the calculation and only replaces an absent final average. These expressions answer different questions.
-
-**See the incorrect assumption numerically.** After inserting Susan with a null salary, department 1 has two known salaries (60000 and 65000) and one unknown salary:
-
-```sql
-SELECT ROUND(AVG(Salary), 2) AS average_known,
-       ROUND(AVG(COALESCE(Salary, 0)), 2) AS average_if_missing_means_zero
-FROM Employees
-WHERE DepartmentID = 1;
-```
-
-| average_known | average_if_missing_means_zero |
-|---:|---:|
-| 62500.0 | 41666.67 |
-
-**Correct** for “average of known salaries” is `AVG(Salary)`. **Incorrect** for that question is `AVG(COALESCE(Salary, 0))`, which silently treats missing pay as zero. It is appropriate only if zero is genuinely the chosen meaning of missing in this report.
-
-### Count known and missing values together
-
-Continue after the earlier null-value section has inserted Susan, whose salary is null. A conditional aggregate makes completeness visible beside the report:
-
-```sql
-SELECT DepartmentID,
-       COUNT(*) AS employee_count,
-       COUNT(Salary) AS known_salary_count,
-       SUM(CASE WHEN Salary IS NULL THEN 1 ELSE 0 END) AS missing_salary_count
-FROM Employees
-GROUP BY DepartmentID
-ORDER BY DepartmentID;
-```
-
-Result:
-
-| DepartmentID | employee_count | known_salary_count | missing_salary_count |
-| ---: | ---: | ---: | ---: |
-| 1 | 3 | 2 | 1 |
-| 2 | 2 | 2 | 0 |
-| 3 | 1 | 1 | 0 |
-
-`CASE` produces one or zero for every input row, then `SUM` counts the selected condition. This technique generalizes to approved orders, overdue invoices, or available stock while keeping one row per reporting group.
-
-PostgreSQL and SQLite also support aggregate `FILTER` clauses, but `CASE` is widely portable. If a left join is used to include empty departments, account for its null-extended row: `COUNT(*)` would count that preserved row, and a null-salary condition could confuse “no employee” with “employee with missing salary.” Test the employee ID's presence as well.
-
-### Define the report's grain and unit before summing
-
-A sum is meaningful only when each input row represents the intended fact once. Employee salary is annual pay in this example. Summing it does not calculate the cost of a particular month unless the report defines the conversion, employment dates, and other adjustments. Likewise, different currencies should not be added as if they shared one unit.
-
-Joining Employees to a table of projects can duplicate an employee who has several projects. Summing salary after that join then counts their salary several times. If the report needs payroll per department, aggregate the employees independently. If it needs allocated payroll per project, store and validate an allocation rule rather than deduplicating arbitrary result values.
-
-`SUM(DISTINCT Salary)` does not repair this problem. John and another employee can legitimately earn the same amount; distinct salary values would count that shared amount only once. Deduplication must use the identity of the fact being counted, not merely its numeric value.
-
-### Filter groups after deciding which employees belong
-
-For “departments with at least two known salaries above 60000,” apply the salary requirement to rows first:
-
-```sql
-SELECT DepartmentID, COUNT(*) AS qualifying_employees
-FROM Employees
-WHERE Salary > 60000
-GROUP BY DepartmentID
-HAVING COUNT(*) >= 2
-ORDER BY DepartmentID;
-```
-
-Result:
-
-| DepartmentID | qualifying_employees |
-| ---: | ---: |
-| 2 | 2 |
-
-Jane qualifies individually in Human Resources, but John at exactly 60000 does not pass the strict inequality, and Susan's unknown salary does not pass either. `HAVING` tests the resulting group count. Moving `Salary > 60000` into an arbitrary non-grouped expression changes or invalidates the query.
-
-An index on a selective filter can reduce the input to aggregate, but an aggregate still needs an appropriate plan to group or sort that input. A report over almost every row can legitimately use a scan. Inspect the actual plan and workload rather than indexing every aggregated column.
-
-## Review questions
-
-1. What are aggregate functions in SQL, and how are they typically used with the `GROUP BY` clause?
-2. How does the `COUNT` function work, and what is the difference between `COUNT(*)` and `COUNT(column)`?
-3. In what scenarios would you use the `SUM`, `AVG`, `MIN`, and `MAX` functions, and how do they operate on data?
-4. What is the purpose of the `HAVING` clause, and how does it differ from the `WHERE` clause when filtering aggregated data?
-5. How do window functions differ from aggregate functions, and what are some practical applications of window functions in SQL?
+</details>

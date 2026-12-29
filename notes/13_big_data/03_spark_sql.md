@@ -1,544 +1,237 @@
 # Spark SQL
 
-Spark SQL is Apache Spark's structured-data engine. It lets you express work with SQL or DataFrame operations while Spark distributes the computation across partitions.
-
-Spark is a **processing engine**, not a database by itself. A DataFrame can be created from Parquet files, HDFS, object storage, JDBC sources, or a table catalog, but the DataFrame is not durable storage unless you write the result somewhere.
-
-## Mental model
-
-A Spark application has a **driver** and one or more **executors**.
+In the note on [Hadoop](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/02_hadoop_and_hdfs.md) we have counted the copies of each book with a map step, a shuffle and a reduce step. For that we had to write two programs. In SQL the same question is one line:
 
 ```text
-                 ┌──────────────────────┐
-                 │ Driver               │
-                 │ builds query plan    │
-                 │ schedules tasks      │
-                 └──────────┬───────────┘
-                            │
-             task scheduling / metadata
-                            │
-          ┌─────────────────┼─────────────────┐
-          ▼                 ▼                 ▼
-┌────────────────┐ ┌────────────────┐ ┌────────────────┐
-│ Executor 1     │ │ Executor 2     │ │ Executor 3     │
-│ partition A    │ │ partition B    │ │ partition C    │
-└────────────────┘ └────────────────┘ └────────────────┘
+SELECT product_id, sum(quantity) AS copies FROM order_items GROUP BY product_id
 ```
 
-The driver plans the work. Executors process partitions in parallel.
+**Spark** takes such a line, makes the steps out of it, and runs them on one computer or on a thousand. It is not a database. It keeps no data of its own and has no transactions. It reads files, usually Parquet, calculates, and shows or writes the result. What it takes over is the part in between: which computer reads which piece, what has to go over the network, and what is repeated when one of them dies.
 
-## Lazy execution
+We run it on one computer, with two threads that play the cluster, and watch how much work it does. The question at the end is when one should use it, because the answer is "later than most people think".
 
-Most DataFrame transformations are lazy. The following operations use these `sales` rows:
+## From the query to the tasks
 
-| category | quantity | unit_price |
-|---|---:|---:|
-| Books | 2 | 15.00 |
-| Books | 1 | 20.00 |
-| Games | 3 | 10.00 |
+The tables of our big shop lie there as Parquet files. The small module [`spark_shop.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/13_big_data/spark_shop.py) starts Spark, gives each file a name, so that SQL can use it, and contains two helpers. `plan` prints the steps of a query in a short form, `work` prints what really happened.
 
+<!-- run: python big -->
 ```python
-from pyspark.sql import functions as F
+from spark_shop import plan, spark, work
 
-filtered = sales.filter(sales.quantity > 1)
-grouped = filtered.groupBy("category").agg(
-    F.sum(F.col("quantity") * F.col("unit_price")).alias("revenue")
-).orderBy("category")
+copies = spark.sql("SELECT product_id, sum(quantity) AS copies FROM order_items GROUP BY product_id")
+plan(copies)
 ```
-
-The grouped result, once an action such as `show()` runs, is:
-
-| category | revenue |
-|---|---:|
-| Books | 30.00 |
-| Games | 30.00 |
-
-These transformations describe a computation but do not necessarily run it immediately.
-
-An **action** triggers execution, for example:
-
-```python
-grouped.show()
-grouped.count()
-grouped.write.parquet("output")
-```
-
-This lets Spark optimize a larger query plan instead of executing each line independently.
-
-## SQL and DataFrames use the same engine
-
-A temporary view lets SQL operate on a DataFrame.
-
-```python
-sales.createOrReplaceTempView("sales")
-result = spark.sql("""
-    SELECT category, SUM(quantity * unit_price) AS revenue
-    FROM sales
-    GROUP BY category
-    ORDER BY category
-""")
-```
-
-For the three `sales` input rows above, the SQL result is:
-
-| category | revenue |
-|---|---:|
-| Books | 50.00 |
-| Games | 30.00 |
-
-The equivalent DataFrame expression is:
-
-```python
-from pyspark.sql import functions as F
-
-result = sales.groupBy("category").agg(
-    F.sum(F.col("quantity") * F.col("unit_price")).alias("revenue")
-).orderBy("category")
-```
-
-The choice between SQL and DataFrames is often about readability and team preference rather than a completely different execution engine.
-
-## Runnable local example
-
-The repository contains a complete example at
-[`scripts/big_data/spark_sql_demo.py`](https://github.com/djeada/Databases-Notes/blob/main/scripts/big_data/spark_sql_demo.py).
-
-### Check Java
-
-PySpark needs a compatible Java runtime.
-
-```bash
-java -version
-```
-
-### Create an environment
-
-From the repository root:
-
-```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows PowerShell: .venv\Scripts\Activate.ps1
-python -m pip install pyspark
-```
-
-### Run the script
-
-```bash
-python scripts/big_data/spark_sql_demo.py
-```
-
-The script:
-
-1. starts Spark in local mode,
-2. builds a small sales DataFrame,
-3. registers it as a SQL temporary view,
-4. runs a grouped SQL query,
-5. prints the physical plan,
-6. writes the result as Parquet,
-7. reads the Parquet result back.
-
-Its input table is:
-
-| category | quantity | unit_price |
-|---|---:|---:|
-| Books | 2 | 15.00 |
-| Books | 1 | 20.00 |
-| Games | 3 | 10.00 |
-
-The grouped SQL query and the Parquet read-back return the same result:
-
-| category | revenue |
-|---|---:|
-| Books | 50.00 |
-| Games | 30.00 |
-
-Expected business result:
-
 ```text
-+--------+-------+
-|category|revenue|
-+--------+-------+
-|   Books|     50|
-|   Games|     30|
-+--------+-------+
+HashAggregate(keys=[product_id], functions=[sum(quantity)]
++- Exchange hashpartitioning(product_id, 8)
+   +- HashAggregate(keys=[product_id], functions=[partial_sum(quantity)]
+      +- FileScan parquet [product_id,quantity]
 ```
 
-The exact execution-plan text can vary by Spark version, but it should show aggregation stages and an exchange/shuffle for the grouped result.
+Read it from the bottom. `FileScan` reads the file, and only the two columns that are needed. The first `HashAggregate` adds up what one task has read (`partial_sum`). That is the combiner. `Exchange` is the shuffle: each book is sent to one of 8 places, chosen by a hash. The upper `HashAggregate` is the reduce step. Whoever has understood map and reduce can read every plan of Spark.
 
-## Why the shuffle matters
+So far nothing has been calculated. Now we ask for the result:
 
-Many distributed operations require rows with the same key to meet on the same executor.
-
-Suppose the input is split like this:
-
+```python
+with work():
+    copies.collect()
+```
 ```text
-Partition 1: Books, Games
-Partition 2: Books
-Partition 3: Games, Books
+stage  tasks   rows read  largest task  rows shuffled  bytes shuffled
+    1      2   1,820,490     1,353,847          1,000          11,637
+    2      1       1,000         1,000              0               0
 ```
 
-A `GROUP BY category` must reorganize the data:
+A **stage** is everything that can be done without a shuffle. It is divided into **tasks**, one for each piece of the data, which run side by side. The first stage read all 1.8 million lines with two tasks, and thanks to the partial sums only 1,000 rows went on to the second one, 500 books from each task.
 
+On a cluster the tasks run in **executors**, processes on many computers. The program that asks, here our Python program, is the [**driver**](https://spark.apache.org/docs/4.3.0/cluster-overview.html). It makes the plan, distributes the tasks and collects the result. That last word is meant literally. `collect()` brings *all* rows into the memory of the driver. For 500 books that is fine. For all order lines of a large company the program dies. One calculates down to a small result first, or lets the executors write files.
+
+## Nothing happens until somebody asks
+
+The result of `spark.sql` is a **DataFrame**. It looks like a table, but it is only a description of how to get one. To see this we use a Python function that counts how often it is called:
+
+```python
+calls = spark.sparkContext.accumulator(0)
+
+def short(title):
+    calls.add(1)
+    return title.split(",")[0]
+
+spark.udf.register("short", short)
+books = spark.sql("SELECT product_id, short(title) AS title FROM products")
+print("after the query:       ", calls.value, "calls")
+for number in (1, 2):
+    books.where("title LIKE 'History%'").count()
+    print(f"after question {number}:      ", calls.value, "calls")
+books.cache()
+for number in (3, 4):
+    books.where("title LIKE 'History%'").count()
+    print(f"with cache, question {number}:", calls.value, "calls")
+```
 ```text
-before shuffle                     after shuffle
-
-P1: Books, Games   ─────┐          P1: Books, Books, Books
-P2: Books          ─────┼────────► P2: Games, Games
-P3: Games, Books   ─────┘
+after the query:        0 calls
+after question 1:       500 calls
+after question 2:       1000 calls
+with cache, question 3: 1500 calls
+with cache, question 4: 1500 calls
 ```
 
-That network transfer and disk spill can be much more expensive than local computation.
+The query alone did nothing. Spark waits, because later steps may save work in the earlier ones, for example by leaving out a column. But the second question did everything again, since nobody had told Spark that the intermediate result was worth keeping. In a notebook, where one asks ten questions about the same prepared table, this is the most frequent reason for long waiting. `cache()` tells it to keep the rows in memory the next time it has them, so question 3 still had to calculate and question 4 did not. Only cache what is used several times. The memory is missing elsewhere, and `unpersist()` gives it back.
 
-Operations that often trigger shuffles include:
+A name such as `products` is no more durable than that. Our tables here are *temporary views*. They end with the program, and only what was written into files remains.
 
-- `GROUP BY`,
-- `DISTINCT`,
-- many joins,
-- repartitioning,
-- global sorting,
-- window operations with partitioning.
+The function has a price of its own. The rows live in a Java process, and for each of them the title travels to a Python process and back. Spark cannot look into the function either, so no filter can be moved past it. Here are a million orders with a built-in function and with one of ours:
 
-## Inspecting the plan
-
-Use:
-
+<!-- run: python big varies: /\d+\.\d s/ -->
 ```python
-result.explain()
+from time import perf_counter
+
+spark.udf.register("shout", lambda text: text.upper())
+for function in ("upper(status)", "upper(status)", "shout(status)"):
+    began = perf_counter()
+    spark.sql(f"SELECT count(DISTINCT {function}) FROM orders").collect()
+    print(f"{function}: {perf_counter() - began:.1f} s")
 ```
-
-or:
-
-```python
-result.explain("formatted")
-```
-
-The plan helps answer questions such as:
-
-- Is Spark scanning all columns?
-- Is a filter applied early?
-- Is the join broadcast?
-- Is there an expensive exchange?
-- Are Python UDFs blocking optimizations?
-
-Reading plans is one of the most useful Spark performance skills.
-
-## Partitioning
-
-A Spark DataFrame is divided into partitions. Each task processes one partition.
-
-Too few partitions:
-- not enough parallelism,
-- individual tasks may become very large.
-
-Too many partitions:
-- excessive scheduling overhead,
-- many tiny output files,
-- more metadata work.
-
-Useful operations:
-
-```python
-df.rdd.getNumPartitions()
-df.repartition(20, "customer_id")
-df.coalesce(4)
-```
-
-`repartition()` normally performs a shuffle and can increase or decrease partition count. `coalesce()` is often used to reduce partitions with less movement.
-
-Do not choose a partition count only from CPU cores. Data volume, file sizes, skew, and cluster resources matter too.
-
-## Join strategies
-
-### Shuffle join
-
-Large tables are repartitioned on the join key.
-
 ```text
-large fact table ─┐
-                  ├── shuffle by key ──► join
-large dimension ──┘
+upper(status): 1.5 s
+upper(status): 0.2 s
+shout(status): 1.0 s
 ```
 
-This is scalable but network-intensive.
+The first line contains the warming up of the Java machine. The other two are the fair comparison. Nearly everything that one wants to do with a text or a date exists as a built-in function.
 
-### Broadcast join
+## Two tables
 
-A small table is copied to executors so the large table does not need to shuffle.
+The titles are in another table than the copies. How do two rows meet that are on different computers? There are two ways. We forbid the first one at first, by setting the size limit for it to "never":
 
+<!-- run: python big -->
+```python
+best = """SELECT title, sum(quantity) AS copies FROM order_items JOIN products USING (product_id)
+          GROUP BY title ORDER BY copies DESC LIMIT 3"""
+for limit in ("-1", "10MB"):
+    spark.conf.set("spark.sql.autoBroadcastJoinThreshold", limit)
+    print(f"--- limit {limit}")
+    with work():
+        spark.sql(best).collect()
+```
 ```text
-small dimension ─────► copied to every executor
-large fact data ─────► stays partitioned
+--- limit -1
+stage  tasks   rows read  largest task  rows shuffled  bytes shuffled
+    1      1         500           500            500          10,954
+    2      2   1,820,490     1,353,847      1,820,490       8,615,077
+    3      2   1,820,990       941,404            500          13,074
+    4      1         500           500              0               0
+--- limit 10MB
+stage  tasks   rows read  largest task  rows shuffled  bytes shuffled
+    1      1         500           500              0               0
+    2      2   1,820,490     1,353,847          1,000          22,843
+    3      1       1,000         1,000              0               0
 ```
 
-Example:
+![Two ways to join. On the left both tables are divided by the hash of the book, and all order lines travel. On the right each computer gets a copy of the small table of books, and the order lines stay where they are](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/13_big_data/03_spark_sql_joins.svg)
 
+In the first run both tables were sent through the shuffle by the number of the book. All 1.8 million order lines had to travel, 8.6 MB, to find 500 titles. In the second run Spark copied the small table to everybody (a **broadcast join**), the lines stayed where they were, and only partial sums went through the shuffle, 23 kB.
+
+When does that pay? The shuffle moves both tables once, $L+B$ bytes. The broadcast moves the small one to each of $E$ executors, $E\cdot B$. With a hundred executors, 1 TB of order lines and 10 MB of books that is 1 TB against 1 GB. With a table of 20 GB on the other side it would be 2 TB, and besides, those 20 GB would have to fit into the memory of each executor. Spark does it by itself up to [10 MB](https://spark.apache.org/docs/4.3.0/sql-performance-tuning.html#automatically-broadcasting-joins). It has to guess the size beforehand, and after filters and functions it guesses badly. So a slow join is the first thing to look for in a plan: `SortMergeJoin` with two `Exchange` below it, where one of the sides is really small. The hint `/*+ BROADCAST(products) */` helps.
+
+## The bestseller again
+
+If the shuffle cannot be avoided, all lines of one book go to one task. We know from the [last note](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/02_hadoop_and_hdfs.md#the-bestseller) what the bestseller does to it. Spark notices such a **skew** while the query runs, after the first stage, when the sizes of all pieces are known, and can divide a piece that is too large. By default it does so for pieces that are five times as large as the median and larger than 256 MB. Our whole shop is smaller than that, so we set the sizes to 100 kB. We also ask for 64 pieces and force the shuffle with a hint, as if the table of books were too large to be copied:
+
+<!-- run: python big -->
 ```python
-from pyspark.sql.functions import broadcast
-
-joined = facts.join(broadcast(products), "product_id")
+settings = {
+    "spark.sql.files.maxPartitionBytes": "1MB",
+    "spark.sql.shuffle.partitions": "64",
+    "spark.sql.adaptive.coalescePartitions.enabled": "false",
+    "spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes": "100KB",
+    "spark.sql.adaptive.advisoryPartitionSizeInBytes": "100KB",
+}
+for name, value in settings.items():
+    spark.conf.set(name, value)
+named = spark.sql("""SELECT /*+ MERGE(products) */ order_id, title, quantity
+                     FROM order_items JOIN products USING (product_id)""")
+for divide in ("false", "true"):
+    spark.conf.set("spark.sql.adaptive.skewJoin.enabled", divide)
+    print("--- divide large pieces:", divide)
+    with work():
+        named.write.mode("overwrite").parquet("named_lines")
 ```
-
-Example input tables:
-
-`facts`
-
-| product_id | quantity |
-|---:|---:|
-| 1 | 2 |
-| 2 | 1 |
-
-`products`
-
-| product_id | title |
-|---:|---|
-| 1 | Database Basics |
-| 2 | SQL Practice |
-
-Result:
-
-| product_id | quantity | title |
-|---:|---:|---|
-| 1 | 2 | Database Basics |
-| 2 | 1 | SQL Practice |
-
-Broadcasting helps only when the small side is genuinely small enough for executor memory.
-
-## Data skew
-
-A join key is **skewed** when one value appears far more frequently than others.
-
-Example:
-
 ```text
-customer_id = 1       -> 80,000,000 rows
-customer_id = 2..N    -> 20,000,000 rows total
+--- divide large pieces: false
+stage  tasks   rows read  largest task  rows shuffled  bytes shuffled
+    1      1         500           500            500          20,732
+    2     10   1,820,490       247,551      1,820,490      14,756,870
+    3     64   1,820,990       137,906              0               0
+--- divide large pieces: true
+stage  tasks   rows read  largest task  rows shuffled  bytes shuffled
+    1      1         500           500            500          20,732
+    2     10   1,820,490       247,551      1,820,490      14,756,870
+    3     73   1,821,086       100,825              0               0
 ```
 
-One partition may receive most of the data, causing one task to run much longer than the others.
+If all 64 tasks of the last stage had the same work, each would read about 28,000 rows. The largest had 138,000, nearly five times as many, and the job waits for it. With the division nine more tasks appear, and the largest one has 101,000. That is better and not good, for the reason that we know: when the first obstacle is out of the way, the next one shows up, and this one is not quite large enough for the rule.
 
-Symptoms:
-- most tasks finish quickly,
-- one or a few tasks remain running,
-- executor memory or spill is concentrated on those tasks.
+Spark measures the pieces in bytes and not in rows. When we joined only the number of the book and the quantity, without the order, the same division changed nothing. The lines of the bestseller are then all alike, they are compressed to almost nothing, and the piece seems small although it has the most rows.
 
-Possible remedies depend on the workload:
-- filter irrelevant hot keys,
-- aggregate before joining,
-- use adaptive query execution,
-- split/salt extreme keys,
-- broadcast the other side if appropriate,
-- redesign the data model.
+Each task has also written a file of its own, 73 of them in place of the one that we started with. Many tasks mean many small files, which is the subject of the [next note](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/04_data_lakes_and_lakehouses.md). In a normal installation Spark starts with [200 pieces](https://spark.apache.org/docs/4.3.0/sql-performance-tuning.html#tuning-partitions) and puts small ones together by itself. That was the third of the settings, which we had switched off.
 
-## Column pruning and predicate pushdown
+## When does it pay?
 
-Columnar formats allow Spark to read only needed columns.
+One computer can do the same without Spark. [`spark_or_duckdb.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/13_big_data/spark_or_duckdb.py) asks Spark and [DuckDB](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/02_row_based_vs_column_based_databases.md) for the turnover of each book. Both have two processor cores and the same Parquet file, which is read once, 10 times and 100 times:
 
-```python
-events = spark.read.parquet("events/")
-result = events.select("event_date", "user_id").where(
-    "event_date >= DATE '2026-01-01'"
-)
+<!-- run: python big varies: /\d+\.\d+ s/ -->
+```console
+$ python -m spark_or_duckdb 1 10 100 2> /dev/null
+Spark needs 7.0 s to start
+  million rows   DuckDB    Spark
+           1.8   0.02 s   0.27 s
+          18.2   0.11 s   0.64 s
+         182.0   1.04 s   5.04 s
 ```
 
-Example input rows:
+Both grow in proportion to the data, but Spark needs almost five times as long, and before that seven seconds to start. Its way of working is made for a thousand computers, and one computer has to pay for it all the same: rows are packed for the shuffle, tasks are planned and reported, and everything can be repeated if a computer dies.
 
-| event_date | user_id | event_type |
-|---|---:|---|
-| 2026-01-01 | 101 | view |
-| 2025-12-31 | 202 | purchase |
+This can be put into a formula. From the last two lines one row costs DuckDB $a=2\cdot(1.04-0.11)/163.8\cdot10^{-6}$ s, that is 11 ns of a processor core, and Spark in the same way $b=54$ ns. A single large server with 64 cores then needs $T_1=aN/64$ for $N$ rows. Ten such servers with Spark need $T_{10}=7\ \mathrm{s}+bN/640$. Both are equal at
 
-Result:
+$$
+N=\frac{7\ \mathrm{s}}{\dfrac{11.36\ \mathrm{ns}}{64}-\dfrac{53.72\ \mathrm{ns}}{640}}\approx 75\cdot10^{9}\ \text{rows}.
+$$
 
-| event_date | user_id |
-|---|---:|
-| 2026-01-01 | 101 |
+![Time against the number of rows on two logarithmic axes. The measured points for DuckDB and Spark with two cores, and the calculated lines for one server with 64 cores and for ten servers with Spark. The two lines cross at 75 billion rows, where both need 13 seconds](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/13_big_data/03_spark_sql_pays.svg)
 
-With suitable Parquet metadata and partitioning, Spark may avoid reading unrelated columns and files.
+Our lines take 5.4 bytes per row in Parquet, so this is a table of 400 GB, forty thousand times our shop. And even there the one server is finished after 13 seconds. Beyond that ten servers are at most about twice as fast as one, for ten times the money. The calculation is generous to the single server, because it assumes that 64 cores are 32 times as fast as two and that the disk keeps up. But the order of magnitude is no accident. Three researchers looked at many published measurements of such systems and compared them with a good program on a [single processor core](https://www.usenix.org/conference/hotos15/workshop-program/presentation/mcsherry). Often it took hundreds of cores before the large system was faster, and some never were.
 
-This is one reason Parquet is usually preferable to raw CSV for large analytical workloads.
+What are the good reasons, then? The first is reading. A server gets perhaps 12 GB per second through its network from the storage of a cloud. For 100 TB that is more than two hours, for fifty servers less than three minutes. The second is room. If two tables of many terabytes have to be joined and neither is small, their pieces do not fit into one computer. The third is time to fail. A job that runs for ten hours on a hundred computers will lose one now and then, and Spark calculates only the lost pieces again. As a rule of thumb from these numbers: below about 1 TB of Parquet *per question* try one computer first. The amount per question counts, not the size of the archive, since most questions need three columns and one month.
 
-## Temporary views versus durable tables
+Many teams use Spark at smaller sizes, because their company has a platform with it, because SQL and Python can be mixed in one job, or because the same code reads a stream. These are fair reasons too, as long as nobody expects it to be faster. If only SQL is asked for, a [warehouse](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/01_data_warehousing.md) means less work. And for the one order that Alice wants to see on her phone, all of them are wrong. A query that starts with a plan, stages and tasks does not answer in a millisecond. That is what the shop's database and its index are for.
 
-A temporary view exists only in the Spark session:
+## Questions
 
-```python
-df.createOrReplaceTempView("sales")
-```
+<details>
+<summary>1. Which of these need a shuffle: WHERE, choosing columns, GROUP BY, DISTINCT, ORDER BY, a broadcast join, a window function with PARTITION BY?</summary>
 
-It disappears when the application ends.
+`GROUP BY`, `DISTINCT`, `ORDER BY` and the window function. In all four, rows that lie on different computers have to come to the same place: equal keys, equal rows, neighbors in the order, or the rows of one window. `WHERE` and the choice of columns look at one row at a time, and in a broadcast join each task already has the whole small table. If the data have been divided by the same key before, a shuffle can be saved: a `GROUP BY` after a join over the same column needs no second one.
 
-Durable storage requires writing data:
+</details>
 
-```python
-df.write.mode("overwrite").parquet("warehouse/sales")
-```
+<details>
+<summary>2. Somebody dislikes the 73 small files and writes <code>named.repartition(1).write.parquet(...)</code>. What happens in our shop, and what happens with 1 TB?</summary>
 
-or writing through a catalog/table format.
+`repartition(1)` sends all rows through a shuffle to a single task, which writes a single file. With 15 MB nobody notices. With 1 TB one task on one computer writes the whole terabyte, and the others watch. The number of files should follow from the size, for example 1 TB in 1,000 to 4,000 files of 256 MB to 1 GB. `coalesce(n)` makes fewer pieces without a shuffle by letting one task read several, which is cheaper but may leave them uneven.
 
-Do not confuse:
-- a DataFrame,
-- a temporary SQL view,
-- a catalog table,
-- raw Parquet files,
-- a transactional lakehouse table.
+</details>
 
-They have different lifecycles and guarantees.
+<details>
+<summary>3. A Python function in a query sends an email to each customer and returns True. How many emails does each customer get?</summary>
 
-## Parquet is not a transaction system
+Nobody can say. None, as long as no result is asked for or if no later step needs the column. One, if all goes well. Two or more, if two questions are asked without `cache()`, if a task fails and is repeated, or if the rows are thrown out of the cache and are calculated again. Functions in a query must have no effect other than their result. The emails belong into a separate step that reads a finished file and remembers for each customer that the email has gone out, as in the note on [streams](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/05_streaming_kafka_and_cdc.md).
 
-Plain Parquet files are an efficient storage format, but the file format alone does not provide database-style transactional table management.
+</details>
 
-For concurrent writes, schema evolution, snapshots, and reliable updates, teams commonly use table formats such as:
+<details>
+<summary>4. Order lines of 50 GB are joined with a table of 200 MB on a cluster with 200 executors. Broadcast or shuffle? And with 20 executors?</summary>
 
-- Apache Iceberg,
-- Delta Lake,
-- Apache Hudi.
+The shuffle moves $50+0.2$ GB. The broadcast moves $200\cdot0.2=40$ GB, about the same, and each executor has to keep the 200 MB in its memory as a hash table, which is larger than the file. With 20 executors the broadcast moves 4 GB and is clearly better. There is another argument for it that the bytes do not show: with a broadcast there is no skew, because no line has to go to a certain place.
 
-The files may still be Parquet underneath, while the table format manages metadata and commits.
-
-## Where Spark is used in practice
-
-Spark is commonly used for:
-
-- large ETL/ELT transformations,
-- lakehouse pipelines,
-- batch feature generation,
-- joining very large datasets,
-- SQL analytics on files,
-- some streaming workloads,
-- machine-learning data preparation.
-
-Common deployment environments include:
-
-| Environment | Typical reason |
-| --- | --- |
-| Databricks | managed Spark/lakehouse platform |
-| Amazon EMR | managed big-data clusters on AWS |
-| Google Dataproc | managed Spark/Hadoop on GCP |
-| Kubernetes | shared container orchestration |
-| Standalone/YARN clusters | existing enterprise infrastructure |
-
-Spark is usually unnecessary when a single database or local engine can process the data comfortably.
-
-## Spark versus a warehouse
-
-A warehouse such as BigQuery, Snowflake, or Redshift is often a simpler choice for SQL-heavy analytics.
-
-Spark is attractive when:
-- transformations require general-purpose code,
-- datasets are stored in open files,
-- processing is too large for one machine,
-- pipelines mix SQL with custom logic,
-- teams need one engine across batch, streaming, and ML-oriented workflows.
-
-A warehouse is attractive when:
-- analysts mostly use SQL,
-- managed operations are important,
-- BI concurrency matters,
-- the workload fits warehouse semantics well.
-
-Many organizations use both.
-
-## UDFs
-
-Built-in Spark SQL functions are usually preferable to custom Python UDFs.
-
-Prefer:
-
-```python
-from pyspark.sql import functions as F
-
-df.withColumn("normalized", F.lower(F.trim("name")))
-```
-
-Input:
-
-| name |
-|---|
-| ` Alice ` |
-| `BOB` |
-
-Result:
-
-| name | normalized |
-|---|---|
-| ` Alice ` | alice |
-| `BOB` | bob |
-
-over a Python UDF that does the same thing.
-
-Built-in functions are visible to the optimizer and avoid extra Python serialization overhead.
-
-Use UDFs when the operation truly cannot be expressed with native functions.
-
-## Caching
-
-Caching can help if the same expensive intermediate result is reused.
-
-```python
-prepared = expensive_transform(df).cache()
-prepared.count()      # materialize cache
-query_a(prepared)
-query_b(prepared)
-prepared.unpersist()
-```
-
-Caching everything is a mistake. It consumes executor memory and can increase garbage collection or spill.
-
-## Common mistakes
-
-### Calling `collect()` on large data
-
-```python
-rows = huge_df.collect()
-```
-
-This moves every row to driver memory and can crash the application.
-
-Use `show()`, `limit()`, aggregation, or distributed writes instead.
-
-### Assuming order is preserved
-
-Distributed data has no guaranteed global order unless you request one.
-
-```python
-df.orderBy("timestamp")
-```
-
-Even then, sorting is expensive and may trigger a full shuffle.
-
-### Writing thousands of tiny files
-
-Excessive partitions create tiny output files that hurt later queries.
-
-### Using `repartition(1)` on large data
-
-This forces all data through one partition and removes parallelism.
-
-### Treating Spark as a low-latency API database
-
-Spark is optimized for analytical processing, not millisecond point lookups or transactional request handling.
-
-## Practical debugging checklist
-
-When a Spark SQL job is slow:
-
-1. inspect `explain("formatted")`,
-2. check whether filters and column pruning occur early,
-3. look for large shuffles,
-4. check data skew,
-5. inspect partition counts and output file sizes,
-6. confirm whether a join should be broadcast,
-7. remove unnecessary UDFs,
-8. avoid repeated recomputation or pointless caching,
-9. compare the workload with a warehouse or local analytical engine before adding cluster complexity.
-
-## Related notes
-
-- [Data warehousing](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/01_data_warehousing.md)
-- [Hadoop and HDFS](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/02_hadoop_and_hdfs.md)
-- [Data lakes and lakehouses](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/04_data_lakes_and_lakehouses.md)
-- [Streaming, Kafka, and CDC](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/05_streaming_kafka_and_cdc.md)
-- [Pipelines, orchestration, and data quality](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/06_data_pipelines_orchestration_and_quality.md)
-- [Aggregate functions](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/10_aggregate_functions.md)
-- [Window functions](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/11_window_functions.md)
+</details>

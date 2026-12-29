@@ -1,412 +1,319 @@
 # Introduction to Databases
 
-A bookstore needs to remember its customers, books, orders, and remaining stock. At first, a spreadsheet or a CSV file might be enough. Once a website, a checkout desk, and an import job all change the same information, storing it becomes only part of the problem. The system also needs to answer questions, reject invalid changes, coordinate simultaneous work, and recover after failure.
+A small bookshop opens, with one laptop and three customers. Where do you write down the orders? In a list, of course. The shop makes a table in a spreadsheet and saves it as a plain text file, one line for each book in an order:
 
-A **database** is an organized collection of data. A **database management system (DBMS)** is the software that stores and manages that collection. SQLite, PostgreSQL, MySQL, and MongoDB are DBMSs. When someone says “we use PostgreSQL as our database,” they are naming the software as well as implying the data it manages.
-
-This note follows one small **SQLite** bookstore from requirements to tables, a join, a constraint violation, and rollback. Work through the SQL in order on a fresh database, skipping statements explicitly marked as expected failures. The next chapters explain other models and what the DBMS does underneath SQL.
-
-## Why a file is not always enough
-
-Suppose the bookstore keeps this CSV:
-
-```csv
-order_id,customer_name,customer_email,order_date
-101,Alice,alice@example.com,2025-01-10
-102,Alice,alice@example.com,2025-01-12
-103,Bob,bob@example.com,2025-01-12
+<!-- run: sqlite -->
+```console
+$ cat orders.csv
+order_id,order_date,customer,email,title,price,copies
+101,2025-01-10,Alice,alice@example.com,Database Basics,15.00,2
+101,2025-01-10,Alice,alice@example.com,SQL Practice,25.00,1
+102,2025-01-12,Alice,alice@example.com,Database Basics,15.00,1
+103,2025-01-12,Bob,bob@example.com,SQL Practice,25.00,2
 ```
 
-It is readable and easy to export. It is also repeating Alice's email. Correcting that address means finding every relevant row. If one row is missed, the file contains conflicting answers to “what is Alice's email?”
+There is nothing wrong with that. Everybody can read such a file, and it takes a minute to begin. This note follows [the file](https://github.com/djeada/Databases-Notes/blob/main/examples/01_introduction_to_databases/orders.csv) through its first busy Monday, on which three things go wrong. Then the same Monday takes place once more, with a database. The three accidents explain better than any definition what a database is for.
 
-**Incorrect outcome:** order 101 still says `alice@example.com` while order 102 says `alice.smith@example.com`. Both rows refer to the same customer, but a reader cannot know which address is authoritative.
+You need not know any programming to follow. If you want to play along, you need Python for the first half. For the second half you need [SQLite](https://www.sqlite.org/download.html), a small free program, and the file [`shop.sql`](https://github.com/djeada/Databases-Notes/blob/main/examples/shop.sql). Start it with `sqlite3 shop.db` and type `.read shop.sql`, then `PRAGMA foreign_keys = ON;`, and the shop is there.
 
-**Correct direction:** represent Alice once in `customers(customer_id, name, email)`, and refer to her from `orders(order_id, customer_id, order_date)`. The next section builds exactly this separation. The improvement comes from the *data model*, not merely converting CSV rows into an SQL table.
+## Two people save
 
-Now imagine two programs each load the entire file. One adds an order while the other corrects an email. If both save their own complete version, the later save can overwrite the other's work. A file format does not provide a transaction or a concurrency protocol by itself.
-
-A DBMS supplies mechanisms for these problems:
-
-| Need | What the DBMS provides | Bookstore example |
-|---|---|---|
-| Preserve facts beyond one process | Persistent storage | Orders remain after the website restarts |
-| Find selected records | Queries and access structures | Find Alice's orders without loading the file into application code |
-| Reject invalid data | Constraints | Prevent two customers from sharing a required unique email |
-| Connect facts | Keys and joins in a relational model | Attach each order to its customer |
-| Group related changes | Transactions | Accept an order and its stock reservation together |
-| Coordinate competing clients | Concurrency control | Handle two buyers requesting the final copy |
-| Recover from failures | Journals or logs, plus backup tools | Recover after a crash or restore an earlier copy |
-| Limit access | Engine or platform access controls | Let a reporting account read orders without editing them |
-
-These guarantees have boundaries: a database cannot verify that a supplied postal address is true or restore data from a backup that was never tested. A unique email constraint enforces uniqueness, not proof that the customer controls the email address. A spreadsheet or append-only file remains useful for small manual tasks, exports, or simple logs. The reason to use a DBMS is the set of operations and guarantees the application needs.
-
-### A technology that uses this approach
-
-SQLite runs as a library inside an application and manages a local database, rather than requiring a separate database server. That makes it useful for a desktop catalog or offline application. Its main database can live in a file, with additional journal files used according to the configuration. [SQLite's usage guide](https://www.sqlite.org/whentouse.html) explains the intended workloads.
-
-Android's Room library builds on SQLite for local structured storage. An app can keep records locally and show them while offline; Room supplies an application-facing layer for entities and queries. This is a concrete example of database storage being useful even without a remote service. See [Android's Room overview](https://developer.android.com/training/data-storage/room).
-
-## Separate identities from repeated order facts
-
-Separate customer details from order details:
-
-| customer_id | name | email |
-|---|---|---|
-| 1 | Alice | alice@example.com |
-| 2 | Bob | bob@example.com |
-
-A **table** groups records of the same shape. A **row**, or record, describes one customer. A **column**, or field, names one attribute, such as `email`. `alice@example.com` is one value in that column.
-
-The **schema** defines the structure: column names, data types, and rules. The current rows are the data stored under that definition. Changing Alice's email changes data; adding a phone column changes the schema.
-
-`customer_id` is the **primary key**: the chosen identifier for a row. Alice and another customer can have the same name, and a name can change. A stable identifier avoids using display text as identity.
-
-Orders contain a reference to that identifier:
-
-| order_id | customer_id | order_date |
-|---|---|---|
-| 101 | 1 | 2025-01-10 |
-| 102 | 1 | 2025-01-12 |
-| 103 | 2 | 2025-01-12 |
-
-Orders 101 and 102 belong to Alice because they contain `customer_id = 1`. This is a **one-to-many relationship**: one customer can have many orders, and each order belongs to one customer in this design.
-
-```text
-customers                           orders
-customer_id = 1  <----------------  order_id = 101, customer_id = 1
-                 <----------------  order_id = 102, customer_id = 1
-customer_id = 2  <----------------  order_id = 103, customer_id = 2
-```
-
-A **foreign key** declares that the reference must match an existing eligible key. It can reject an order for a nonexistent customer. It does not automatically retrieve the customer's name; that is the query's job.
-
-**Do not confuse three different operations:**
-
-| Question | Correct mechanism | Incorrect assumption |
-|---|---|---|
-| Does customer 1 exist when an order is inserted? | Foreign-key constraint (when enforced) | A join automatically validates future writes |
-| Which name belongs beside order 101? | Join `orders.customer_id` to `customers.customer_id` | Store a duplicate name on every order |
-| How can the engine find one customer's orders efficiently? | Consider an index on `orders.customer_id` | A foreign key automatically provides the best index on every engine |
-
-A constraint defines an allowed state, a join produces an answer, and an index provides an access path.
-
-## Create the database and its first tables
-
-The following SQL uses **SQLite**. Use a fresh database for this note, separate from the fuller bookstore setup in the later SQL chapter. Run the blocks in reading order, except the explicitly marked invalid-write examples.
-
-If you have the SQLite command-line program, open a database with:
-
-```bash
-sqlite3 introduction.db
-```
-
-With Python 3.12 or later, its standard-library shell is another option:
-
-```bash
-python3 -m sqlite3 introduction.db
-```
-
-Both open or create a database file named `introduction.db`. They are alternative ways to run the same SQL, not two steps to perform in sequence. You can also use a SQLite playground. SQL statements end with a semicolon; single quotes delimit text values.
-
-Create the tables before inserting rows:
-
-```sql
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE customers (
-    customer_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE
-);
-
-CREATE TABLE orders (
-    order_id INTEGER PRIMARY KEY,
-    customer_id INTEGER NOT NULL REFERENCES customers(customer_id),
-    order_date TEXT NOT NULL
-);
-```
-
-`CREATE TABLE` defines an object in the schema. Read each declaration as a statement about valid records:
-
-- `INTEGER` stores an integer identifier. In SQLite, this particular `INTEGER PRIMARY KEY` declaration also identifies the table's rowid.
-- `TEXT` stores strings, such as names and email addresses.
-- `NOT NULL` requires a value to be present. It does not reject an empty string by itself.
-- `UNIQUE` prevents two customer rows from having equal email values under the column's comparison rules.
-- `REFERENCES customers(customer_id)` creates the foreign-key relationship.
-
-`PRAGMA foreign_keys = ON` enables foreign-key checks for this SQLite connection. A new connection must enable them too. Dates are ISO-formatted text here, such as `2025-01-10`; the declaration alone does not verify that every string is a real date. PostgreSQL would normally use a `DATE` column for this fact.
-
-## Insert records: create the data
-
-```sql
-INSERT INTO customers (customer_id, name, email) VALUES
-    (1, 'Alice', 'alice@example.com'),
-    (2, 'Bob', 'bob@example.com');
-
-INSERT INTO orders (order_id, customer_id, order_date) VALUES
-    (101, 1, '2025-01-10'),
-    (102, 1, '2025-01-12'),
-    (103, 2, '2025-01-12');
-```
-
-`INSERT INTO` names the table and destination columns. Each tuple after `VALUES` supplies one row in that column order. Listing columns explicitly makes the intended mapping easier to read and less dependent on the table's declaration order.
-
-Insert customers first because the orders reference them. An order can have a distinct `order_id` while still repeating `customer_id`: several orders belonging to one customer is expected, not a duplicate-key error.
-
-## Select records: ask a precise question
-
-First inspect the customers:
-
-```sql
-SELECT customer_id, name, email
-FROM customers
-ORDER BY customer_id;
-```
-
-| customer_id | name | email |
-|---|---|---|
-| 1 | Alice | alice@example.com |
-| 2 | Bob | bob@example.com |
-
-Now ask for Alice's order history:
-
-```sql
-SELECT order_id, order_date
-FROM orders
-WHERE customer_id = 1
-ORDER BY order_id;
-```
-
-| order_id | order_date |
-|---|---|
-| 101 | 2025-01-10 |
-| 102 | 2025-01-12 |
-
-Read the clauses as instructions about the result: use `orders` as the input, keep rows meeting the `WHERE` condition, return two named columns, and sort the result by order identifier. SQL describes the desired result; the DBMS chooses how to find it.
-
-`SELECT *` requests all columns and is convenient when exploring a table. Named columns are clearer in application queries. Without `ORDER BY`, a result has no guaranteed display order even when repeated runs happen to look the same.
-
-## Join related tables
-
-The account page needs a customer name beside each order. Retrieve it with a join:
-
-```sql
-SELECT c.name, o.order_id, o.order_date
-FROM customers AS c
-JOIN orders AS o ON o.customer_id = c.customer_id
-ORDER BY o.order_id;
-```
-
-| name | order_id | order_date |
-|---|---|---|
-| Alice | 101 | 2025-01-10 |
-| Alice | 102 | 2025-01-12 |
-| Bob | 103 | 2025-01-12 |
-
-`AS c` and `AS o` introduce **aliases**, short names used within the query. The `ON` condition pairs an order with the customer whose identifier matches. Alice appears twice because she has two matching orders. The join creates a result; it does not copy her name into the stored orders.
-
-This example is an inner join: it returns matching pairs. A customer with no orders would not appear. A later lesson introduces a left join when customers without orders must remain visible.
-
-### Relationships beyond this first example
-
-One-to-one means each record corresponds to at most one record on the other side: a customer might have one separate preference record. Enforcing that relationship requires more than calling it one-to-one; the reference needs an appropriate uniqueness rule.
-
-Many-to-many means records on both sides can have several matches: one order contains several books, and one book appears in several orders. A relational design normally introduces an `order_items` table to represent these pairings and their quantity and purchase price. The [data-models note](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md) creates and queries all three relationship types.
-
-## Update a fact without rewriting its references
-
-Alice corrects her email address:
-
-```sql
-UPDATE customers
-SET email = 'alice.smith@example.com'
-WHERE customer_id = 1;
-
-SELECT customer_id, name, email
-FROM customers
-WHERE customer_id = 1;
-```
-
-| customer_id | name | email |
-|---|---|---|
-| 1 | Alice | alice.smith@example.com |
-
-`SET` describes the change. `WHERE` limits which rows receive it. Her orders still refer to customer 1, so the relationship remains intact. Storing the email only on the customer avoids editing it in every order.
-
-Without a `WHERE` condition, this update would target all customer rows. With a condition matching no rows, it would change nothing; that is not necessarily a SQL error. Applications should inspect affected-row counts when they depend on a particular record being updated.
-
-## Delete an independent record
-
-Add a temporary customer, inspect it, then remove it:
-
-```sql
-INSERT INTO customers (customer_id, name, email)
-VALUES (3, 'Carol', 'carol@example.com');
-
-SELECT customer_id, name FROM customers WHERE customer_id = 3;
-
-DELETE FROM customers WHERE customer_id = 3;
-
-SELECT COUNT(*) AS remaining_rows
-FROM customers
-WHERE customer_id = 3;
-```
-
-The first query returns:
-
-| customer_id | name |
-| ---: | --- |
-| 3 | Carol |
-
-The final query returns:
-
-| remaining_rows |
-| ---: |
-| 0 |
-
-`DELETE` removes rows while retaining the table definition. `DROP TABLE` removes the table object itself.
-
-Carol has no orders in this exercise. Deleting Alice is a different operation because existing orders refer to her. With the declared foreign key and no cascading deletion policy, that deletion is rejected. Deciding how to remove or anonymize customers with order history is a business-design question.
-
-The four everyday data operations are often abbreviated **CRUD**: create records with `INSERT`, read with `SELECT`, update with `UPDATE`, and delete with `DELETE`. Creating a table is schema definition, distinct from CRUD's creation of a record.
-
-## Let the database reject broken rules
-
-Run these two deliberately invalid statements separately. They are not part of a script expected to complete successfully:
-
-```sql
--- Expected UNIQUE failure: Alice already owns this required email.
-INSERT INTO customers (customer_id, name, email)
-VALUES (4, 'Dana', 'alice.smith@example.com');
-```
-
-```sql
--- Expected FOREIGN KEY failure: customer 99 does not exist.
-INSERT INTO orders (order_id, customer_id, order_date)
-VALUES (104, 99, '2025-01-13');
-```
-
-The first fails because of the email rule, and the second because of the customer reference. Neither invalid row is accepted. Constraints protect data even when an import script or another application bypasses a web form's validation.
-
-These declarations do not verify email ownership, consent, or whether an order was placed by the person operating the browser. Validation, authentication, and authorization remain separate responsibilities.
-
-## Try a transaction without keeping its changes
-
-A **transaction** groups database changes into a unit that can be accepted with `COMMIT` or discarded with `ROLLBACK`. Try changing Alice's name temporarily:
-
-```sql
-BEGIN;
-UPDATE customers SET name = 'Temporary name' WHERE customer_id = 1;
-SELECT name FROM customers WHERE customer_id = 1;
-ROLLBACK;
-SELECT name FROM customers WHERE customer_id = 1;
-```
-
-The first query returns:
-
-| name |
-| --- |
-| Temporary name |
-
-The query after rollback returns:
-
-| name |
-| --- |
-| Alice |
-
-The transaction can read its own uncommitted change, and rollback removes that change. Her earlier email correction remains because this rollback does not undo previously committed work.
-
-For checkout, the same grouping can cover stock reduction, order creation, and purchased-item insertion. The application must check failures and choose a correct concurrency strategy. A transaction does not automatically reserve stock that was merely read, and rolling it back cannot unsend an email or reverse an external payment. Those details are developed in the [ACID chapter](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/01_transactions_intro.md).
-
-## Add an access structure for a recurring query
-
-Order-history requests filter by customer identifier. An **index** gives the DBMS an additional route to those matching orders:
-
-```sql
-CREATE INDEX idx_orders_customer ON orders(customer_id);
-
-EXPLAIN QUERY PLAN
-SELECT order_id, order_date
-FROM orders
-WHERE customer_id = 1;
-```
-
-`EXPLAIN QUERY PLAN` describes SQLite's chosen access path. It can show a search using `idx_orders_customer` rather than a scan through all orders. It does not return the order history itself. Exact plan text varies, and a three-row table cannot demonstrate a production performance gain.
-
-An illustrative plan result is:
-
-| id | parent | notused | detail |
-| ---: | ---: | ---: | --- |
-| 3 | 0 | 0 | SEARCH orders USING INDEX idx_orders_customer (customer_id=?) |
-
-The exact IDs and detail text depend on the SQLite version and planner.
-
-SQLite uses B-tree structures for its indexes: ordered keys guide lookup toward matching entries. Maintaining those entries costs space and additional work when relevant rows change. That tradeoff is why an index should answer a real access pattern instead of being added to every column. The [DBMS note](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/03_database_management_systems_dbms_.md) follows planning and execution in more detail.
-
-## Keep database rules behind the application boundary
-
-A website usually has this request path:
-
-```text
-Browser -> Web application -> Database query -> DBMS
-Browser <- Rendered page  <- Returned rows  <- DBMS
-```
-
-The application checks who is allowed to see an order, sends a query, and renders the returned rows. A database driver is the library that lets application code send those requests.
-
-For a complete Python example, save the SQL blocks from sections 3 and 4 as `intro.sql`, then run this program once with a fresh `introduction.db` file:
+A program that works with a file does what you do with a spreadsheet. It opens the file and reads all of it, something is changed on the screen, and at the end all of it is saved. In Python these are two short functions:
 
 ```python
-import sqlite3
-from pathlib import Path
+import csv
 
-conn = sqlite3.connect("introduction.db")
-try:
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(Path("intro.sql").read_text())
-    rows = conn.execute(
-        "SELECT order_id, order_date FROM orders "
-        "WHERE customer_id = ? ORDER BY order_id",
-        (1,),
-    ).fetchall()
-    print(rows)
-finally:
-    conn.close()
+def load():
+    with open("orders.csv", newline="") as file:
+        return list(csv.DictReader(file))
+
+def save(lines):
+    with open("orders.csv", "w", newline="") as file:
+        writer = csv.DictWriter(file, lines[0], lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(lines)
 ```
 
-The returned rows are:
+On Monday morning the list is open in two places, at the till and in the office. Carol buys a book at the till, and the till saves. A little later Bob calls the office. He wants only one copy instead of two, and the office saves as well.
 
-| order_id | order_date |
-| ---: | --- |
-| 101 | 2025-01-10 |
-| 102 | 2025-01-12 |
+```python
+till = load()
+office = load()
 
-This is an alternative way to run the initial setup, not a program to run on top of an already populated file. SQLite's connection opens a local file, so no database server is required.
+carols_order = {"order_id": 104, "order_date": "2025-01-13", "customer": "Carol",
+                "email": "carol@example.com", "title": "History of Computing", "price": "18.00", "copies": 1}
+till.append(carols_order)
+save(till)
 
-The `?` placeholder is a **bound parameter**. The driver supplies the customer identifier separately from SQL structure. Application code should bind untrusted values instead of building query text by concatenating them. The [SQL injection note](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/06_sql_injection.md) explains why.
+office[-1]["copies"] = 1      # the last line in the office is Bob's
+save(office)
+```
 
-## Where other technologies fit
+```console
+$ cat orders.csv
+order_id,order_date,customer,email,title,price,copies
+101,2025-01-10,Alice,alice@example.com,Database Basics,15.00,2
+101,2025-01-10,Alice,alice@example.com,SQL Practice,25.00,1
+102,2025-01-12,Alice,alice@example.com,Database Basics,15.00,1
+103,2025-01-12,Bob,bob@example.com,SQL Practice,25.00,1
+```
 
-The same bookstore can have several kinds of data, but that does not mean it needs several database products immediately.
+Bob's line is right. But where is Carol? She has paid, and her order does not exist. The office has saved the list as it was in the morning, with one change in it, and has written it over everything that had happened since. There was no error message at the till and none in the office. Somebody will notice when Carol calls and asks for her book.
 
-| Technology | Concrete role to investigate | Why the mechanism fits |
+You could say that this is bad luck, two people within a few minutes. The program [`many_clerks.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/01_introduction_to_databases/many_clerks.py) tries out how bad the luck is. Some clerks work side by side, and each of them takes 20 orders as fast as possible, first with such a file and then with a database:
+
+<!-- run: sqlite varies: number -->
+```console
+$ python -m many_clerks
+clerks  orders taken  in the file  in SQLite
+     1            20           20         20
+     2            40           20         40
+     5           100           20        100
+    10           200           21        200
+```
+
+![Orders taken and orders found afterwards for 1, 2, 5 and 10 clerks. The database holds all of them, up to 200. The file never holds many more than 20](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/01_introduction_to_databases/01_databases_intro_clerks.svg)
+
+One clerk alone loses nothing. With ten clerks 200 orders are taken, and about 20 of them are left. The number hardly depends on how many people work. In each round all of them read the same list, each adds one line of their own, and the last one to save wins. So the file grows as if there were a single clerk. In a real shop people are slower, and it happens now and then instead of all the time. That is not better, because then nobody believes it.
+
+## One customer, two addresses
+
+We write Carol's order down again and go on. Alice calls about her order 102. By the way, she says, she has a new e-mail address. The clerk has the line of the order in front of him and corrects it.
+
+<!-- run: sqlite -->
+```python
+lines = load()
+lines.append(carols_order)
+for line in lines:
+    if line["order_id"] == "102":
+        line["email"] = "alice@new.example"
+save(lines)
+
+for line in load():
+    if line["customer"] == "Alice":
+        print(line["order_id"], line["email"])
+```
+```text
+101 alice@example.com
+101 alice@example.com
+102 alice@new.example
+```
+
+What is Alice's address? The file gives two answers. Both look good, and nothing in the file says which one is newer. Perhaps there are even two customers called Alice. The clerk knows better today, but he will not remember in a year.
+
+This time the timing was not to blame, and it would have happened to a single person as well. The address was written down three times, and whoever changes it has to find all three places. The list invites the mistake.
+
+## The book that disappeared
+
+In the afternoon Carol cancels her order after all. The clerk deletes the line. That is the right thing to do, since there is no such order any more.
+
+```python
+lines = [line for line in load() if line["order_id"] != "104"]
+save(lines)
+
+titles = {line["title"] for line in lines}
+customers = {line["customer"] for line in lines}
+print(sorted(titles))
+print(sorted(customers))
+```
+```text
+['Database Basics', 'SQL Practice']
+['Alice', 'Bob']
+```
+
+Now the next customer asks what *History of Computing* costs. The shop does not know. The only line with this book and its price has just been deleted, and Carol's address went with it. The other way round it does not work either. If the shop gets a new book in, there is no place for its price until somebody orders it.
+
+![The file on Monday afternoon as a table. Alice's address stands in three lines and has two values, the title and price of two books stand twice, and the deleted line was the only place for Carol's address and the price of History of Computing](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/01_introduction_to_databases/01_databases_intro_file.svg)
+
+## The same Monday with a database
+
+The accidents have two causes. The first is that every program reads and writes the whole file. What the shop needs is somebody who keeps the list and takes small requests: add this line, change that number. The second is that one line contains facts about three different things, a customer, a book and an order. They should be apart.
+
+A **database** does both. This is the shop in SQLite, with the same orders in four tables:
+
+![The same facts in the four tables customers, products, orders and order_items. Each address and each price stands in one place only, and the orders refer to them by number](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/01_introduction_to_databases/01_databases_intro_tables.svg)
+
+Every customer has a number and one line, and so has every book. An order says only "customer 1", and a line of an order says "book 10". Carol is there without an order, and so is *History of Computing*.
+
+Nobody opens these tables like a file to edit them. People and programs send sentences to the database, in a language called **SQL**, and the database does the work. Here are the till, `A`, and the office, `B`, on Monday morning:
+
+```text
+A> INSERT INTO orders VALUES (104, 3, '2025-01-13', 'open');
+A> INSERT INTO order_items VALUES (104, 1, 30, 1, 1800);
+B> UPDATE order_items SET quantity = 1 WHERE order_id = 103;
+B> SELECT order_id, product_id, quantity FROM order_items;
+╭──────────┬────────────┬──────────╮
+│ order_id │ product_id │ quantity │
+╞══════════╪════════════╪══════════╡
+│      101 │         10 │        2 │
+│      101 │         20 │        1 │
+│      102 │         10 │        1 │
+│      103 │         20 │        1 │
+│      104 │         30 │        1 │
+╰──────────┴────────────┴──────────╯
+```
+
+Carol's order and Bob's change are both there. The office did not send a list. It sent the one thing that it wanted to have changed. (Carol's order took two sentences, and a real till would tie them together, so that both take effect or neither. Such a bundle is called a **transaction**.) The experiment above shows the same on a larger scale: in the last column no order is ever missing, however many clerks work at once.
+
+Then Alice calls with her new address.
+
+```sql
+UPDATE customers SET email = 'alice@new.example' WHERE customer_id = 1;
+
+SELECT orders.order_id, customers.name, customers.email
+FROM orders JOIN customers ON customers.customer_id = orders.customer_id
+WHERE customers.name = 'Alice';
+```
+```text
+╭──────────┬───────┬───────────────────╮
+│ order_id │ name  │       email       │
+╞══════════╪═══════╪═══════════════════╡
+│      101 │ Alice │ alice@new.example │
+│      102 │ Alice │ alice@new.example │
+╰──────────┴───────┴───────────────────╯
+```
+
+One row was changed, and every order shows the new address, because an order does not contain an address. It contains the number of a customer. `JOIN` looks the customer up for each order.
+
+And in the afternoon Carol cancels.
+
+```sql
+DELETE FROM order_items WHERE order_id = 104;
+DELETE FROM orders WHERE order_id = 104;
+
+SELECT title, price_cents FROM products;
+SELECT name, email FROM customers;
+```
+```text
+╭──────────────────────┬─────────────╮
+│        title         │ price_cents │
+╞══════════════════════╪═════════════╡
+│ Database Basics      │        1500 │
+│ SQL Practice         │        2500 │
+│ History of Computing │        1800 │
+╰──────────────────────┴─────────────╯
+╭───────┬───────────────────╮
+│ name  │       email       │
+╞═══════╪═══════════════════╡
+│ Alice │ alice@new.example │
+│ Bob   │ bob@example.com   │
+│ Carol │ carol@example.com │
+╰───────┴───────────────────╯
+```
+
+The order is gone, the book is still in the catalog, and Carol is still a customer. (Prices are stored in cents here, for reasons that you will find in the note on [data integrity](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/05_data_integrity.md).)
+
+## It says no
+
+A text file takes everything. A database can be told what makes sense, and then it refuses the rest. Somebody at the till is tired:
+
+```sql
+INSERT INTO orders VALUES (105, 99, '2025-01-13', 'open');
+INSERT INTO customers VALUES (4, 'Robert', 'bob@example.com');
+UPDATE order_items SET quantity = -2 WHERE order_id = 103;
+UPDATE products SET title = NULL WHERE product_id = 10;
+```
+```text
+Error: FOREIGN KEY constraint failed
+Error: UNIQUE constraint failed: customers.email
+Error: CHECK constraint failed: quantity > 0
+Error: NOT NULL constraint failed: products.title
+```
+
+There is no customer 99. The address belongs to Bob already. Nobody can buy minus two books, and a book has a title. None of these rules is part of the program at the till. They were written down once, together with the tables, and hold for every program that will ever use them:
+
+```sql
+.schema customers
+```
+```text
+CREATE TABLE customers (
+    customer_id INTEGER PRIMARY KEY,
+    name        VARCHAR(100) NOT NULL,
+    email       VARCHAR(100) NOT NULL UNIQUE
+);
+```
+
+`NOT NULL` means that something must be there, `UNIQUE` that no two rows may share it, and the `PRIMARY KEY` is the number by which all others refer to the row.
+
+## The old list is an answer
+
+Has the shop lost its handy list, with everything about an order in one line? Ask for it:
+
+```sql
+SELECT o.order_id, o.order_date, c.name AS customer, c.email, p.title,
+       i.unit_price_cents / 100.0 AS price, i.quantity AS copies
+FROM order_items AS i
+JOIN orders AS o ON o.order_id = i.order_id
+JOIN customers AS c ON c.customer_id = o.customer_id
+JOIN products AS p ON p.product_id = i.product_id
+ORDER BY o.order_id, i.line_number;
+```
+```text
+╭──────────┬────────────┬──────────┬───────────────────┬─────────────────┬───────┬────────╮
+│ order_id │ order_date │ customer │       email       │      title      │ price │ copies │
+╞══════════╪════════════╪══════════╪═══════════════════╪═════════════════╪═══════╪════════╡
+│      101 │ 2025-01-10 │ Alice    │ alice@new.example │ Database Basics │  15.0 │      2 │
+│      101 │ 2025-01-10 │ Alice    │ alice@new.example │ SQL Practice    │  25.0 │      1 │
+│      102 │ 2025-01-12 │ Alice    │ alice@new.example │ Database Basics │  15.0 │      1 │
+│      103 │ 2025-01-12 │ Bob      │ bob@example.com   │ SQL Practice    │  25.0 │      1 │
+╰──────────┴────────────┴──────────┴───────────────────┴─────────────────┴───────┴────────╯
+```
+
+This is the file from the beginning, with today's changes. Alice's address stands there three times, but only on your screen. It is stored once. The four tables hold the facts, and the list is one of the many questions that you can ask about them. Tomorrow somebody wants the list by book, or the sum of each month, and it will be another sentence and not another file.
+
+## The words for all this
+
+A **database** is an organized collection of data, here the four tables with their rows and rules. The program that looks after it is the **database management system**, DBMS for short. SQLite, PostgreSQL, MySQL, Oracle and MongoDB are such systems. In everyday language people say "our database is PostgreSQL" and mean both, and usually that does no harm.
+
+A **table** describes things of one kind. A **row** stands for one of them, for example Alice, and a **column** for one property that they all have, for example the address. The description of all tables with their columns and rules is the **schema**. A question to the database is a **query**.
+
+What does the system do for its keep? The rest of these notes follows this list:
+
+| The shop needs | The system offers | More about it |
 |---|---|---|
-| SQLite | Local offline catalog | Embedded queries and transactions work without a separate server |
-| PostgreSQL or MySQL | Shared customers, stock, and orders | Client-server access, relational constraints, and transactions support operational workflows |
-| MongoDB | Catalog records with varying nested specifications | A document groups each product's attributes |
-| Redis | Expiring login sessions or reusable catalog responses | Direct key lookup and expiration fit these temporary records |
-| Neo4j | Traversing customer follows and book recommendations | Graph patterns express paths through relationships |
+| an answer without writing a program | a query language | [SQL](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/01_intro_to_sql.md) |
+| each fact in one place | tables that refer to each other | [data models](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md), [normalization](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/02_normalization.md) |
+| no nonsense in the data | rules, called constraints | [data integrity](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/05_data_integrity.md) |
+| a purchase completely or not at all, even if the power fails | transactions and a log | [transactions](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/01_transactions_intro.md) |
+| many people at the same time | locks and several versions of a row | [double booking](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/04_double_booking_problem.md) |
+| one order out of a million, at once | indexes | [indexes](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/05_indexing.md) |
+| people who may see only a part | users and privileges | [privileges](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/04_data_control_language_dcl.md) |
+| yesterday's state after a mistake | backups | [backup and recovery](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/01_backup_and_recovery_strategies.md) |
 
-These are possible designs, not claims about a particular company's deployment. The next note creates and queries examples of the models so the tradeoffs are visible in code.
+## When a file is enough
 
-## Practice and check your understanding
+A database is one more thing to learn and to look after. If one person keeps a list that fits on two or three screens, a spreadsheet is the better tool, because everything is in sight. Files are also right for settings, for things that are only ever added at the end, such as a program's diary, and for handing data to somebody else. The step to a database is due when a second person or program writes into the list, or when you notice that you are correcting the same thing in two places.
 
-1. Query Bob's orders. Expected: order 103 only.
-2. Change Alice's display name inside a transaction and roll it back. Which name should the next query show?
-3. Insert a customer with a new identifier and an existing email. Which rule rejects it?
-4. Explain why a foreign key and a join are both useful but do different work.
-5. Why does the email correction avoid changing the two orders that belong to Alice?
-6. Which command changes a row, which removes a row, and which removes a table?
-7. Why is a cache of “one copy remaining” insufficient to authorize a purchase?
+The step can be small. SQLite needs no server and no administrator, and its whole database is one file that you can copy. Its authors [say](https://www.sqlite.org/whentouse.html) that it does not compete with the big database servers but with `fopen()`, the command by which a program opens a file. The big ones work differently, and how they do it is the subject of the note on [database systems](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/03_database_management_systems_dbms_.md). There are also databases without tables, and the [next note](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/02_types_of_databases.md) gives an overview.
 
-Continue with [database types](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/02_types_of_databases.md) for concrete SQL, MongoDB, Redis, Cassandra, and Neo4j examples. The [glossary](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/05_glossary.md) is a reference for unfamiliar terms.
+And no database knows whether something is *true*. `alice@new.exmaple` is unique, it is not empty, and no mail will ever arrive there. The database also cannot tell a deliberate deletion from a mistaken one, so it does not replace a backup. And if you put everything into a single table, as in the file, you get two addresses for Alice in the most expensive system of the world. The separation into four tables was our work and not that of SQLite. How to find such tables is the subject of the note on [data models](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md).
+
+## Questions
+
+<details>
+<summary>1. The shop puts the CSV file into a shared folder in the cloud, and everybody now edits it in an online spreadsheet that shows the changes of the others at once. Which of the three accidents does this prevent?</summary>
+
+Only the first. An online spreadsheet does not save the whole list but sends each change by itself, as the till and the office did with SQL, so Carol's order stays. But Alice's address still stands in three lines, and the only line with a book can still be deleted. These two come from the arrangement of the list, and no way of saving can cure them.
+
+</details>
+
+<details>
+<summary>2. In the experiment with two clerks, 40 orders are taken and a little more than 20 are found. Why not exactly 20, and could it be all 40?</summary>
+
+An order survives if nobody saves an older list over it. If the two always read and save in the same rhythm, one order is lost in each round and 20 remain. Now and then one of them reads the file just after the other has saved, and then both orders are in it. If they never overlapped, all 40 would be there. That is the reason why such a program passes every test in which people take turns.
+
+</details>
+
+<details>
+<summary>3. The price of a book stands in the table <code>products</code>, and there is also a column <code>unit_price_cents</code> in <code>order_items</code>. Isn't this a fact in two places again?</summary>
+
+They are two facts that happen to have the same value. One is what the book costs today, the other is what this customer has paid. If the shop raises the price tomorrow, the first number changes, and the second must not, because the bill was paid. A useful test is the question whether a correction of one place would have to be repeated in the other. For Alice's address the answer was yes, here it is no.
+
+</details>
+
+<details>
+<summary>4. Somebody proposes to delete order 103 from the table <code>orders</code> and forgets its lines in <code>order_items</code>. What would have happened in the file, and what does the database do?</summary>
+
+In the file there is nothing to forget, since the order *is* its lines. In the database the lines would be left behind and point to an order that no longer exists. But the column was declared as a reference to `orders`, so the database refuses the deletion with "FOREIGN KEY constraint failed" until the lines are gone. In SQLite this check has to be switched on in every connection, with `PRAGMA foreign_keys = ON`. The examples here have done so.
+
+</details>

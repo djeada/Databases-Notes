@@ -1,956 +1,264 @@
-# Key-Value Modeling: Keys, TTLs, Caching, and Atomic Operations
+# Key-Value Modeling
 
-A key-value store exposes a simple idea:
+Alice puts two books into her cart, goes to lunch, and comes back on her phone. Every page she opens shows how many books are in the cart, so the shop asks for it thousands of times a minute. It is always the same question, "what is in the cart of customer 1?", and the answer is a handful of numbers. A key-value store such as Redis is made for this. It holds pairs of a key and a value, and it can do one thing extremely fast: give out the value when you name the key.
+
+That is also nearly the only thing it can do. There is no `WHERE`. The key is the one question the store can answer, and so the whole design begins with a list of the questions. This note builds the shop's carts and sessions that way, with Redis 8.12. How Redis works inside, what it loses in a crash and what it does when the memory is full is the subject of the [note on Redis](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/10_redis.md).
+
+## The key is the question
+
+Customer 1 has one copy of book 10 and two of book 20:
+
+<!-- run: redis -->
+```text
+redis> HSET cart:1 10 1 20 2
+(integer) 2
+redis> HGETALL cart:1
+1) "10"
+2) "1"
+3) "20"
+4) "2"
+redis> HINCRBY cart:1 20 -1
+(integer) 1
+redis> HGET cart:1 20
+"1"
+```
+
+`cart:1` is the key. The value here is a **hash**, a small table of fields and values, with the number of the book as the field. The colon has no meaning for Redis. It is a habit that keeps the names readable and lets tools count how many keys belong to the carts.
+
+Now the owner wants to know which customers have *SQL Practice* in their carts, because the price is about to change. No key answers that. One has to go through all carts and look into each. The program [`scan_or_index.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/10_nosql_databases/scan_or_index.py) does it with 100,000 carts of three books. Then it asks a second time, with a set of customers that was kept for each book while the carts were filled:
+
+```console
+$ python -m scan_or_index
+ask_every_cart    605 carts found with  100,101 commands
+ask_the_index     605 carts found with        1 commands
+```
+
+The set `in_carts:20` is what a relational database calls a secondary index, only that here your program maintains it. Each time a book goes into a cart, two keys have to change, and if somebody forgets one of them in one place of the code, the answer is wrong and nothing reports it. Send both changes as one unit, between `MULTI` and `EXEC`, so that a crash of the program cannot leave half of it. A cart with $n$ books then costs $n$ additional writes, whether or not the question is ever asked. With one or two such questions that is a good trade. With ten you are writing a relational database by hand, and PostgreSQL has already been written.
+
+## An index that outlives its entries
+
+There is one more trap. Sessions are meant to disappear by themselves after a while, and Redis can do that. The shop also remembers which sessions belong to Alice, so that "log out everywhere" can find them:
+
+```console
+$ redis-cli HSET session:7f3a customer 1
+1
+$ redis-cli EXPIRE session:7f3a 1
+1
+$ redis-cli SADD sessions_of:1 7f3a
+1
+$ sleep 1.5
+$ redis-cli EXISTS session:7f3a
+0
+$ redis-cli SMEMBERS sessions_of:1
+7f3a
+```
+
+The session is gone, and the index still names it. Redis lets keys expire one by one and knows nothing about a connection between them. If nobody cleans up, `sessions_of:1` grows with every login of the next ten years.
+
+The usual cure stores the time of expiry in the index itself. A **sorted set** keeps its members ordered by a number, and here the number is the second in which the session ends. Before each use one removes what lies in the past. Suppose that it is now 1767225600, midnight on New Year's Day 2026:
 
 ```text
-key -> value
+redis> ZADD sessions_by_end:1 1767222000 7f3a 1767229200 c41d
+(integer) 2
+redis> ZREMRANGEBYSCORE sessions_by_end:1 -inf 1767225600
+(integer) 1
+redis> ZRANGE sessions_by_end:1 0 -1 WITHSCORES
+1) "c41d"
+2) "1767229200"
 ```
 
-The simplicity is powerful because the database can optimize direct lookup very
-well. The trade-off is that application design must make the important access
-paths obvious in the key.
+Even so, treat an entry of such an index as a hint. It may point to a session that somebody has ended a moment ago, and a program that finds nothing under the key has to accept that calmly.
 
-A key-value model is a good fit when the application usually knows the key
-before it asks for the value.
+## Names that cannot collide
 
-## Start from the operation
+Suppose the shop becomes a platform for many bookshops, and someone builds keys by putting the number of the shop and the number of the customer next to each other. Shop 1 with customer 23 gives `123`, and so does shop 12 with customer 3. One of them sees the cart of the other. With a separator, `shop:1:cart:23`, this cannot happen as long as the parts themselves contain no colon. Numbers never do. A text typed by a user may, so encode or hash it first.
 
-Examples:
+Everything that changes the value belongs in the key. If a page about a book depends on the language and the currency, then `page:20` is wrong and `page:20:de:EUR` is right. Forgetting such a part is a typical fault of caches: the first visitor decides what all others see. The [note on caching](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/03_database_caching.md) follows this through, with everything else about copies that grow old.
+
+The form of the value is a schema as well, though only your program knows it. When a new version of the program writes a different form, put a number into the name, `cart:v2:1`. Old and new programs can then run side by side during the change. For a cache that is all, because the old keys expire. For data that must survive, the program reads `v2`, and if nothing is there, it reads the old key and converts it.
+
+And keep the names short but readable. The name is stored with every single key. With ten million keys, 30 needless bytes are 300 MB of memory.
+
+## One value or many
+
+There are several ways to store a cart of five books: a JSON text with a list of lines, a shorter JSON text, a hash, or a separate key for each book, like `cart:1:20`. The program [`cart_shapes.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/10_nosql_databases/cart_shapes.py) stores 50,000 carts in each way and compares the memory of the server before and after:
+
+<!-- run: redis varies: / \d{2,3} +\d{3}/ -->
+```console
+$ python -m cart_shapes
+shape           keys  bytes per cart  with expiry
+json_lines         1             239          263
+json_short         1             103          127
+one_hash           1              79          103
+key_per_book       5             252          363
+```
+
+Separate keys need three times the memory of the hash for the same ten numbers. A key costs about 50 bytes before it holds anything useful, for its name, its place in the table of all keys and the description of its value, and here each book pays that anew. An expiry costs about 23 bytes per key, and with one key per book it is paid five times as well. The JSON with `product_id` and `quantity` written out in each line spends most of its space on these two words.
+
+Memory is one side. The other is what happens when two devices change the cart at the same time. Alice's phone and her laptop both add a book, and the cart is a JSON text:
+
+<!-- run: redis -->
+```python
+import json
+import redis
+
+phone, laptop = redis.Redis(decode_responses=True), redis.Redis(decode_responses=True)
+phone.set("cart_json:1", json.dumps({"10": 1}))
+
+on_phone = json.loads(phone.get("cart_json:1"))
+on_laptop = json.loads(laptop.get("cart_json:1"))
+on_phone["20"] = 1
+on_laptop["30"] = 1
+phone.set("cart_json:1", json.dumps(on_phone))
+laptop.set("cart_json:1", json.dumps(on_laptop))
+print("as JSON:", phone.get("cart_json:1"))
+
+phone.hset("cart:1", mapping={"10": 1})
+phone.hincrby("cart:1", "20", 1)
+laptop.hincrby("cart:1", "30", 1)
+print("as hash:", phone.hgetall("cart:1"))
+```
+```text
+as JSON: {"10": 1, "30": 1}
+as hash: {'10': '1', '20': '1', '30': '1'}
+```
+
+Book 20 has vanished from the JSON. Whoever has to read, change and write back a whole value can overwrite a change that came in between, the [lost update](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/04_double_booking_problem.md) that every database knows. With the hash each device sends only its own change, and Redis carries out one command after the other.
+
+So a rule for the shape follows. What is read together goes under one key, and what is changed separately becomes a field in it. A JSON text is right if the value is always written as a whole, such as a finished page.
+
+Hashes have a limit that you should know about. A short one is stored as a plain list of bytes, in which Redis searches from the front. If it gets longer than 512 fields, or if one value is longer than 64 bytes, Redis rebuilds it as a real hash table:
+
+```console
+$ python -m cart_shapes grow
+fields    bytes  per field  encoding
+     5       52       10.4  listpack
+    50      270        5.4  listpack
+   200    1,020        5.1  listpack
+   512    2,683        5.2  listpack
+   513   22,016       42.9  hashtable
+  1000   35,166       35.2  hashtable
+  5000  204,510       40.9  hashtable
+```
+
+With one more field the same data needs eight times the memory. It is also a way without return: a hash that has been converted stays converted when it shrinks. A cart will hardly ever get there, but "all view counters of the shop in one hash" will.
+
+![Left: bytes per cart of five books in four shapes, from 79 for a hash to 252 for a key per book, and more with an expiry. Right: size of one hash against the number of fields, with a jump by a factor of eight between 512 and 513 fields](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/10_nosql_databases/06_key_value_modeling_shapes.svg)
+
+## How long does a key live?
+
+In a relational database old rows stay until somebody deletes them. Here the lifetime is part of the model, and it decides how much memory you need. If $\lambda$ keys are created per second and each lives for $T$ seconds, then in the long run
+
+$$
+N=\lambda T
+$$
+
+of them exist at the same time. Say that every visitor gets a session, and that search engines and other robots, which never send their session back, open 50 new ones per second. With a lifetime of 30 days there are $50\cdot2{,}592{,}000\approx130$ million sessions. At 100 bytes each, that is 13 GB for visitors who will never return. With one hour it is $50\cdot3{,}600=180{,}000$ sessions and 18 MB. A common way out is to give a new session a short life, and a long one only when somebody logs in.
+
+An active session should stay alive. `GETEX` reads a text and sets a new expiry in one step; for a hash one sends `EXPIRE` along with the read. In the other direction there is a surprise:
 
 ```text
-session token -> session state
-user ID       -> profile cache
-rate key      -> request counter
-cart ID       -> shopping cart
-job ID        -> job state
+redis> SET page:20:de:EUR "<h1>SQL Practice</h1>" EX 600
+OK
+redis> TTL page:20:de:EUR
+(integer) 600
+redis> SET page:20:de:EUR "<h1>SQL Practice, new edition</h1>"
+OK
+redis> TTL page:20:de:EUR
+(integer) -1
 ```
 
-These are naturally key-oriented.
+`TTL` answers with the seconds that are left, and -1 means "forever". A plain `SET` replaces the value *and* throws away the expiry. One place in the program that forgets `EX` or `KEEPTTL` is enough to turn keys that clean up after themselves into keys that stay. `HINCRBY`, `HSET` and other commands that change a part of a value leave the expiry alone.
 
-Less natural:
+The other question is what happens on the day the key is gone too early, through its expiry, a full memory or a crash. For the page, nothing: the shop builds it again. For the cart, Alice is annoyed. For a paid order it would be a catastrophe, and therefore the order does not belong here at all, but in a database that [waits for the disk](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/05_durability.md) before it says yes. Ask this for each kind of key before you store the first one.
+
+## The same request twice
+
+Alice presses "buy", the train enters a tunnel, and her phone sends the request again. The second one must not become a second order. If the phone sends a random number with the request, here 4711, the server can make a key from it:
 
 ```text
-"find every session whose user lives in Berlin"
+redis> SET request:1:4711 "in progress" NX GET EX 86400
+(nil)
+redis> SET request:1:4711 "in progress" NX GET EX 86400
+"in progress"
+redis> SET request:1:4711 "order 104" XX KEEPTTL
+OK
+redis> SET request:1:4711 "in progress" NX GET EX 86400
+"order 104"
 ```
 
-That is not a direct key lookup.
+`NX` means "only if the key does not exist", and `GET` returns what was there before. The first request gets `(nil)`, so the way is free, and in the same instant the place is taken. A repetition learns that the order is in progress, and later that it has become number 104. The customer's number is in the key so that nobody can ask for the result of someone else.
 
-A secondary index or another database may be needed.
+It has to be one command. If the program first asked with `EXISTS` and then wrote with `SET`, two requests could both ask before either had written.
 
-## Key design is data modeling
+What if the server dies while the key says "in progress"? Then every repetition hears "in progress" until the day is over, although nobody is working on it. A shorter life for this first state helps, but not completely, because Redis and the orders are in two different systems and no transaction spans both. For orders a [unique column](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/04_double_booking_problem.md#when-paying-takes-ten-minutes) in the database is therefore the better place: the number of the request is then stored together with the order or not at all. The key in front of it saves work. It should not be the only guard.
 
-A key is not merely a string.
+## A lock with an expiry date
 
-It encodes:
+With the same `NX` one can build a lock. Every night one of several servers should write the sales report, and only one. Whoever succeeds in creating `lock:report` does it. The key needs an expiry, or a server that dies with the lock in its hand would block the report forever.
 
-- namespace,
-- identity,
-- sometimes tenant,
-- sometimes time bucket,
-- sometimes version.
+But an expiry brings a new danger. Server A takes the lock for 0.2 seconds, and then it is held up, by a slow disk or by garbage collection. The time runs out, and server B gets the lock:
 
-Example:
-
-```text
-session:8ac17...
+```console
+$ redis-cli SET lock:report A NX PX 200
+OK
+$ sleep 0.6
+$ redis-cli SET lock:report B NX PX 60000
+OK
+$ redis-cli DELEX lock:report IFEQ A
+0
+$ redis-cli GET lock:report
+B
 ```
 
-Example:
+Now A wakes up, finishes, and wants to give back the lock. With a plain `DEL` it would delete the lock of B, and a third server could start. Each owner therefore writes a value of its own into the lock, and `DELEX ... IFEQ` deletes only if the value is still the same. The `0` says that A had nothing left to give back. (The command exists since Redis 8.4. Before that one needed a [short script](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/).)
 
-```text
-user:42:cart
-```
+![Server A gets the lock and is held up. Its time runs out, B gets the lock and works, and A wakes up and writes as well, so that both work at the same time](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/10_nosql_databases/06_key_value_modeling_lock.svg)
 
-Example:
+This repairs the deletion and nothing else. In the middle of the picture A and B both believe that they have the lock, and no expiry, however long, excludes that. Only the place where the result is stored can. Give out a number with each lock, which `INCR lock:report:number` does, send it along with the result, and let the receiver refuse a number that is lower than the highest it has seen. In SQL this is `UPDATE reports SET ..., writer = 8 WHERE day = '2025-01-12' AND writer < 8`.
 
-```text
-rate:user:42:2026-10-01T15
-```
+So a lock in Redis is good for saving work. If a report is written twice once a year, no harm is done. If two owners of the lock would cost money, the decision belongs in the database that holds the money.
 
-A good key is:
+## One key that everybody wants
 
-- deterministic,
-- unambiguous,
-- reasonably compact,
-- stable across application versions.
+A large Redis installation spreads its keys over several servers, and more servers carry more load. But each key lives on one of them, and there one command is carried out after the other. Assume that a server manages 100,000 commands per second. If the start page counts its visitors with `INCR views:home` and has 150,000 visitors per second, then adding servers does not help at all, since all of them want this one key.
 
-## Namespaces
+A counter can be split. Let each visitor increment one of 16 keys, `views:home:0` to `views:home:15`, chosen at random. Every key now gets about 9,400 increments per second, and the 16 keys lie on different servers. To read the total one fetches all 16 and adds them up, so reading has become 16 times as expensive. For a number that is written with each visit and read once a minute this is an excellent trade. For the stock of a book it is not, because the question "is one left?" needs the total each time.
 
-Prefix related key families:
+Large values cause trouble in a similar way. A value of 1 MB is 8 million bits, and over a network of 1 Gbit per second at most 125 of them pass in a second, whatever the server could do. A list of all customers under one key is a table in disguise, and each reader who wants one entry pays for all of them if the program fetches the whole.
 
-```text
-session:<token>
-cart:<user_id>
-profile:<user_id>
-rate:<user_id>:<window>
-```
+## When this is the wrong model
 
-This improves:
+The model fits as long as every request knows its key before it asks. Sessions, carts, counters, finished pages, and "has this happened already?" are like that. It stops fitting when the questions multiply. If you catch yourself maintaining a third index by hand, wanting two keys to change together with a check of a third, or scanning all keys to find some, the data has relations, and it belongs in a database that knows about them.
 
-- debugging,
-- metrics,
-- bulk maintenance,
-- ownership clarity.
+Most shops need both. PostgreSQL holds what must be true, and the key-value store holds what must be fast and may be lost. The way to test which is which is to imagine that all keys disappear tonight. Whatever you would miss tomorrow is in the wrong place, or needs a backup.
 
-Avoid using a prefix as a substitute for a proper authorization boundary.
+## Questions
 
-## Avoid ambiguous concatenation
+<details>
+<summary>1. The shop wants to count the views of 1,000,000 different pages. One key per page or one hash with a million fields?</summary>
 
-Bad:
+Neither is good. A million separate keys need about 50 bytes each, 50 MB, most of it for administration. A single hash with a million fields is a real hash table with some 40 bytes per field, so hardly better, and it lies on one server. In between is a trick: 10,000 hashes with 100 fields each, `views:4711` for the pages 471100 to 471199. They stay below 512 fields, so each counter costs 5 bytes instead of 50, and the hashes spread over all servers. The price is that a single counter cannot be found by its own name anymore, and that a normal expiry applies to the whole hash.
 
-```text
-tenant + user
-12 + 34 -> 1234
-1 + 234 -> 1234
-```
+</details>
 
-Use separators or structured encoding:
+<details>
+<summary>2. A colleague stores each customer as <code>customer:1:name</code>, <code>customer:1:email</code> and <code>customer:1:city</code>, "because then one can read just the name". What do you say?</summary>
 
-```text
-tenant:12:user:34
-tenant:1:user:234
-```
+A hash can do that too, with `HGET customer:1 name`. The three keys cost about three times the administration, they can expire at different times, and in an installation with several servers they may lie on three of them. Then there is no way to change the name and the address as one unit.
 
-## Tenant-aware keys
+</details>
 
-For multi-tenant systems:
+<details>
+<summary>3. After an update of the program the memory of the session store grows by 2 GB per day, though the number of visitors is the same. Where do you look first?</summary>
 
-```text
-tenant:acme:session:...
-tenant:beta:session:...
-```
+At the expiry. With $N=\lambda T$ and an unchanged rate, only the lifetime can have grown. Take a few random keys and ask for their `TTL`. If many answer -1, the new version writes sessions with a plain `SET`, or it creates a key with `HSET` and does not reach the `EXPIRE` that should follow.
 
-This makes tenant identity explicit.
+</details>
 
-It does not replace permission checks.
+<details>
+<summary>4. The nightly report takes 3 minutes, and the lock lives for 5. Is that safe enough to do without the number that the receiver checks?</summary>
 
-## Value shape
+On most nights. But "3 minutes" is a normal night, and the lock is needed on the abnormal ones, when a disk is slow or the server was suspended for ten minutes and then continues at the same instruction. If the second report only overwrites the first with the same numbers, you can live with it. If it sends money or mail, you cannot, and a longer expiry only makes the accident rarer.
 
-A value can be:
-
-- string,
-- serialized JSON,
-- binary object,
-- specialized data structure.
-
-The value format has a schema even if the database treats it as opaque bytes.
-
-Example JSON value:
-
-```json
-{
-  "user_id": 42,
-  "currency": "EUR",
-  "items": [
-    {"sku": "DB-101", "qty": 1}
-  ]
-}
-```
-
-The application still needs versioning and validation.
-
-## Redis as a concrete example
-
-Redis provides richer server-side data structures:
-
-- strings,
-- hashes,
-- sets,
-- sorted sets,
-- lists,
-- streams.
-
-The engine chapter contains a complete Redis note:
-
-[Redis](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/10_redis.md)
-
-This chapter focuses on modeling choices.
-
-## String
-
-Good for:
-
-- opaque cached JSON,
-- counters,
-- tokens,
-- simple values.
-
-Example:
-
-```text
-SET feature:checkout:v2 enabled
-```
-
-Resulting key-value row (the command replies `OK`):
-
-| key | value |
-|---|---|
-| `feature:checkout:v2` | enabled |
-
-Counter:
-
-```text
-INCR article:42:views
-```
-
-Starting key-value row and result:
-
-| key | value before | `INCR` result | value after |
-|---|---:|---:|---:|
-| `article:42:views` | 9 | 10 | 10 |
-
-## Hash
-
-A hash stores fields under one key.
-
-```text
-HSET user:42
-  name "Alice"
-  plan "pro"
-  country "DE"
-```
-
-Resulting hash fields:
-
-| key | field | value |
-|---|---|---|
-| `user:42` | name | Alice |
-| `user:42` | plan | pro |
-| `user:42` | country | DE |
-
-This can update one field without replacing the entire serialized value.
-
-## Set
-
-A set represents unique membership.
-
-```text
-SADD team:7:members 42 51 87
-```
-
-Resulting set members (Redis does not promise an order):
-
-| key | member |
-|---|---:|
-| `team:7:members` | 42 |
-| `team:7:members` | 51 |
-| `team:7:members` | 87 |
-
-Useful for:
-
-- membership,
-- deduplication,
-- tags.
-
-## Sorted set
-
-Members have scores.
-
-```text
-ZADD leaderboard 1200 alice
-ZADD leaderboard 1500 bob
-```
-
-Resulting sorted-set rows:
-
-| key | member | score |
-|---|---|---:|
-| `leaderboard` | alice | 1200 |
-| `leaderboard` | bob | 1500 |
-
-Useful for:
-
-- rankings,
-- priority queues,
-- time-ordered scheduling.
-
-## TTL
-
-Time-to-live is one of the most important key-value features.
-
-Example:
-
-```text
-SET session:abc <value> EX 3600
-```
-
-Resulting key state (the `SET` command replies `OK`):
-
-| key | value | expiry |
-|---|---|---:|
-| `session:abc` | `<value>` | 3600 seconds |
-
-A session expires after one hour.
-
-TTLs are natural for:
-
-- sessions,
-- verification codes,
-- short-lived caches,
-- rate-limit windows.
-
-## TTL is part of business semantics
-
-Ask:
-
-- what happens after expiration?
-- can the value be rebuilt?
-- does expiration create user-visible behavior?
-- can several related keys expire at different times?
-
-If the only copy of a critical payment state expires automatically, the data
-model is probably wrong.
-
-## Cache-aside
-
-A common caching pattern:
-
-```text
-application
-    │
-    ▼
-cache lookup
-    │
-    ├── hit -> return
-    │
-    └── miss
-          │
-          ▼
-       primary DB
-          │
-          ▼
-       populate cache
-```
-
-The primary database remains authoritative.
-
-## Cache key composition
-
-Suppose API response depends on:
-
-- customer ID,
-- language,
-- currency.
-
-Bad key:
-
-```text
-customer:42
-```
-
-It ignores response dimensions.
-
-Better:
-
-```text
-customer:42:lang:de:currency:EUR
-```
-
-Cache keys must include every input that changes the result.
-
-## Cache invalidation
-
-Suppose:
-
-```text
-DB price = 49.90
-cache    = 49.90
-```
-
-Database changes to 59.90.
-
-The cache is stale.
-
-Strategies include:
-
-### Delete on write
-
-```text
-update DB
-  │
-  ▼
-delete cache key
-```
-
-Next read reloads.
-
-### Short TTL
-
-Staleness is bounded by expiration.
-
-### Event-driven invalidation
-
-```text
-DB change
-  │
-  ▼
-event
-  │
-  ▼
-cache invalidator
-```
-
-### Versioned key
-
-```text
-product:42:v7
-```
-
-Change version to move callers to a new key.
-
-No invalidation strategy is universally correct.
-
-## Cache consistency window
-
-Document the tolerated staleness.
-
-Example:
-
-```text
-product description -> 5 minutes acceptable
-inventory available  -> 5 minutes unacceptable
-```
-
-Different fields may need different cache policies.
-
-## Cache stampede
-
-If one popular key expires:
-
-```text
-10,000 requests
-      │
-      ▼
-all see miss
-      │
-      ▼
-10,000 DB queries
-```
-
-Mitigations:
-
-- request coalescing,
-- jittered TTL,
-- stale-while-revalidate,
-- prewarming,
-- lock/single-flight pattern.
-
-## TTL jitter
-
-Instead of every key expiring at exactly 3600 seconds:
-
-```text
-3600 ± random jitter
-```
-
-This spreads refresh work.
-
-## Negative caching
-
-An application can cache "not found" briefly.
-
-Example:
-
-```text
-user:999 -> missing
-TTL 30 sec
-```
-
-Useful when bots repeatedly request nonexistent IDs.
-
-Use short TTLs so newly created data does not remain hidden too long.
-
-## Hot keys
-
-A hot key receives disproportionate traffic.
-
-Example:
-
-```text
-global:counter
-```
-
-all requests hit one location.
-
-Distributed storage cannot automatically parallelize an operation that truly
-serializes through one key.
-
-Possible designs:
-
-- sharded counters,
-- local caches,
-- replicated reads,
-- split state by tenant/time.
-
-The semantics decide what is safe.
-
-## Large values
-
-Bad:
-
-```text
-one key -> 100 MB object
-```
-
-Costs:
-
-- network latency,
-- memory,
-- replication,
-- copy/deserialization,
-- eviction impact.
-
-Prefer bounded values.
-
-## Large collections
-
-A set/sorted set with millions of members can become an operational hotspot.
-
-Consider partitioning:
-
-```text
-leaderboard:2026:region:eu
-leaderboard:2026:region:us
-```
-
-if product semantics allow.
-
-## Atomic commands
-
-Key-value systems often provide atomic server-side operations.
-
-Example:
-
-```text
-INCR inventory:reserved
-```
-
-If `inventory:reserved` starts at 10, the command returns 11 and stores 11:
-
-| key | value before | result | value after |
-|---|---:|---:|---:|
-| `inventory:reserved` | 10 | 11 | 11 |
-
-is safer than:
-
-```text
-GET
-application +1
-SET
-```
-
-because two clients can race in the read-modify-write sequence.
-
-## Compare-and-set
-
-Some systems support conditional writes:
-
-```text
-update value only if version == 7
-```
-
-This is optimistic concurrency.
-
-Use it for:
-
-- locks,
-- lease renewal,
-- versioned state.
-
-## Distributed locks
-
-A lock key can coordinate work:
-
-```text
-lock:job:123
-```
-
-but distributed locks are easy to misuse.
-
-A robust design needs:
-
-- unique ownership token,
-- expiration/lease,
-- safe release,
-- fencing/versioning for protected resources,
-- behavior under network pauses.
-
-Do not assume "SET if absent with TTL" solves every coordination problem.
-
-## Idempotency key
-
-A useful key-value pattern:
-
-```text
-idempotency:<request_id> -> result/status
-```
-
-On retry:
-
-1. client sends same request ID,
-2. server finds existing result,
-3. server avoids duplicate side effect.
-
-Good for:
-
-- payment requests,
-- order submission,
-- external webhook processing.
-
-The key must be scoped to the right operation/customer.
-
-## Rate limiting
-
-Fixed window:
-
-```text
-rate:user:42:2026-10-01T15 -> count
-```
-
-Increment atomically.
-
-Expire after the window.
-
-Trade-off: traffic can burst around boundary.
-
-Other algorithms:
-
-- sliding window,
-- token bucket,
-- leaky bucket.
-
-Choose from fairness and cost requirements.
-
-## Session storage
-
-Key:
-
-```text
-session:<random-token>
-```
-
-Value:
-
-```json
-{
-  "user_id": 42,
-  "roles": ["customer"],
-  "created_at": "...",
-  "csrf_state": "..."
-}
-```
-
-Security considerations:
-
-- token must be unpredictable,
-- TTL should match session policy,
-- sensitive values should be minimized,
-- logout should invalidate/revoke state.
-
-## Write-through cache
-
-Application writes through the cache layer to durable storage.
-
-Pros:
-
-- cache stays populated,
-- consistent write path.
-
-Cons:
-
-- cache becomes part of critical writes,
-- failure handling becomes more complex.
-
-## Write-behind
-
-Cache accepts writes, durable database updates later.
-
-This can reduce apparent latency.
-
-It increases risk:
-
-- data loss before flush,
-- ordering problems,
-- recovery complexity.
-
-Use only when business semantics tolerate it.
-
-## Cache versus source of truth
-
-Ask explicitly:
-
-```text
-If every cache key disappears now,
-can the system reconstruct correct state?
-```
-
-If yes, it is likely a cache/derived store.
-
-If no, you are using it as primary storage and need a durability/recovery
-design.
-
-## Persistence
-
-Some key-value stores can persist memory state.
-
-Persistence options may include:
-
-- snapshots,
-- append-only log,
-- replicas.
-
-Persistence changes recovery properties but not automatically business
-correctness.
-
-See the Redis engine note for concrete details.
-
-## Eviction
-
-A cache with bounded memory must choose what happens under pressure.
-
-Potential outcomes:
-
-- evict old/less-used keys,
-- evict only expiring keys,
-- reject writes.
-
-The application should know what policy applies.
-
-## Key cardinality
-
-Track:
-
-- total keys,
-- keys per namespace,
-- memory per namespace,
-- TTL distribution.
-
-A memory leak can appear as:
-
-```text
-session:* key count grows forever
-```
-
-because expiration was forgotten.
-
-## Scan versus lookup
-
-Direct lookup:
-
-```text
-GET session:abc
-```
-
-Input key-value row:
-
-| key | value |
-|---|---|
-| `session:abc` | `{"user_id":42,"role":"reader"}` |
-
-Result:
-
-| key | returned value |
-|---|---|
-| `session:abc` | `{"user_id":42,"role":"reader"}` |
-
-matches the model.
-
-Scanning every key to find matching values does not.
-
-If the application frequently scans:
-
-```text
-all keys where country = DE
-```
-
-add a maintained index/set or use a database designed for that query.
-
-## Secondary lookup structures
-
-You can maintain extra sets:
-
-```text
-users_by_country:DE -> {42, 87, 101}
-```
-
-But now writes must update:
-
-- user value,
-- country index.
-
-This is application-managed denormalization.
-
-Define transaction/atomicity behavior.
-
-## Sharding
-
-Distributed key-value systems hash or range-partition keys.
-
-Key design affects:
-
-- load distribution,
-- multi-key operations,
-- locality.
-
-Redis Cluster, for example, uses hash slots.
-
-Related keys can be forced into one slot with hash tags where appropriate.
-
-See the Redis engine note for the concrete behavior.
-
-## Multi-key operations
-
-A simple key-value model becomes harder when one operation touches many keys.
-
-Example:
-
-```text
-cart:<id>
-inventory:<sku>
-coupon:<code>
-customer:<id>
-```
-
-Ask whether the database supports:
-
-- atomic multi-key transactions,
-- same-shard requirement,
-- optimistic checks.
-
-Do not assume single-key atomicity extends globally.
-
-## Serialization format
-
-Opaque values need a format:
-
-- JSON,
-- MessagePack,
-- Protobuf,
-- custom binary.
-
-Consider:
-
-- backward compatibility,
-- forward compatibility,
-- size,
-- debugging,
-- language interoperability.
-
-## Schema versioning
-
-Serialized value:
-
-```json
-{
-  "version": 2,
-  "user_id": 42,
-  "items": []
-}
-```
-
-The application can migrate older values when read.
-
-A cache can often simply invalidate old-version keys instead.
-
-## Versioned namespace
-
-Another pattern:
-
-```text
-profile:v3:user:42
-```
-
-Deploy new code to use `v3`.
-
-Old keys expire naturally.
-
-This is simple for derived caches.
-
-## Metrics
-
-Monitor:
-
-- hit ratio,
-- miss ratio,
-- evictions,
-- memory,
-- key count,
-- command latency,
-- hot keys,
-- expired keys,
-- replication lag,
-- rejected connections.
-
-A high hit ratio does not prove value if misses are extremely expensive.
-
-## Runnable Redis demo
-
-The engine chapter already includes:
-
-[`scripts/redis/demo.redis`](https://github.com/djeada/Databases-Notes/blob/main/scripts/redis/demo.redis)
-
-This NoSQL chapter adds a key-design exercise:
-
-[`scripts/redis/nosql_key_design.redis`](https://github.com/djeada/Databases-Notes/blob/main/scripts/redis/nosql_key_design.redis)
-
-It demonstrates:
-
-- namespace conventions,
-- TTL,
-- atomic counters,
-- sorted-set ranking,
-- idempotency keys.
-
-## Common mistakes
-
-### Key does not include all result dimensions
-
-Wrong cached response returned.
-
-### No TTL on disposable data
-
-Memory grows forever.
-
-### One global hot key
-
-Throughput serializes.
-
-### GET-modify-SET for counters
-
-Lost updates occur.
-
-### Treating cache as durable truth accidentally
-
-Eviction becomes data loss.
-
-### Scanning keyspace for normal queries
-
-Access model is wrong.
-
-### Distributed lock without lease/fencing design
-
-Stale owner can corrupt protected resource.
-
-## Modeling checklist
-
-1. What exact key does each request know?
-2. Is value size bounded?
-3. Is this cache or authoritative state?
-4. What TTL should apply?
-5. How is stale data invalidated?
-6. Can a key become hot?
-7. Are updates expressible atomically?
-8. Do operations span multiple keys?
-9. What happens after eviction?
-10. How are retries/idempotency handled?
-11. What serialization/versioning is needed?
-12. Which metrics prove the store is healthy?
-
-## Related notes
-
-- [NoSQL introduction](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/01_nosql_databases_intro.md)
-- [Document modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/05_document_modeling.md)
-- [Wide-column modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/07_wide_column_modeling.md)
-- [Consistency, transactions, and replication](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/09_consistency_transactions_and_replication.md)
-- [Redis engine note](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/10_redis.md)
-- [Database caching](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/03_database_caching.md)
+</details>

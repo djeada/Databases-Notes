@@ -1,632 +1,319 @@
 # Introduction to Object-Relational Mapping
 
-An object-relational mapper (ORM) is a library that maps application objects to relational tables and generates SQL for common database operations.
+Alice opens the page of her order number 101 in the bookshop. It should show her name and a line for each book. In the database this order is spread over four tables, and one query brings the parts together:
 
-Instead of manually writing every `INSERT`, `UPDATE`, and `SELECT`, application code works with mapped classes and query APIs. The ORM translates those operations into SQL and maps returned rows back into objects.
+<!-- run: postgres -->
+```python
+import os, psycopg
 
-ORMs reduce repetitive data-access code, but they do **not** remove the database. Constraints, transactions, indexes, isolation levels, query plans, and network round trips still determine correctness and performance.
-
-## The mapping
-
-| Application concept | Relational concept |
-| --- | --- |
-| Mapped class | Table |
-| Object instance | Row |
-| Attribute | Column |
-| Relationship | Foreign key + query |
-| Session / unit of work | Tracks objects and coordinates SQL |
-| Query API | Generates SQL |
-| Migration | Changes database schema over time |
-
-A simplified mapping looks like:
-
+db = psycopg.connect(os.environ["DATABASE_URL"], autocommit=True)
+for row in db.execute("""
+        SELECT order_id, name, quantity, title
+        FROM orders JOIN customers USING (customer_id)
+             JOIN order_items USING (order_id) JOIN products USING (product_id)
+        WHERE order_id = 101 ORDER BY line_number"""):
+    print(row)
+```
 ```text
-Python object                         SQL table
-
-User(id=1, name="Alice")             users
-        │                            ┌────┬────────┐
-        ├── id ─────────────────────►│ id │ name   │
-        └── name ───────────────────►├────┼────────┤
-                                     │  1 │ Alice  │
-                                     └────┴────────┘
+(101, 'Alice', 2, 'Database Basics')
+(101, 'Alice', 1, 'SQL Practice')
 ```
 
-## What an ORM actually does
+This is correct, but it is not an order. It is a table with two rows, in which Alice appears twice. The program would rather have one thing called `order`, with a customer who has a name, and with a list of items. So somebody writes a loop that takes the rows apart and puts such an object together. Later the customer changes the order, and somebody writes the way back: which of the four tables has changed, in which row, in which column?
 
-Consider:
+An **object-relational mapper**, ORM for short, is a library that does this translation in both directions. This note shows how it works by looking over its shoulder. We print every statement that it sends, and most of the surprises that people have with these libraries are then easy to explain. The examples use [SQLAlchemy](https://docs.sqlalchemy.org/en/21/orm/) 2.1.10 for Python.
+
+## Numbers here, references there
+
+The two worlds connect things in different ways. A row in `order_items` belongs to an order because it contains the same number, 101. An object belongs to another because one holds a reference to the other, and following a reference needs no search.
+
+![On the left the rows of order 101 in four tables, tied together by equal numbers. On the right the same order as objects: one order that points to its customer and to a list of two items, each of which points to its product](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/14_orm/01_introduction_to_orm_worlds.svg)
+
+The mapper has to know which class belongs to which table, and which reference to which number. We tell it once. This is the file [`shop.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/14_orm/shop.py), which the other notes of this chapter import:
 
 ```python
-user = User(name="Alice")
-session.add(user)
-session.commit()
-```
+from datetime import date
 
-Conceptually, the ORM performs work similar to:
-
-```sql
-INSERT INTO users (name)
-VALUES (?);
-```
-
-With an empty `users` table and the parameter `name = 'Alice'`, the resulting row is:
-
-| id | name |
-|---:|---|
-| 1 | Alice |
-
-Later:
-
-```python
-user = session.get(User, 1)
-```
-
-may become:
-
-```sql
-SELECT id, name
-FROM users
-WHERE id = ?;
-```
-
-Input (`users`):
-
-| id | name |
-|---:|---|
-| 1 | Alice |
-
-Result:
-
-| id | name |
-|---:|---|
-| 1 | Alice |
-
-The exact SQL depends on the ORM, database, mappings, and query.
-
-## Typical request lifecycle
-
-A common web-request flow is:
-
-```text
-HTTP request
-    │
-    ▼
-application service
-    │
-    ▼
-ORM session / unit of work
-    │
-    ├── SELECT / INSERT / UPDATE / DELETE
-    ▼
-database transaction
-    │
-    ├── COMMIT on success
-    └── ROLLBACK on failure
-```
-
-A session is not necessarily one permanent database connection. Connection pools, transaction boundaries, and session behavior depend on the library.
-
-## Runnable SQLAlchemy example
-
-The repository includes a complete example:
-[`scripts/orm/sqlalchemy_demo.py`](https://github.com/djeada/Databases-Notes/blob/main/scripts/orm/sqlalchemy_demo.py).
-
-It uses SQLAlchemy 2.x with SQLite so no database server is required.
-
-### Create an environment
-
-From the repository root:
-
-```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows PowerShell: .venv\Scripts\Activate.ps1
-python -m pip install sqlalchemy
-```
-
-### Run the demo
-
-```bash
-python scripts/orm/sqlalchemy_demo.py
-```
-
-The demo:
-
-1. creates `users` and `posts` tables,
-2. inserts users and related posts in one transaction,
-3. runs a relationship query,
-4. uses eager loading to avoid an N+1 query,
-5. updates a row,
-6. prints the generated SQL.
-
-Because the engine is created with SQL logging enabled, you can see statements such as:
-
-```sql
-INSERT INTO users (name) VALUES (?)
-SELECT users.id, users.name FROM users ORDER BY users.id
-UPDATE users SET name=? WHERE users.id = ?
-```
-
-The query runs after the demo inserts Alice and Bob, then updates Alice to Alicia:
-
-| id | name before update | name after update |
-|---:|---|---|
-| 1 | Alice | Alicia |
-| 2 | Bob | Bob |
-
-The `SELECT` result is:
-
-| id | name |
-|---:|---|
-| 1 | Alicia |
-| 2 | Bob |
-
-This is useful because ORM code should never be treated as mysterious. Inspecting the generated SQL is part of using an ORM well.
-
-## SQLAlchemy 2.x minimal example
-
-```python
-from sqlalchemy import String, create_engine, select
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from sqlalchemy import CheckConstraint, ForeignKey, String
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 class Base(DeclarativeBase):
     pass
 
 
-class User(Base):
-    __tablename__ = "users"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
+class Customer(Base):
+    __tablename__ = "customers"
+    customer_id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(100))
+    email: Mapped[str] = mapped_column(String(100), unique=True)
+    orders: Mapped[list["Order"]] = relationship(back_populates="customer")
 
 
-engine = create_engine("sqlite:///:memory:")
-Base.metadata.create_all(engine)
+class Product(Base):
+    __tablename__ = "products"
+    product_id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(String(200))
+    price_cents: Mapped[int] = mapped_column(CheckConstraint("price_cents >= 0"))
+    stock: Mapped[int] = mapped_column(CheckConstraint("stock >= 0"))
 
-with Session(engine) as session:
-    with session.begin():
-        session.add(User(name="Alice"))
 
-    users = session.scalars(
-        select(User).order_by(User.id)
-    ).all()
+class Order(Base):
+    __tablename__ = "orders"
+    order_id: Mapped[int] = mapped_column(primary_key=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.customer_id"))
+    order_date: Mapped[date]
+    status: Mapped[str] = mapped_column(String(20), server_default="open")
+    customer: Mapped[Customer] = relationship(back_populates="orders")
+    items: Mapped[list["OrderItem"]] = relationship(back_populates="order", order_by="OrderItem.line_number")
 
-    for user in users:
-        print(user.id, user.name)
+
+class OrderItem(Base):
+    __tablename__ = "order_items"
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.order_id"), primary_key=True)
+    line_number: Mapped[int] = mapped_column(primary_key=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.product_id"))
+    quantity: Mapped[int]
+    unit_price_cents: Mapped[int]
+    order: Mapped[Order] = relationship(back_populates="items")
+    product: Mapped[Product] = relationship()
 ```
 
-Expected output:
+A class stands for a table, an attribute with `mapped_column` for a column, and an object will stand for a row. The four attributes made with `relationship` have no column behind them. `order.customer` is a promise: if somebody asks, fetch the customer whose number is in `customer_id`. `back_populates` names the same connection seen from the other side.
 
-```text
-1 Alice
-```
+## What each line sends
 
-Input (`users`):
-
-| id | name |
-|---:|---|
-| 1 | Alice |
-
-Result:
-
-| id | name |
-|---:|---|
-| 1 | Alice |
-
-## Session and unit of work
-
-Many ORMs use a **unit of work** pattern.
-
-The session tracks objects that were:
-
-- loaded,
-- added,
-- modified,
-- deleted.
-
-It decides which SQL statements need to run before the transaction finishes.
-
-```text
-application objects
-      │
-      ▼
-┌─────────────────┐
-│ ORM session     │
-│ new: User(...)  │
-│ dirty: Order    │
-│ deleted: Item   │
-└────────┬────────┘
-         │ flush
-         ▼
-INSERT / UPDATE / DELETE
-         │
-         ▼
-database transaction
-```
-
-A session should usually have a clear lifetime. In web applications it is often scoped to one request or one application-level unit of work.
-
-Long-lived sessions can accumulate stale objects and make transaction boundaries unclear.
-
-## Flush versus commit
-
-These terms are frequently confused.
-
-### Flush
-
-A **flush** sends pending SQL to the database while keeping the transaction open.
+Now the page again. The engine from [`watch.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/14_orm/watch.py) prints each statement on its way to the database, indented by four spaces. (`create_engine(url, echo=True)` does the same in a less readable form. The small program breaks the lines and writes the values into the text, although they really travel [separately](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/06_sql_injection.md).)
 
 ```python
-session.add(User(name="Alice"))
-session.flush()
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from watch import engine
+
+session = Session(engine)
+order = session.get(Order, 101)
+print(order.order_date, order.customer.name)
+for item in order.items:
+    print(item.quantity, item.product.title)
+```
+```text
+    BEGIN
+    SELECT orders.order_id, orders.customer_id, orders.order_date, orders.status
+    FROM orders
+    WHERE orders.order_id = 101
+    SELECT customers.customer_id, customers.name, customers.email
+    FROM customers
+    WHERE customers.customer_id = 1
+2025-01-10 Alice
+    SELECT order_items.order_id, order_items.line_number, order_items.product_id,
+      order_items.quantity, order_items.unit_price_cents
+    FROM order_items
+    WHERE 101 = order_items.order_id ORDER BY order_items.line_number
+    SELECT products.product_id, products.title, products.price_cents, products.stock
+    FROM products
+    WHERE products.product_id = 10
+2 Database Basics
+    SELECT products.product_id, products.title, products.price_cents, products.stock
+    FROM products
+    WHERE products.product_id = 20
+1 SQL Practice
 ```
 
-At this point the `INSERT` may already have executed, but the transaction can still roll back.
+The program is what we wanted. It speaks about orders, customers and items, and the loop that takes rows apart is gone. In exchange, simple dots have become queries. `order.customer` was not there when the order was loaded, so the mapper fetched it when the program first touched it. This is called **lazy loading**. The page needed five statements where one was enough. For one order nobody will notice, for a list of a hundred orders it is a disaster with a name of its own. How to see it and what to do is the subject of the note on [relationship loading](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/04_relationship_loading_and_query_performance.md).
 
-### Commit
+The first word of the output is `BEGIN`. The **session** has opened a transaction by itself as soon as it needed the database, and this transaction stays open until the program ends it.
 
-A **commit** makes the transaction durable according to the database's transaction guarantees.
+## One row, one object
+
+The session is the heart of the mapper, and it is more than a connection. It keeps a list of everything that it has loaded:
 
 ```python
+again = session.get(Order, 101)
+print(again is order)
+print(order.items[0].order is order)
+for table, key in sorted((k[0].__tablename__, k[1]) for k in session.identity_map.keys()):
+    print(table, key)
+```
+```text
+True
+True
+customers (1,)
+order_items (101, 1)
+order_items (101, 2)
+orders (101,)
+products (10,)
+products (20,)
+```
+
+No statement was sent. The session found the order in its list, which is called the **identity map**, and returned the object that was already there. Within one session a row is represented by exactly one object. That is important. If there were two objects for order 101, one part of the program could mark the first as completed while another part still saw the second as open, and at the end nobody could say which of them should be written.
+
+Because the session knows its objects, it also knows what the program has done with them:
+
+```python
+order.customer.name = "Alice Liddell"
+order.status = "completed"
+print("touched:", sorted(type(thing).__name__ for thing in session.dirty))
 session.commit()
 ```
-
-A useful mental model is:
-
 ```text
-modify objects
-     │
-     ▼
-flush ──► SQL reaches database
-     │
-     ▼
-commit ─► transaction finishes successfully
+touched: ['Customer', 'Order']
+    UPDATE customers SET name='Alice Liddell' WHERE customers.customer_id = 1
+    COMMIT
 ```
 
-## Transactions
+Nothing happened at the assignments, and only `commit` wrote. The `UPDATE` names the one column that has changed. The status had been `completed` before, so the session has compared the old value with the new one and sent nothing for the order at all, although it had noted it as touched. A new object is handed over with `session.add`, and one that shall go with `session.delete`. In which order and at which moment the session writes, and what a second program sees of it, is told in the note on the [unit of work](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/05_transactions_concurrency_and_unit_of_work.md).
 
-Related writes should generally occur in one transaction.
+## An object is a copy
 
-Example: create an order and decrement inventory.
+A row lives in the database, where others can change it. The object is a copy that was made at some moment. Here the shop loads a book, and then another program sells seven of the eight copies:
 
 ```python
-with Session(engine) as session:
-    with session.begin():
-        session.add(order)
-        inventory.quantity -= order.quantity
+book = session.get(Product, 20)
+db.execute("UPDATE products SET stock = 1 WHERE product_id = 20")   # somebody else
+last_copies = session.scalars(select(Product).where(Product.stock == 1)).all()
+print([(book.title, book.stock) for book in last_copies])
 ```
-
-If an exception escapes the block, the transaction rolls back.
-
-Without one transaction:
-
 ```text
-1. insert order       ✓
-2. application crash  ✗
-3. update inventory   never happens
+    BEGIN
+    SELECT products.product_id, products.title, products.price_cents, products.stock
+    FROM products
+    WHERE products.product_id = 20
+    SELECT products.product_id, products.title, products.price_cents, products.stock
+    FROM products
+    WHERE products.stock = 1
+[('SQL Practice', 8)]
 ```
 
-The database is left inconsistent.
+Read the last line twice. We have asked for books with one copy left, and we get a book that claims to have eight. The database did its work well. It found the row and sent it, with a stock of 1. But the session saw that number 20 was already on its list, kept the object that it had, and threw the fresh values away. It does so on purpose. The program may have changed the object in the meantime, and a query should not erase such changes behind its back.
 
-With one transaction:
+![The stock of book 20 in the database and in the object over time. The database falls from 8 to 1 when another program sells. The object stays at 8, also after a query that finds the row, until the refresh brings it to 1](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/14_orm/01_introduction_to_orm_stale.svg)
 
-```text
-BEGIN
-  insert order
-  update inventory
-COMMIT
-```
-
-Either both changes commit or neither does.
-
-## Relationships
-
-Relational data is connected with foreign keys.
-
-Example:
-
-```text
-users                       posts
-┌────┬────────┐             ┌────┬─────────┬────────────┐
-│ id │ name   │             │ id │ user_id │ title      │
-├────┼────────┤             ├────┼─────────┼────────────┤
-│  1 │ Alice  │◄────────────│ 10 │    1    │ ORM notes  │
-└────┴────────┘             └────┴─────────┴────────────┘
-```
-
-The ORM may expose:
+An object that no longer agrees with its row is called **stale**. There are three ways to a fresh one:
 
 ```python
-user.posts
-post.author
+session.refresh(book)
+print("after the refresh:", book.stock)
+session.commit()
+print("after the commit: ", book.stock)
+session.close()
+```
+```text
+    SELECT products.product_id, products.title, products.price_cents, products.stock
+    FROM products
+    WHERE products.product_id = 20
+after the refresh: 1
+    COMMIT
+    BEGIN
+    SELECT products.product_id, products.title, products.price_cents, products.stock
+    FROM products
+    WHERE products.product_id = 20
+after the commit:  1
+    ROLLBACK
 ```
 
-but those properties can trigger additional SQL.
+`refresh` fetches this object again. A commit marks *all* objects of the session as expired, and each is fetched again when it is next used; that is why the innocent `book.stock` in the fourth line sent a query. The third way is `select(...).execution_options(populate_existing=True)`, which lets a query overwrite what the session has.
 
-That is convenient, but it can become expensive.
+The best cure is a short life. Open a session for one task, such as one request of the web server, and close it afterwards. A session that lives as long as the program collects objects of every age, and it keeps every object that has unsaved changes alive in memory. And even a fresh copy is only a copy. If the program calculates a new stock from it and writes that back, the sale of another customer may be lost.
 
-## The N+1 query problem
+## When the session is closed
 
-Suppose one query loads 100 orders:
+Many web servers fetch the data in one function and build the page in another, after the session has been closed:
 
-```sql
-SELECT * FROM orders;
-```
-
-Example input (`orders`):
-
-| id | customer_id | total |
-|---:|---:|---:|
-| 101 | 1 | 49.90 |
-
-Result:
-
-| id | customer_id | total |
-|---:|---:|---:|
-| 101 | 1 | 49.90 |
-
-Then application code accesses each order's customer:
-
+<!-- run: postgres varies: hex -->
 ```python
-for order in orders:
-    print(order.customer.name)
+def find_order(order_id):
+    with Session(engine) as session:
+        return session.get(Order, order_id)
+
+order = find_order(103)
+print(order.status)
+print(order.customer.name)
 ```
-
-If the relationship is lazy-loaded, the ORM may run:
-
 ```text
-1 query for orders
-100 queries for customers
--------------------------
-101 total queries
+    BEGIN
+    SELECT orders.order_id, orders.customer_id, orders.order_date, orders.status
+    FROM orders
+    WHERE orders.order_id = 103
+    ROLLBACK
+completed
+sqlalchemy.orm.exc.DetachedInstanceError: Parent instance <Order at 0x7e70deed5c40> is not bound to a Session; lazy load operation of attribute 'customer' cannot proceed (Background on this error at: https://sqlalche.me/e/21/bhk3)
 ```
 
-This is the **N+1 problem**.
+The object has survived, and what was loaded can still be read. It is now **detached**. But its customer had not been loaded, and there is no session any more that could do it. Other mappers know this error too; in Hibernate for Java it is called [`LazyInitializationException`](https://docs.hibernate.org/orm/7.0/userguide/html_single/#best-practices-fetching-associations). It is tempting to keep the session open for longer, until the page is finished, and many frameworks offer that. Then the page sends queries of which nobody knows. Decide in `find_order` what the page needs, and load it there. This is the same decision that avoids the many small queries, so we return to it in the note on loading.
 
-Visualized:
+A close relative of this error appears after a commit, since the commit has expired everything. If objects shall be used after it, open the session with `Session(engine, expire_on_commit=False)`.
 
-```text
-load orders ─────────────► 1 query
-   │
-   ├─ order 1 customer ─► 1 query
-   ├─ order 2 customer ─► 1 query
-   ├─ order 3 customer ─► 1 query
-   └─ ...
-```
+## The rules stay in the database
 
-The solution is not "always join everything". Instead choose a loading strategy that matches the query.
+The classes look like a definition of what a book is. `stock: Mapped[int]` seems to promise an integer. Let us see who enforces it:
 
-For SQLAlchemy, `selectinload()` often loads related collections with a second query:
-
-```text
-1 query for users
-1 query for all matching posts
-------------------------------
-2 total queries
-```
-
-Joined eager loading is another option, but a large join can duplicate parent rows and transfer too much data.
-
-Measure the actual SQL.
-
-## Object identity and stale data
-
-Many ORMs keep one in-memory object per database identity within a session.
-
-If the same row is requested repeatedly, the session may return the same Python object.
-
-This is useful, but it means an object can become stale if another transaction changes the row.
-
-The database remains the source of truth. Refreshing objects, ending the transaction, or starting a new unit of work may be necessary depending on isolation and application requirements.
-
-## Database constraints still matter
-
-Application validation is useful for user feedback, but correctness rules should also live in the database when possible.
-
-For example, this application check is not sufficient:
-
+<!-- run: postgres -->
 ```python
-if not email_exists(email):
-    create_user(email)
+from sqlalchemy.exc import DBAPIError
+
+for nonsense in (-3, "plenty"):
+    with Session(engine) as session:
+        session.get(Product, 10).stock = nonsense
+        try:
+            session.commit()
+        except DBAPIError as error:
+            print(str(error.orig).splitlines()[0])
 ```
-
-Two requests can race:
-
 ```text
-Request A: email absent
-Request B: email absent
-Request A: insert
-Request B: insert
+    BEGIN
+    SELECT products.product_id, products.title, products.price_cents, products.stock
+    FROM products
+    WHERE products.product_id = 10
+    UPDATE products SET stock= -3 WHERE products.product_id = 10
+    ROLLBACK
+new row for relation "products" violates check constraint "products_stock_check"
+    BEGIN
+    SELECT products.product_id, products.title, products.price_cents, products.stock
+    FROM products
+    WHERE products.product_id = 10
+    UPDATE products SET stock='plenty' WHERE products.product_id = 10
+    ROLLBACK
+invalid input syntax for type integer: "plenty"
 ```
 
-A database `UNIQUE` constraint closes the race.
+Python accepted both values without a word, and also the `CheckConstraint` in the class did not object. It is only used when SQLAlchemy creates a table. Both errors come from PostgreSQL. So [constraints](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/05_data_integrity.md) are as necessary as ever. A check in the program, "is there already a customer with this address?", gives a friendly message, but two customers who register at the same moment both pass it, and only `UNIQUE` stops the second.
 
-Use database constraints for:
-- primary keys,
-- foreign keys,
-- uniqueness,
-- required fields,
-- check constraints where appropriate.
+The same holds for the tables themselves. `Base.metadata.create_all(engine)` creates those that are missing, which is pleasant for a test. It never changes one that exists. For that there are [migrations](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/03_schema_migrations.md).
 
-The ORM should map those rules, not replace them.
+## Is it worth it?
 
-## Schema creation versus migrations
+The mapper is good at one kind of work: load a few things by their keys, follow the connections between them, change them and write them back. That is most of what the pages of a shop do, and there it saves a great deal of dull and error-prone code.
 
-This is convenient for demos:
+It is bad at questions about many rows. The turnover of a year is one number. Loading a million orders as objects in order to add them up means a million copies in the memory of the program, while the database could have sent one row. Changing the price of all books, lists of bestsellers, imports: in all these the program does not want objects at all. SQLAlchemy lets you write such statements with the same classes but without objects, or as plain SQL, through the same session. The note on [ORM tools](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/02_popular_orm_tools.md) shows where the border lies and how other libraries draw it.
 
-```python
-Base.metadata.create_all(engine)
-```
+And nobody can use a mapper well without knowing SQL. It does not remove the database. It removes the typing. Transactions, locks, indexes and the number of journeys to the server are as they were, only less visible. So keep a way to print the statements within reach, as in this note, and look at them whenever you write something new.
 
-It creates missing tables, but it is not a complete production schema-migration strategy.
+## Questions
 
-Production systems need versioned migrations for changes such as:
+<details>
+<summary>1. A program calls <code>session.get(Customer, 1)</code> twice and then runs <code>select(Customer).where(Customer.customer_id == 1)</code> once. How many statements reach the database, and how many objects are there?</summary>
 
-- renaming columns,
-- adding non-null columns,
-- backfilling data,
-- changing indexes,
-- splitting tables,
-- removing old fields.
+Two statements and one object. The second `get` finds the customer in the identity map and sends nothing. A `select` always goes to the database, even if its condition happens to name the key. The row comes back, the session recognizes its key and returns the object that it already has.
 
-Common migration tools include:
+</details>
 
-| Ecosystem | Migration tool |
-| --- | --- |
-| SQLAlchemy | Alembic |
-| Django | built-in Django migrations |
-| Entity Framework Core | EF Core migrations |
-| Rails | Active Record migrations |
-| Prisma | Prisma Migrate |
-| Java/JPA projects | often Flyway or Liquibase |
+<details>
+<summary>2. Two web requests, each with its own session, load the same book at the same time. How many objects are there, and what follows from this?</summary>
 
-Generated migrations should be reviewed before deployment.
+Two, one in each session, possibly even in two different processes. The identity map gives one object per row *within a session* and says nothing about others. If both requests change their object and commit, the database sees two updates of one row, exactly as if they had been written by hand, and everything that is said about lost updates applies.
 
-## Connection pooling
+</details>
 
-Opening a new database connection for every query is expensive. Applications typically use a connection pool.
+<details>
+<summary>3. Why does the <code>UPDATE</code> name only the changed column? What would be different if the mapper always wrote the whole row?</summary>
 
-```text
-Application workers
-   │   │   │
-   ▼   ▼   ▼
-┌─────────────────┐
-│ connection pool │
-│ conn 1          │
-│ conn 2          │
-│ conn 3          │
-└───────┬─────────┘
-        ▼
-     database
-```
+It would also write back all the values that it had read, however old they are. Suppose that one program changes the title of a book, while another sells a copy. If the first writes the whole row, it restores the old stock without having touched it. Some mappers do write all columns by default, and the note on ORM tools shows this accident.
 
-The ORM or underlying database library often manages the pool.
+</details>
 
-Important settings include:
-- maximum pool size,
-- connection timeout,
-- idle connection lifetime,
-- stale connection detection.
+<details>
+<summary>4. After <code>session.commit()</code> a function returns the text <code>f"{order.order_id}: {order.status}"</code>. A colleague wonders why the database log shows a <code>SELECT</code> after each <code>COMMIT</code>. Explain it and propose a change.</summary>
 
-More connections are not always better. The database has finite CPU, memory, locks, and worker capacity.
+The commit has expired the object, since from that moment on others may change the row. The first access to an attribute therefore loads it again, and as a side effect this opens a new transaction, which stays open until the session is closed. Build the text before the commit, or open the session with `expire_on_commit=False` if the values of a moment ago are good enough.
 
-## Concurrency and lost updates
-
-An ORM does not automatically solve concurrent writes.
-
-Two transactions can both load the same balance:
-
-```text
-T1 reads 100
-T2 reads 100
-T1 writes 90
-T2 writes 80
-```
-
-The final value may overwrite one update.
-
-Solutions depend on the business rule:
-- stronger transaction isolation,
-- row locks,
-- atomic SQL updates,
-- optimistic version columns,
-- serialization at the application level.
-
-For example, an atomic update:
-
-```sql
-UPDATE accounts
-SET balance = balance - 10
-WHERE id = 1;
-```
-
-can be safer than reading a value into application memory and writing a computed replacement.
-
-## Raw SQL is not a failure
-
-ORMs are useful abstractions, but not every query should be expressed through an ORM.
-
-Raw SQL may be clearer for:
-- complex analytical queries,
-- recursive CTEs,
-- engine-specific features,
-- carefully optimized reports,
-- bulk data manipulation.
-
-Use parameter binding:
-
-```python
-session.execute(
-    text("SELECT * FROM users WHERE email = :email"),
-    {"email": email},
-)
-```
-
-With `email = 'alice@example.com'`, the input and result are:
-
-| id | name | email |
-|---:|---|---|
-| 1 | Alice | alice@example.com |
-| 2 | Bob | bob@example.com |
-
-| id | name | email |
-|---:|---|---|
-| 1 | Alice | alice@example.com |
-
-Do not concatenate untrusted values into SQL strings.
-
-## Performance principles
-
-The expensive part of ORM code is often not object creation. It is the generated database workload.
-
-Measure:
-- number of SQL statements,
-- rows transferred,
-- query latency,
-- lock time,
-- transaction duration,
-- connection-pool waits.
-
-A slow-looking loop in Python may actually be an N+1 query problem. A compact ORM expression may generate a huge join.
-
-Always inspect both the application code and the SQL.
-
-## When an ORM is a good fit
-
-ORMs are particularly useful when:
-- the application is CRUD-heavy,
-- domain objects map reasonably well to relational tables,
-- the team wants migrations and relationship handling,
-- portability and consistent data-access patterns matter.
-
-An ORM may be less attractive when:
-- most work is analytical SQL,
-- queries are highly database-specific,
-- the application is mostly bulk data processing,
-- the schema is intentionally hidden behind stored procedures or a strict database API.
-
-Many systems mix ORM queries with SQL for specialized cases.
-
-## Practical checklist
-
-Before merging ORM code, ask:
-
-1. What SQL will this generate?
-2. How many database round trips occur?
-3. Is the transaction boundary explicit?
-4. Are important rules enforced by database constraints?
-5. Could relationship loading cause N+1 queries?
-6. Is pagination deterministic?
-7. Is a migration required?
-8. Could two concurrent requests overwrite each other?
-9. Is raw SQL parameterized?
-10. Can the query be inspected in the database execution plan?
-
-## Related notes
-
-- [ORM tools and their trade-offs](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/02_popular_orm_tools.md)
-- [Schema migrations](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/03_schema_migrations.md)
-- [Relationship loading and query performance](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/04_relationship_loading_and_query_performance.md)
-- [Transactions, concurrency, and unit of work](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/05_transactions_concurrency_and_unit_of_work.md)
-- [Accessing a database in code](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/05_accessing_database_in_code.md)
-- [Transactions and ACID](https://github.com/djeada/Databases-Notes/tree/main/notes/04_acid_properties_and_transactions)
-- [SQL injection](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/06_sql_injection.md)
+</details>

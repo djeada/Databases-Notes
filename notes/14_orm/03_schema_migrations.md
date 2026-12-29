@@ -1,544 +1,328 @@
 # Schema Migrations
 
-An ORM maps application code to a database schema, but the schema changes over time. **Schema migrations** are versioned changes that move the database from one known structure to another.
+On Friday afternoon a new version of the bookshop goes live. It can store a telephone number for each customer. On the developer's computer it has worked for two weeks. On the server every page that shows a customer now ends with an error. This is what happened there:
 
-Typical changes include:
-
-- adding or removing a column,
-- creating an index,
-- introducing a new table,
-- renaming a field,
-- splitting one table into two,
-- backfilling derived data,
-- tightening a constraint.
-
-A production migration is not only "make the model class compile." It must preserve live data and remain compatible with application deployments.
-
-## Migration mental model
-
-Suppose version 1 has:
-
-```text
-users
-┌────┬───────────────┐
-│ id │ name          │
-└────┴───────────────┘
-```
-
-Version 2 needs an email field:
-
-```text
-users
-┌────┬───────────────┬─────────────────────┐
-│ id │ name          │ email               │
-└────┴───────────────┴─────────────────────┘
-```
-
-The migration history might be:
-
-```text
-001_create_users
-        │
-        ▼
-002_add_email
-        │
-        ▼
-003_unique_email
-```
-
-Each database instance records which revisions have already been applied.
-
-## Why migrations are necessary
-
-This is useful in a demo:
-
+<!-- run: postgres -->
 ```python
-Base.metadata.create_all(engine)
+from shop import Base, Customer
+from sqlalchemy import String
+from sqlalchemy.orm import Session, mapped_column
+from watch import engine, quiet
+
+Customer.phone = mapped_column(String(20))        # the new attribute of the class
+with quiet(), Session(engine) as session:
+    Base.metadata.create_all(engine)
+    try:
+        session.get(Customer, 1)
+    except Exception as error:
+        print(str(error.orig).splitlines()[0])
 ```
-
-It creates missing objects, but it does not describe a safe history of how an existing production database should change.
-
-For example, `create_all()` does not tell you how to:
-
-- rename a populated column,
-- backfill data before making it non-null,
-- migrate one representation into another,
-- build an index safely on a large table,
-- coordinate two application versions during deployment.
-
-Migrations make those changes explicit and reviewable.
-
-## Common tools
-
-| Ecosystem | Typical migration tool |
-| --- | --- |
-| SQLAlchemy | Alembic |
-| Django | built-in migrations |
-| Entity Framework Core | EF Core migrations |
-| Rails | Active Record migrations |
-| Prisma | Prisma Migrate |
-| Java projects | Flyway or Liquibase are common |
-
-The exact tooling differs, but the operational problems are similar.
-
-## Alembic setup example
-
-For a SQLAlchemy project:
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install sqlalchemy alembic
-```
-
-Initialize migration files:
-
-```bash
-alembic init migrations
-```
-
-Typical layout:
-
 ```text
-project/
-├── alembic.ini
-├── app/
-│   └── models.py
-└── migrations/
-    ├── env.py
-    └── versions/
+column customers.phone does not exist
 ```
 
-Configure the database URL in `alembic.ini` or application configuration, then expose your SQLAlchemy metadata in `migrations/env.py`.
+The class has a new attribute, the table has no such column. `create_all` did not help, because it only creates tables that are missing, and `customers` is not missing. It never touches a table that exists. On the developer's computer nobody noticed, since the test database there is made anew every morning.
 
-Conceptually:
+The program is easy to replace. The database is not, because it contains the customers. It has to be led from its old form to the new one, step by step, and every other copy of it has to take the same steps: the test server, the laptops of the colleagues, the backup that somebody restores next month. This note shows the tool for it. The next question, how to change a large table while people are buying, belongs to the note on [migrating a live database](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/04_database_migration.md).
 
-```python
-from app.models import Base
+## Numbered steps, and a table that remembers
 
-target_metadata = Base.metadata
+A **schema migration** is a small program that changes the tables, with a number and with the number of its predecessor. All of them together form a chain. They are kept with the source code. And each database has a table with one row, which says how far on this chain it has come. To bring any database up to date, run the steps that come after its number.
+
+![A chain of four migrations. The laptop stands at the last one, the test server one step before, the shop at the second. Each has its position in its own table alembic_version, and each still needs the steps to its right](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/14_orm/03_schema_migrations_chain.svg)
+
+For SQLAlchemy the tool is [Alembic](https://alembic.sqlalchemy.org/en/latest/tutorial.html), here in version 1.20.1. It makes a folder for the steps and a configuration file, in which we fill in two things: where the database is, and which classes describe it. (`postgresql://` without an address leaves it to PostgreSQL's environment variables, so no password gets into the file.)
+
+<!-- run: postgres varies: time -->
+```console
+$ alembic -q init migrations > /dev/null; ls migrations
+README
+env.py
+script.py.mako
+versions
+$ sed -i 's|^sqlalchemy.url = .*|sqlalchemy.url = postgresql://|; s|^level = INFO|level = WARNING|' alembic.ini
+$ sed -i 's|^target_metadata = None|from models import Base; target_metadata = Base.metadata|' migrations/env.py
+$ echo "from shop import Base, Customer" > models.py
 ```
 
-## Autogenerate
+`models.py` stands for the classes of the program and begins with those of the [introduction](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/01_introduction_to_orm.md).
 
-After changing a mapped model:
+Our shop already exists, so its tables have to become the first step afterwards. Alembic can write this step itself. It compares the classes with a database and notes the difference, and if the database is empty, the difference is everything. The shop then only has to be told that it is already there:
 
-```python
-class User(Base):
-    __tablename__ = "users"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(100))
-    email: Mapped[str | None] = mapped_column(String(255))
+```console
+$ createdb empty
+$ PGDATABASE=empty alembic -q revision --autogenerate --rev-id 0001 -m "the shop as it is"
+$ grep -c create_table migrations/versions/0001_the_shop_as_it_is.py
+4
+$ alembic stamp 0001
+$ alembic current
+0001 (head)
 ```
 
-Generate a candidate migration:
+`stamp` writes the number into the table `alembic_version` and does nothing else. From now on a new colleague gets a complete database with one command.
 
-```bash
-alembic revision --autogenerate -m "add user email"
-```
+## The first change
 
-Then inspect the generated file.
+Now the telephone number. We change the class and let Alembic write the step:
 
-A typical migration contains:
-
-```python
+```console
+$ cat >> models.py <<'END'
+> from sqlalchemy import String
+> from sqlalchemy.orm import mapped_column
+> 
+> Customer.phone = mapped_column(String(20))
+> END
+$ alembic -q revision --autogenerate --rev-id 0002 -m "telephone numbers"
+$ sed -n '/^down_revision/p; /^def/,$p' migrations/versions/0002_telephone_numbers.py
+down_revision: Union[str, Sequence[str], None] = '0001'
 def upgrade() -> None:
-    op.add_column(
-        "users",
-        sa.Column("email", sa.String(length=255), nullable=True),
-    )
+    """Upgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    op.add_column('customers', sa.Column('phone', sa.String(length=20), nullable=True))
+    # ### end Alembic commands ###
 
 
 def downgrade() -> None:
-    op.drop_column("users", "email")
+    """Downgrade schema."""
+    # ### commands auto generated by Alembic - please adjust! ###
+    op.drop_column('customers', 'phone')
+    # ### end Alembic commands ###
 ```
 
-Alembic's documentation describes autogeneration as producing **candidate** migrations by comparing database state with application metadata. Those candidates should be reviewed and adjusted by hand.
+`upgrade` goes forward and `downgrade` goes back. The comment asks us to adjust, and we shall see in a moment that this is not politeness. Before the step runs in the shop, let us see what it sends. With `--sql` Alembic prints the statements instead of executing them. Some companies require this, because their database administrators run the SQL themselves:
 
-## Applying migrations
+```console
+$ alembic upgrade 0001:0002 --sql
+BEGIN;
 
-Apply everything up to the newest revision:
+-- Running upgrade 0001 -> 0002
 
-```bash
-alembic upgrade head
+ALTER TABLE customers ADD COLUMN phone VARCHAR(20);
+
+UPDATE alembic_version SET version_num='0002' WHERE alembic_version.version_num = '0001';
+
+COMMIT;
+$ alembic upgrade head
+$ alembic current
+0002 (head)
+$ psql -c "UPDATE customers SET phone = '555-01' || customer_id" -c "SELECT * FROM customers"
+UPDATE 3
+ customer_id | name  |       email       |  phone
+-------------+-------+-------------------+---------
+           1 | Alice | alice@example.com | 555-011
+           2 | Bob   | bob@example.com   | 555-012
+           3 | Carol | carol@example.com | 555-013
+(3 rows)
 ```
 
-Show current revision:
+The change and the new number are in one transaction. `head` means the end of the chain, and a second `upgrade head` would find nothing to do.
 
-```bash
-alembic current
+## What the tool cannot know
+
+Half a year later somebody finds that customers no longer have telephones in the hall, and that the attribute should be called `mobile`. One word is changed in the class, and Alembic writes the step:
+
+```console
+$ sed -i 's/Customer.phone/Customer.mobile/' models.py
+$ alembic -q revision --autogenerate --rev-id 0003 -m "rename phone to mobile"
+$ grep "    op" migrations/versions/0003_rename_phone_to_mobile.py
+    op.add_column('customers', sa.Column('mobile', sa.String(length=20), nullable=True))
+    op.drop_column('customers', 'phone')
+    op.add_column('customers', sa.Column('phone', sa.VARCHAR(length=20), autoincrement=False, nullable=True))
+    op.drop_column('customers', 'mobile')
+$ alembic upgrade head
+$ psql -c "SELECT * FROM customers"
+ customer_id | name  |       email       | mobile
+-------------+-------+-------------------+--------
+           1 | Alice | alice@example.com |
+           2 | Bob   | bob@example.com   |
+           3 | Carol | carol@example.com |
+(3 rows)
 ```
 
-Show history:
+All numbers are gone. Alembic compares two states. It sees that `mobile` has appeared and `phone` has disappeared, and it cannot see that these are the same thing. That a column was *renamed* is not a fact about the tables. It was in the head of the person who changed the class. Fortunately there is a way back:
 
-```bash
-alembic history
+```console
+$ alembic downgrade -1
+$ psql -c "SELECT * FROM customers"
+ customer_id | name  |       email       | phone
+-------------+-------+-------------------+-------
+           1 | Alice | alice@example.com |
+           2 | Bob   | bob@example.com   |
+           3 | Carol | carol@example.com |
+(3 rows)
 ```
 
-Move one revision backward:
+The column has come back, but not the numbers. `downgrade` runs the opposite statements, and the opposite of `DROP COLUMN` is an empty column. It turns back the form and not the time. What a step has thrown away can only be fetched from a [backup](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/01_backup_and_recovery_strategies.md). So `downgrade` is useful on the developer's computer. In production, if a step has gone wrong, write a new step that repairs it.
 
-```bash
-alembic downgrade -1
+This is the step as it should have been:
+
+```console
+$ sed -i '/^def/,$d' migrations/versions/0003_rename_phone_to_mobile.py
+$ cat >> migrations/versions/0003_rename_phone_to_mobile.py <<'END'
+> def upgrade():
+>     op.execute("ALTER TABLE customers RENAME COLUMN phone TO mobile")
+>
+> def downgrade():
+>     op.execute("ALTER TABLE customers RENAME COLUMN mobile TO phone")
+> END
+$ psql -c "UPDATE customers SET phone = '555-01' || customer_id"
+UPDATE 3
+$ alembic upgrade head
+$ psql -c "SELECT name, mobile FROM customers"
+ name  | mobile
+-------+---------
+ Alice | 555-011
+ Bob   | 555-012
+ Carol | 555-013
+(3 rows)
 ```
 
-A downgrade path can be useful in development, but production rollback is not always safe. If a migration destroys data, recreating the old schema does not restore the deleted values.
+![The table with three telephone numbers. The generated step adds an empty column and drops the full one, and the downgrade returns an empty column. The step written by hand changes only the name, and the numbers stay](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/14_orm/03_schema_migrations_rename.svg)
 
-## Expand and contract
+The second gap is quieter. The comparison ignores things that it does not know. Let us build a second database from the steps alone and compare it with the shop, first with Alembic and then with `pg_dump`:
 
-The safest production migrations often avoid changing application expectations in one step.
-
-Suppose `users.name` should become `display_name`.
-
-A risky deployment is:
-
-```text
-migration renames column
-        │
-        ▼
-old application still expects "name"
-        │
-        ▼
-requests fail
+```console
+$ PGDATABASE=empty alembic upgrade head
+$ PGDATABASE=empty alembic check; alembic check
+No new upgrade operations detected.
+No new upgrade operations detected.
+$ for name in shop empty; do pg_dump --schema-only $name > $name.sql; done
+$ diff -u shop.sql empty.sql | grep -o "^- *CONSTRAINT.*CHECK.*\|^+.*SET DEFAULT"
+-    CONSTRAINT order_items_quantity_check CHECK ((quantity > 0)),
+-    CONSTRAINT order_items_unit_price_cents_check CHECK ((unit_price_cents >= 0))
+-    CONSTRAINT orders_status_check CHECK (((status)::text = ANY ((ARRAY['open'::character varying, 'completed'::character varying, 'cancelled'::character varying])::text[])))
+-    CONSTRAINT products_price_cents_check CHECK ((price_cents >= 0)),
+-    CONSTRAINT products_stock_check CHECK ((stock >= 0))
++ALTER TABLE ONLY public.customers ALTER COLUMN customer_id SET DEFAULT
++ALTER TABLE ONLY public.orders ALTER COLUMN order_id SET DEFAULT
++ALTER TABLE ONLY public.products ALTER COLUMN product_id SET DEFAULT
 ```
 
-An **expand-and-contract** deployment separates the change.
+Alembic is satisfied with both. In truth the new database lacks (`-`) all five `CHECK` constraints, and three keys have got a generator of numbers that the shop does not have (`+`). The [documentation](https://alembic.sqlalchemy.org/en/latest/autogenerate.html#what-does-autogenerate-detect-and-what-does-it-not-detect) lists what is compared. Changed names of tables and columns are not, `CHECK` constraints only with an extra plugin and only if they have a name, and views, functions and triggers belong to you anyway. So read every generated step like a proposal from a colleague who has never seen the data, and add what is missing with `op.execute("ALTER TABLE ...")`.
 
-### Step 1: expand
+## When a step fails
 
-Add the new field while keeping the old one.
+The shop introduces cities, and a careless step wants each city only once:
 
-```text
-users
-├── name
-└── display_name
+```console
+$ alembic -q revision --rev-id 0004 -m "cities"
+$ sed -i '/^def/,$d' migrations/versions/0004_cities.py
+$ cat >> migrations/versions/0004_cities.py <<'END'
+> def upgrade():
+>     op.add_column("customers", sa.Column("city", sa.String(50), server_default="Berlin"))
+>     op.create_unique_constraint("one_per_city", "customers", ["city"])
+> 
+> def downgrade():
+>     op.drop_column("customers", "city")
+> END
+$ alembic upgrade head 2>&1 | grep -o "(psycopg.errors.*"
+(psycopg.errors.UniqueViolation) could not create unique index "one_per_city"
+$ alembic current
+0003
+$ psql -c "SELECT * FROM customers WHERE customer_id = 1"
+ customer_id | name  |       email       | mobile
+-------------+-------+-------------------+---------
+           1 | Alice | alice@example.com | 555-011
+(1 row)
 ```
 
-Deploy application code that can work with both.
+The second statement has failed, and the first was undone with it. The database is at step 3 as before. Correct the file and start again. The same three steps in MySQL:
 
-### Step 2: backfill
-
-Copy old data:
-
-```sql
-UPDATE users
-SET display_name = name
-WHERE display_name IS NULL;
+<!-- run: mysql -->
+```console
+$ cp -r ../postgres/{migrations,models.py,alembic.ini} .
+$ sed -i "s|^sqlalchemy.url = .*|sqlalchemy.url = mysql+pymysql://root@/shop?unix_socket=$MYSQL_UNIX_PORT|" alembic.ini
+$ alembic stamp 0001
+$ alembic upgrade head 2>&1 | grep -o "(pymysql.err.*"
+(pymysql.err.IntegrityError) (1062, "Duplicate entry 'Berlin' for key 'customers.one_per_city'")
+$ alembic current
+0003
+$ alembic upgrade head 2>&1 | grep -o "(pymysql.err.*"
+(pymysql.err.OperationalError) (1060, "Duplicate column name 'city'")
 ```
 
-### Step 3: switch
+The database says that it is at step 3, but it already has the column of step 4, because in MySQL [each such statement commits by itself](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/02_data_definition_language_ddl.md). So the second attempt fails at a different place. Somebody has to look at what is there and finish or undo it by hand. For MySQL put one statement into each step. Then a step can fail, but not in the middle.
 
-Deploy code that reads and writes only `display_name`.
+PostgreSQL has a few statements that refuse to run in a transaction, above all [`CREATE INDEX CONCURRENTLY`](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/11_index_maintenance_bloat_and_online_operations.md). Alembic leaves the transaction for them if you ask for it, and with this you are in MySQL's position. They too deserve a step of their own:
 
-### Step 4: contract
-
-After old application versions are gone, remove `name`.
-
-```text
-schema v1        expanded          new app stable      contracted
-name      ───►   name            display_name  ───►   display_name
-                 display_name
+<!-- run: no -->
+```python
+def upgrade():
+    with op.get_context().autocommit_block():
+        op.create_index("orders_customer", "orders", ["customer_id"], postgresql_concurrently=True)
 ```
 
-This pattern is especially useful in rolling deployments where multiple application versions coexist.
+## Two people, two servers
 
-## Adding a non-null column
+Two developers begin on the same day, both after step 3. One writes step 4, the other writes step 5, and both name step 3 as the predecessor. When their work comes together, the chain has two ends:
 
-This innocent-looking migration can be dangerous on a populated table:
-
-```sql
-ALTER TABLE users
-ADD COLUMN country VARCHAR(2) NOT NULL;
+<!-- run: postgres -->
+```console
+$ sed -i '/create_unique_constraint/d' migrations/versions/0004_cities.py
+$ alembic -q revision --rev-id 0005 -m "birthdays" --head 0003 --splice
+$ alembic heads
+0004 (head)
+0005 (head)
+$ alembic upgrade head 2>&1 | grep -o "^FAILED: [^;]*"
+FAILED: Multiple head revisions are present for given argument 'head'
+$ alembic -q merge --rev-id 0006 -m "cities and birthdays" heads
+$ alembic history
+0004, 0005 -> 0006 (head) (mergepoint), cities and birthdays
+0003 -> 0004, cities
+0003 -> 0005, birthdays
+0002 -> 0003 (branchpoint), rename phone to mobile
+0001 -> 0002, telephone numbers
+<base> -> 0001, the shop as it is
+$ alembic upgrade head; alembic current
+0006 (head) (mergepoint)
 ```
 
-Existing rows have no value.
+The merge is an empty step with two predecessors. It says that the order of the two does not matter, and only a human being can know whether this is true. Let the automatic tests fail if `alembic heads` prints more than one line, and the question comes up before the deployment and not during it.
 
-A safer sequence is often:
+A second collision happens on the servers. It is tempting to call `alembic upgrade head` whenever the program starts. If the shop runs on several servers and all start at once, they all try the same step. Here are two of them, with a step that needs two seconds:
 
-```text
-1. add nullable column
-2. deploy writers that populate it
-3. backfill historical rows
-4. verify no nulls remain
-5. add NOT NULL constraint
+```console
+$ alembic downgrade 0003
+$ sed -i 's/^def upgrade():/&\n    op.execute("SELECT pg_sleep(2)")/' migrations/versions/0004_cities.py
+$ (alembic upgrade head & alembic upgrade head & wait) 2>&1 | grep -o "(psycopg.errors.*"
 ```
 
-SQL:
+Both have read the position 3, both have begun, and the second finds the work done when its turn comes. PostgreSQL has kept the data safe, but the program on the second server has not started. Make the migration a separate part of the deployment, which runs once and before the programs.
 
-```sql
-ALTER TABLE users
-ADD COLUMN country VARCHAR(2);
+## Before or after the program?
 
-UPDATE users
-SET country = 'US'
-WHERE country IS NULL;
+In the time between, old and new programs run side by side, for minutes at least, and an old one may have to come back if the new one is bad. So each step must leave tables with which *both* can live. A new column that may be empty is harmless, and it goes in before the program that needs it. Our renaming is not harmless. However well it was written, from this moment every running program that asks for `phone` gets an error. Dropping a column belongs *after* the last program that uses it. How a name is changed without any interruption, in several small steps with both columns at the same time, is shown in the note on [live migrations](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/04_database_migration.md).
 
-ALTER TABLE users
-ALTER COLUMN country SET NOT NULL;
-```
+A step that has run anywhere outside your own computer is history. Do not edit it. The databases that have it will never run it again, since they compare only numbers, and the others will get something different. [Flyway](https://documentation.red-gate.com/flyway/reference/commands/validate), a tool with steps in plain SQL that is popular with Java, stores a checksum of each file and refuses to go on if one has changed. Alembic does not notice.
 
-The exact syntax and locking behavior depend on the database engine.
+Other tools differ in who writes the steps. Django, Entity Framework Core and Prisma generate them from the classes or from a description, as Alembic does, and Django even asks whether a column was renamed. Flyway and Liquibase execute what you have written. The chain, the table with the position and the traps are the same everywhere.
 
-## Backfills
+## Questions
 
-A **schema migration** changes structure. A **data migration** changes stored values.
+<details>
+<summary>1. Step 7 shall fill a new column from old data. A colleague writes <code>from shop import Customer</code> into the step and loops over the objects. It works. Why will it break in half a year?</summary>
 
-Examples:
+Because the step is a piece of history and the class is not. In half a year `Customer` has another attribute, which comes with step 12. A new colleague builds a database from the beginning, step 7 loads customers with today's class, and the `SELECT` names a column that does not exist until step 12. Write the change in SQL with `op.execute`, or describe the few columns that are needed inside the step.
 
-- populate a new derived field,
-- normalize old enum values,
-- copy data into a new table,
-- calculate hashes,
-- convert legacy units.
+</details>
 
-Large backfills should not automatically happen in one giant transaction.
+<details>
+<summary>2. The shop is at step 6. The tests always begin with an empty database and run all steps. What do they prove, and what do they not prove?</summary>
 
-Problem:
+They prove that the chain is complete, that the steps fit together and that the program works with the result. They say nothing about data. A step that forbids empty values passes on empty tables and fails on real ones, and a step that needs an hour for a million orders needs a millisecond for none. Run the new steps on a copy of the real database too, and measure the time.
 
-```text
-UPDATE 500 million rows
-        │
-        ├── long locks
-        ├── huge transaction log
-        ├── replication lag
-        └── difficult rollback
-```
+</details>
 
-Better:
+<details>
+<summary>3. A deployment fails after <code>upgrade head</code>, and the old program has to come back. Do you need <code>downgrade</code>?</summary>
 
-```text
-batch 1 -> commit
-batch 2 -> commit
-batch 3 -> commit
-...
-```
+Not if the steps were chosen so that the old program can live with the new tables. Then the program is exchanged and the tables stay as they are, with a column that nobody uses for the moment. If you do need it, look first at what the new program has already stored, because `downgrade` will throw it away.
 
-Use checkpoints so the backfill can resume.
+</details>
 
-## Index creation
+<details>
+<summary>4. Why is the number of the position stored in the database itself, and not in a file next to the program?</summary>
 
-Adding an index can be expensive.
+Because it is a property of this database. If yesterday's backup is restored, the tables are those of yesterday, and the number in them is too, so `upgrade` knows what is missing. A file on the server would still name today's step. In PostgreSQL there is a second advantage: number and change are in one transaction and cannot contradict each other.
 
-```sql
-CREATE INDEX idx_orders_created_at
-ON orders(created_at);
-```
-
-On a large production table, database-specific online or concurrent index creation features may be preferable.
-
-For example, PostgreSQL supports:
-
-```sql
-CREATE INDEX CONCURRENTLY ...
-```
-
-That has its own restrictions and transaction behavior, so migration tools sometimes require special handling.
-
-Always understand the target database rather than assuming all DDL behaves the same way.
-
-## Migrations and transactions
-
-Different databases treat DDL differently.
-
-PostgreSQL supports transactional behavior for many DDL operations.
-
-MySQL has operations that can implicitly commit or use online DDL mechanisms depending on operation and version.
-
-SQLite may need a move-and-copy strategy for some table alterations. Alembic includes a batch migration mode designed for this class of operation.
-
-The migration framework cannot erase engine-specific behavior.
-
-## Generated migrations need review
-
-Autogeneration can detect many structural differences, but it cannot reliably understand intent.
-
-Suppose the model changes:
-
-```text
-old: first_name
-new: given_name
-```
-
-A tool may interpret this as:
-
-```text
-DROP first_name
-ADD given_name
-```
-
-But the intended operation is:
-
-```text
-RENAME first_name TO given_name
-```
-
-Those operations have very different data-loss consequences.
-
-Review every generated migration.
-
-## Migration dependencies
-
-A migration must match the application version that expects it.
-
-A safe deployment plan might be:
-
-```text
-migration A: add optional column
-        │
-        ▼
-deploy app version 2
-        │
-        ▼
-backfill data
-        │
-        ▼
-migration B: enforce constraint
-```
-
-Do not assume deployment is atomic across every server.
-
-## Forward compatibility
-
-During a rolling deploy:
-
-```text
-server 1 -> app v1
-server 2 -> app v1
-server 3 -> app v2
-server 4 -> app v2
-```
-
-The database schema must temporarily support both versions.
-
-This is why destructive migrations usually happen after new code has fully replaced old code.
-
-## Migration locks
-
-DDL can block other database work.
-
-Possible effects:
-
-- table locks,
-- blocked writes,
-- lock queues,
-- transaction timeouts,
-- replication delay.
-
-Before running a migration on a large table, investigate:
-
-1. lock level,
-2. expected duration,
-3. table size,
-4. write rate,
-5. replica behavior,
-6. rollback/recovery plan.
-
-## Reversible does not mean safe
-
-A migration can define a `downgrade()` but still lose information.
-
-Example:
-
-```text
-upgrade:
-DROP COLUMN legacy_code
-
-downgrade:
-ADD COLUMN legacy_code
-```
-
-The column structure comes back, but its values do not.
-
-For destructive changes, recovery may require backups or a forward repair migration.
-
-## Database migrations in CI/CD
-
-A common workflow is:
-
-```text
-pull request
-    │
-    ▼
-migration generated
-    │
-    ▼
-review SQL / operations
-    │
-    ▼
-run against temporary database
-    │
-    ▼
-application tests
-    │
-    ▼
-deploy
-```
-
-Useful automated checks include:
-
-- migration chain has one expected head,
-- empty database can migrate from zero,
-- production-like schema can upgrade,
-- migration does not accidentally drop important objects,
-- application starts after migration.
-
-## Offline SQL review
-
-Some tools can render migration SQL without applying it.
-
-Alembic supports SQL-generation workflows for migrations where teams want to inspect statements before execution.
-
-This is useful in organizations where:
-
-- DBAs review DDL,
-- production access is restricted,
-- migration SQL is executed through a separate deployment system.
-
-## Production migration checklist
-
-Before applying a migration:
-
-1. What exact SQL or database operations will run?
-2. Does it lock a hot table?
-3. How much data will be touched?
-4. Can old application versions keep running?
-5. Does a backfill need batching?
-6. What happens on replicas?
-7. Is the migration idempotent or restartable?
-8. What happens if it fails halfway?
-9. Is rollback actually possible?
-10. Is a backup or restore point needed?
-
-## Common mistakes
-
-### Editing old migration files after deployment
-
-Applied migration history should be treated as immutable. Add a new migration instead.
-
-### Combining huge backfills with schema DDL
-
-Separate operationally risky steps.
-
-### Dropping columns immediately
-
-Wait until old application versions no longer need them.
-
-### Trusting autogenerate blindly
-
-A tool sees structural differences, not business intent.
-
-### Running migrations automatically on every application instance
-
-Multiple replicas may race to modify the schema. Production systems usually centralize migration execution.
-
-### Ignoring database-specific DDL
-
-ORM portability does not imply migration portability.
-
-## Related notes
-
-- [Introduction to ORM](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/01_introduction_to_orm.md)
-- [ORM tools and their trade-offs](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/02_popular_orm_tools.md)
-- [Relationship loading and query performance](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/04_relationship_loading_and_query_performance.md)
-- [Transactions, concurrency, and unit of work](https://github.com/djeada/Databases-Notes/blob/main/notes/14_orm/05_transactions_concurrency_and_unit_of_work.md)
-- [Transactions and ACID](https://github.com/djeada/Databases-Notes/tree/main/notes/04_acid_properties_and_transactions)
+</details>

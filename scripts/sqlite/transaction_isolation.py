@@ -5,8 +5,8 @@ Transaction Isolation Demo
 Goal: Demonstrate transaction isolation levels in SQLite using Write-Ahead Logging (WAL).
 
 Concepts Demonstrated:
-1. Snapshot Isolation: Readers see a consistent snapshot from when their transaction began,
-   preventing dirty reads even if a writer updates data.
+1. Snapshot Isolation: A reader keeps the snapshot of its first read until its transaction
+   ends, even if a writer commits in the meantime. BEGIN alone does not take a snapshot.
    
 2. Dirty Reads: When using shared cache mode with read_uncommitted pragma, readers can
    see uncommitted changes from concurrent transactions.
@@ -51,7 +51,6 @@ def isolation_demo():
     def writer():
         conn = sqlite3.connect(DB, isolation_level=None)
         cur = conn.cursor()
-        # Deferred transaction: snapshot taken at BEGIN
         cur.execute("BEGIN;")
         cur.execute("UPDATE products SET quantity = 200 WHERE id = 1;")
         print("[Writer] updated to 200 but NOT yet committed")
@@ -63,13 +62,17 @@ def isolation_demo():
     def reader():
         conn = sqlite3.connect(DB, isolation_level=None)
         cur = conn.cursor()
-        # Start snapshot BEFORE writer updates
+
+        def read():
+            return cur.execute("SELECT quantity FROM products WHERE id = 1;").fetchone()[0]
+
+        # BEGIN alone takes no snapshot, the first SELECT does
         cur.execute("BEGIN;")
-        print("[Reader] began snapshot transaction")
-        time.sleep(3)
-        qty = cur.execute("SELECT quantity FROM products WHERE id = 1;").fetchone()[0]
-        print(f"[Reader] read quantity = {qty}  (should be 100)")
-        conn.rollback()  # end the transaction
+        print(f"[Reader] first read, takes the snapshot: {read()}")
+        time.sleep(4)  # the writer commits in the meantime
+        print(f"[Reader] same transaction, after the commit: {read()}  (still 100)")
+        cur.execute("ROLLBACK;")  # end the transaction
+        print(f"[Reader] new transaction: {read()}  (now 200)")
         conn.close()
 
     t_r = threading.Thread(target=reader)

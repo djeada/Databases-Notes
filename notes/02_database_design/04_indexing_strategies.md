@@ -1,304 +1,315 @@
 # Indexing Strategies: Design for a Specific Query
 
-An **index** is an additional structure that helps the database find selected rows. It is comparable to a book's index: look up a topic, find its location, and then read the relevant pages. The database still has to retrieve and return the answer.
+The tables of the bookshop are finished on paper: customers, orders, the lines of each order, and products. Every fact has its place. Should there also be a list of indexes, before the first book has been sold and before anything can be slow?
 
-Assume you know tables and basic `SELECT` queries. The [SQL introduction](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/01_intro_to_sql.md) provides that starting point.
+One can wait with most of them. An index does not change what the tables mean, and no query has to be rewritten when one is added or removed. In this it differs from every other decision in the design. But some decisions about searching are made on the first day without anybody noticing, by the way in which keys and columns are defined, and those are hard to correct later. This note goes through them.
 
-## Begin with the question the application asks
+The examples run in SQLite on a large bookshop with 50,000 customers, 1,000,000 orders and 1,820,490 lines, defined exactly as in the [introduction to SQL](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/01_intro_to_sql.md). It has keys, but nobody has thought about indexes.
 
-A customer opens an order-history page. The query looks for that customer's recent orders.
+## Begin with the questions
 
-Input (`orders`):
+A table can be designed from the facts alone. For an index you need to know what will be asked. For the shop, the [requirements](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/01_requirements_analysis.md) contain at least these questions:
 
-| order_id | customer_id | order_date | status |
-| ---: | ---: | --- | --- |
-| 101 | 1 | 2025-01-10 | completed |
-| 102 | 1 | 2025-01-12 | open |
-| 103 | 2 | 2025-01-12 | completed |
+1. Which customer logs in with this email address?
+2. What is the state of this order, and what does it contain?
+3. Which are the newest orders of this customer?
+4. How many copies of this book have been sold?
+5. Which open orders are the oldest?
 
+Before adding anything, look at which of them are answered well already. `EXPLAIN QUERY PLAN` shows how SQLite would go about it, without doing it:
+
+<!-- run: sqlite big -->
 ```sql
-SELECT order_id, order_date
-FROM orders
-WHERE customer_id = 1
-ORDER BY order_date, order_id;
+EXPLAIN QUERY PLAN SELECT * FROM customers WHERE email = 'alice@example.com';
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE order_id = 123456;
+EXPLAIN QUERY PLAN SELECT * FROM order_items WHERE order_id = 123456;
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE customer_id = 1 ORDER BY order_date DESC LIMIT 20;
+EXPLAIN QUERY PLAN SELECT sum(quantity) FROM order_items WHERE product_id = 20;
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE status = 'open' ORDER BY order_date LIMIT 50;
 ```
-
-Result:
-
-| order_id | order_date |
-| ---: | --- |
-| 101 | 2025-01-10 |
-| 102 | 2025-01-12 |
-
-Without a suitable index, the engine may examine the orders table to find matching rows. With millions of orders and only a few belonging to this customer, avoiding that work can matter. With three rows, a scan may be simpler and faster.
-
-The query intentionally sorts **oldest first**. For a newest-first order-history page, use `ORDER BY order_date DESC, order_id DESC`. An ordered B-tree can often be scanned backward for a matching reverse order; a separate descending index is not automatically necessary.
-
-The **optimizer** is the part of the DBMS that chooses an execution strategy. Declaring an index makes another strategy possible; it does not force the engine to use it.
-
-## Start with one useful index
-
-For customer lookup:
-
-```sql
-CREATE INDEX idx_orders_customer ON orders (customer_id);
-```
-
-The index organizes entries by customer ID and lets the engine locate that customer's orders. It may still need to sort the matching rows by date.
-
-For customer lookup with the requested order, consider:
-
-```sql
-CREATE INDEX idx_orders_customer_date
-ON orders (customer_id, order_date, order_id);
-```
-
-This is a **composite index**: one index containing several columns, ordered by customer first, date within that customer, and order ID within that date. Choose this alternative when it fits the workload; do not keep both examples automatically.
-
-## Column order changes the access path
-
-Imagine an address book sorted first by country and then by surname. It is easy to find Smiths within one country, but all Smiths across countries are scattered.
-
-Similarly, `(customer_id, order_date)` and `(order_date, customer_id)` are different indexes. The first fits one customer's date range; the second may fit all orders in a date range. Engine-specific optimizations can help with other patterns, but the order is still a design decision.
-
-## Keep indexed columns usable in a predicate
-
-For the SQLite bookstore, `order_date` is ISO-formatted `YYYY-MM-DD` text. With an index on `(customer_id, order_date, order_id)`, both of these queries ask for customer 1's orders from January 2025, but they expose different access opportunities.
-
-**Less index-friendly — transform the date for each matching customer row:**
-
-```sql
-SELECT order_id, order_date
-FROM orders
-WHERE customer_id = 1
-  AND substr(order_date, 1, 7) = '2025-01';
-```
-
-**Better for this schema — compare the indexed value directly:**
-
-```sql
-SELECT order_id, order_date
-FROM orders
-WHERE customer_id = 1
-  AND order_date >= '2025-01-01'
-  AND order_date < '2025-02-01';
-```
-
-Both return orders 101 and 102 from the sample. The second predicate lets an ordinary composite B-tree use the customer equality followed by a date **range**; the first can still use the customer prefix but generally cannot use the date portion for a range without an appropriate expression index. Confirm with `EXPLAIN QUERY PLAN` on your actual engine. The lexical range works here because the sample stores consistently formatted ISO dates; timestamps with times or zones require correctly chosen boundaries.
-
-## Match the amount of data requested
-
-A query returning one email match may benefit greatly from an index. A query returning almost every customer may benefit little: it still needs to retrieve almost every row.
-
-**Selectivity** describes how much a condition narrows the data. Look at how many rows the actual predicate matches rather than assuming a column is useful because it has an index. A boolean status may still be valuable in a partial index for a rare status.
-
-## Other index choices, after the basics
-
-| Choice | What it does | Question to ask |
-| --- | --- | --- |
-| Unique index or constraint | Prevents duplicate key values. | Is uniqueness a business rule or only a search need? |
-| Covering index | Contains the values needed by a particular query. | Does avoiding extra table access justify the larger index? |
-| Partial or filtered index | Indexes a subset of rows when supported. | Can the engine establish that the query needs only that subset? |
-| Expression index | Indexes a calculation such as a lowercased email. | Does the query use the corresponding expression? |
-
-These are engine-dependent options. The basic point is to match the access path to the repeated query, not to accumulate every available index type.
-
-## Every extra index has a write cost
-
-When an order is inserted, the database may need to insert its index entries too. Updating an indexed customer or date can require index maintenance. More indexes use more storage and memory and can increase write work.
-
-A primary or unique constraint may already have a supporting index. Check the existing definitions before adding another identical one. A foreign-key declaration does not universally create an index on the referencing columns.
-
-## Verify with a plan and a representative workload
-
-An **execution plan** shows how a query will or did access data. Use the chosen engine's plan tools to check rows examined, sorting, estimates, and elapsed time.
-
-**Incorrect:** assume that creating an index always improves the query just because its name sounds relevant.
-
-**Correct:** compare the same query before and after the index, then measure with realistic row counts. Start from a fresh SQLite bookstore **without any earlier optional index examples** (the indexes shown above are alternatives, not a sequence to accumulate). Run `EXPLAIN QUERY PLAN SELECT order_id, order_date FROM orders WHERE customer_id = 1 ORDER BY order_date, order_id;` before creating `idx_design_customer_history` below, and again after. Without a supporting index, a scan is expected; afterward the engine can use a covering index. The exact chosen plan remains an optimizer decision, not a fixed output to memorize. Some analysis commands execute the query, so understand the tool before applying it to a write.
-
-Compare the read improvement with insertion and update costs. Test customers with a few orders and customers with many; one convenient test value can hide a different workload.
-
-## Read a B-tree lookup as a sequence of choices
-
-SQLite and PostgreSQL support ordered B-tree-family indexes. A simplified index on customer and date keeps keys ordered by customer first, then date. The engine follows upper-level entries toward a relevant leaf range rather than examining every table row.
-
 ```text
-(customer_id, order_date)
-(1, 2025-01-10)
-(1, 2025-01-12)
-(2, 2025-01-12)
+QUERY PLAN
+`--SEARCH customers USING INDEX sqlite_autoindex_customers_1 (email=?)
+QUERY PLAN
+`--SEARCH orders USING INTEGER PRIMARY KEY (rowid=?)
+QUERY PLAN
+`--SEARCH order_items USING INDEX sqlite_autoindex_order_items_1 (order_id=?)
+QUERY PLAN
+|--SCAN orders
+`--USE TEMP B-TREE FOR ORDER BY
+QUERY PLAN
+`--SCAN order_items
+QUERY PLAN
+|--SCAN orders
+`--USE TEMP B-TREE FOR ORDER BY
 ```
 
-The prefix `customer_id = 1` selects one ordered region. A date range narrows it further. With only a date filter, the relevant entries can be scattered across customers, so the same index may be less useful. Engines sometimes support other routes such as skip scans; “leftmost prefix” is a useful design starting point, not a claim that every non-prefix query must ignore the index.
+`SEARCH` means that the server goes straight to the rows, and `SCAN` that it reads the whole table. The first three questions are fine. The rule that every email address is unique can only be checked with an index, so the database has made one, and it serves the login as well. The same is true of the primary keys.
 
-A **leaf** is the tree level containing indexed entries. Depending on the engine, an entry identifies another table location or carries clustered row data. Matching entries may still require additional reads to obtain requested columns.
-
-## Implement a covering and a partial index
-
-Use the fresh [SQLite bookstore](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/01_intro_to_sql.md). This index contains the filter and the columns returned by an order-history query:
+The last three read everything. How much is that? SQLite can count the small steps in which it carries out a query:
 
 ```sql
-CREATE INDEX idx_design_customer_history
-ON orders(customer_id, order_date, order_id);
-EXPLAIN QUERY PLAN
-SELECT order_id, order_date
-FROM orders
-WHERE customer_id = 1
-ORDER BY order_date, order_id;
+.stats vmstep
+SELECT status FROM orders WHERE order_id = 123456;
+SELECT count(*) FROM (SELECT * FROM orders WHERE customer_id = 1 ORDER BY order_date DESC LIMIT 20);
+```
+```text
+╭───────────╮
+│  status   │
+╞═══════════╡
+│ completed │
+╰───────────╯
+VM-steps: 9
+╭──────────╮
+│ count(*) │
+╞══════════╡
+│        7 │
+╰──────────╯
+VM-steps: 3000137
 ```
 
-The result is the same two order rows shown at the start of this note. An illustrative SQLite plan row is:
+Nine steps against three million, for seven orders. On the day of the opening nobody will notice, because three steps per order are nothing when there are only a hundred orders. The number grows with the shop.
 
-| id | parent | notused | detail |
-| ---: | ---: | ---: | --- |
-| 3 | 0 | 0 | SEARCH orders USING COVERING INDEX idx_design_customer_history (customer_id=?) |
+![Steps for each question against the number of orders. With the keys alone, three questions grow in proportion to the table, up to millions of steps. With three more indexes they need between a hundred and twenty thousand steps](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/02_database_design/04_indexing_strategies_growth.svg)
 
-Plan wording and identifiers vary by SQLite version. SQLite's `INTEGER PRIMARY KEY` is a rowid alias in this sample, so the rowid can already be carried by a secondary index; explicit inclusion of `order_id` is mainly pedagogical here. PostgreSQL's index-only scans have additional visibility requirements; containing the columns alone does not guarantee zero heap visits. The source of the result remains the table's logical data, not a new authoritative customer history.
+On the left you see the shop as it was designed. The orders of a customer and the oldest open orders lie on the same line, because both read all orders. On the right are the same questions with the three indexes at which this note will arrive. The sold copies still grow, since every sale has to be added up, but they need 250 times fewer steps. The other two cannot grow much further, since they stop at 20 and 50 rows.
 
-If the application primarily needs open orders, a partial index can omit completed and cancelled orders:
+## The order inside a key
 
-```sql
-CREATE INDEX idx_design_open_orders
-ON orders(customer_id, order_date)
-WHERE status = 'open';
-
-SELECT order_id, order_date
-FROM orders
-WHERE customer_id = 1 AND status = 'open'
-ORDER BY order_date, order_id;
-```
-
-Input (`orders`) is shown at the start of this note; order 102 is the only open order for customer 1.
-
-Result:
-
-| order_id | order_date |
-| ---: | --- |
-| 102 | 2025-01-12 |
-
-The partial index saves entries by indexing a subset, but the planner must establish that the query fits that predicate. A query parameter that could mean any status may not provide the same proof. See [SQLite partial indexes](https://www.sqlite.org/partialindex.html).
-
-## Use a hash index for equality, not range ordering
-
-PostgreSQL offers hash indexes in addition to its default B-tree. This standalone PostgreSQL example demonstrates the syntax:
+The lines of an order have the primary key `(order_id, line_number)`. As a rule it would make no difference to write it the other way round, since a pair that is unique in one order is unique in the other. For the search it makes all the difference. Here is the same table with the key turned around:
 
 ```sql
--- PostgreSQL
-CREATE TABLE index_login_accounts (
-    account_id INTEGER PRIMARY KEY,
-    email TEXT NOT NULL
+.stats off
+CREATE TABLE turned_items (
+    order_id    INTEGER NOT NULL,
+    line_number INTEGER NOT NULL,
+    product_id  INTEGER NOT NULL,
+    PRIMARY KEY (line_number, order_id)
 );
-INSERT INTO index_login_accounts VALUES (1, 'alice@example.com');
-CREATE INDEX idx_login_email_hash ON index_login_accounts USING hash(email);
-SELECT account_id FROM index_login_accounts WHERE email = 'alice@example.com';
+INSERT INTO turned_items SELECT order_id, line_number, product_id FROM order_items;
+EXPLAIN QUERY PLAN SELECT * FROM turned_items WHERE order_id = 123456;
+```
+```text
+QUERY PLAN
+`--SCAN turned_items
 ```
 
-Input (`index_login_accounts`):
+The index behind the key is sorted by line number first: all first lines of all orders, then all second lines. The lines of one order are scattered over it, as people with the same first name are scattered over a telephone book. So the most frequent question of the table has lost its index, and all that happened was that two words changed places. (Some databases can jump from one line number to the next if there are only a few of them. The note on [column order](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/07_composite_indexes_and_column_order.md) shows how far that goes. It is a way out and not a plan.)
 
-| account_id | email |
-| ---: | --- |
-| 1 | alice@example.com |
+This decision comes up with every table that connects two others, such as books and their authors, or customers and the books on their wish lists. The key consists of both numbers, and whichever comes first can be searched for free. If the other direction is needed too, and it usually is, that takes a second index.
 
-Result:
+## Foreign keys
 
-| account_id |
-| ---: |
-| 1 |
-
-A hash maps the search value to a bucket and can support equality. It does not provide the same ordered traversal for prefix ranges or sorting as a B-tree. PostgreSQL hash indexes also do not replace a unique constraint for enforcing distinct emails. The [PostgreSQL index-types guide](https://www.postgresql.org/docs/current/indexes-types.html) describes supported operations.
-
-For a login table requiring unique email, the B-tree-backed uniqueness rule may already supply the needed lookup. Adding a hash copy without a demonstrated benefit would add maintenance rather than solve a missing access path.
-
-## Bitmap indexes and bitmap scans are different mechanisms
-
-A bitmap represents a set of matching row positions as bits. Combining bitmaps can efficiently identify rows satisfying several conditions. Oracle Database provides stored bitmap indexes that can suit read-heavy reporting with suitable low-cardinality dimensions. Frequent updates and concurrent transactional changes can make that design inappropriate.
-
-PostgreSQL can construct a bitmap during execution from ordinary index results. A **bitmap heap scan** is a query-plan operation, not evidence that an Oracle-style persistent bitmap index was created. Read the engine's actual mechanism before choosing an index from a generic list.
-
-## Full-text search indexes language tokens
-
-`LIKE '%database%'` and searching natural-language text are different operations. A full-text index stores searchable tokens and can support token matching, ranking, or language-specific processing according to the engine.
-
-SQLite's FTS5 extension provides an executable example when the installed build includes it:
+`orders.customer_id` refers to a customer. Many people assume that such a reference comes with an index. SQLite has a command that looks for references without one, and it finds two:
 
 ```sql
-CREATE VIRTUAL TABLE design_book_search USING fts5(title, description);
-INSERT INTO design_book_search VALUES
-    ('Database Basics', 'An introduction to relational database design'),
-    ('SQL Practice', 'Exercises about queries joins and transactions');
-
-SELECT title
-FROM design_book_search
-WHERE design_book_search MATCH 'transactions';
+.lint fkey-indexes
+```
+```text
+CREATE INDEX 'order_items_product_id' ON 'order_items'('product_id'); --> products(product_id)
+CREATE INDEX 'orders_customer_id' ON 'orders'('customer_id'); --> customers(customer_id)
 ```
 
-Input (`design_book_search`):
-
-| title | description |
-| --- | --- |
-| Database Basics | An introduction to relational database design |
-| SQL Practice | Exercises about queries joins and transactions |
-
-Result:
-
-| title |
-| --- |
-| SQL Practice |
-
-This creates a virtual full-text table, not a normal B-tree over the original products table. Keeping it synchronized with the catalog requires an explicit maintenance design; FTS5 also supports external-content arrangements with their own rules. See [SQLite FTS5](https://www.sqlite.org/fts5.html).
-
-PostgreSQL uses text-search values and commonly a GIN index for this role. A plain text B-tree does not become a language-search index just because it is placed on a description column.
-
-## Spatial indexes narrow candidate regions
-
-For pickup locations, a spatial access structure can discard regions that cannot match a geometric request. SQLite's R-tree extension indexes bounding boxes. This separate example uses an illustrative planar coordinate system, not latitude/longitude distances:
+It even writes the commands that would help. Why should there be an index? The first reason is that these are just the columns by which one asks: the orders *of a customer*, the sales *of a book*. The second only shows when something is deleted. Suppose that somebody registered by mistake and never ordered anything:
 
 ```sql
-CREATE VIRTUAL TABLE design_pickup_regions USING rtree(
-    region_id, min_x, max_x, min_y, max_y
-);
-INSERT INTO design_pickup_regions VALUES
-    (1, 0, 10, 0, 10),
-    (2, 20, 30, 20, 30);
-
-SELECT region_id
-FROM design_pickup_regions
-WHERE min_x <= 5 AND max_x >= 5
-  AND min_y <= 5 AND max_y >= 5
-ORDER BY region_id;
+INSERT INTO customers VALUES (50001, 'Dora', 'dora@example.com');
+EXPLAIN QUERY PLAN DELETE FROM customers WHERE customer_id = 50001;
+.stats vmstep
+DELETE FROM customers WHERE customer_id = 50001;
+.stats off
+```
+```text
+QUERY PLAN
+|--SEARCH customers USING INTEGER PRIMARY KEY (rowid=?)
+`--SCAN orders
+VM-steps: 3000016
 ```
 
-Input (`design_pickup_regions`):
+To delete one row, the database has read a million orders. It has to make sure that none of them belongs to Dora. If a thousand old accounts are to be removed one night, that makes a thousand times a million. In a database with many users the matter is worse, since other people's work may have to wait during the deletion.
 
-| region_id | min_x | max_x | min_y | max_y |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 0 | 10 | 0 | 10 |
-| 2 | 20 | 30 | 20 | 30 |
+PostgreSQL behaves in the same way as SQLite and creates no index for a reference. MySQL does. This is its list for the same four tables, on which we have not created any index either:
 
-Result:
+<!-- run: mysql -->
+```sql
+SELECT table_name, index_name, column_name FROM information_schema.statistics
+WHERE table_schema = DATABASE() ORDER BY table_name, index_name, seq_in_index;
+```
+```text
++-------------+-------------+-------------+
+| TABLE_NAME  | INDEX_NAME  | COLUMN_NAME |
++-------------+-------------+-------------+
+| customers   | email       | email       |
+| customers   | PRIMARY     | customer_id |
+| order_items | PRIMARY     | order_id    |
+| order_items | PRIMARY     | line_number |
+| order_items | product_id  | product_id  |
+| orders      | customer_id | customer_id |
+| orders      | PRIMARY     | order_id    |
+| products    | PRIMARY     | product_id  |
++-------------+-------------+-------------+
+8 rows in set
+```
 
-| region_id |
-| ---: |
-| 1 |
+`customer_id` and `product_id` are there. A design that has been fast on MySQL can lose two important indexes when it moves to another system, without any error message.
 
-Region 1 contains the point `(5, 5)`. Bounding-box matching is not the same as proving an exact relationship for an arbitrary polygon. GIS engines can use the index to find candidates, then perform an exact test. Coordinate systems and units matter for distance queries. See [SQLite R-tree](https://www.sqlite.org/rtree.html).
+So make it a habit to decide about an index for every foreign key. It need not have the reference alone. For the orders of a customer, newest first, `(customer_id, order_date)` is better, and it serves the reference as well, because the customer comes first:
 
-## Measure and maintain the access paths
+<!-- run: sqlite big -->
+```sql
+CREATE INDEX orders_customer_date ON orders (customer_id, order_date);
+.lint fkey-indexes
+INSERT INTO customers VALUES (50001, 'Dora', 'dora@example.com');
+.stats vmstep
+DELETE FROM customers WHERE customer_id = 50001;
+SELECT count(*) FROM (SELECT * FROM orders WHERE customer_id = 1 ORDER BY order_date DESC LIMIT 20);
+.stats off
+```
+```text
+CREATE INDEX 'order_items_product_id' ON 'order_items'('product_id'); --> products(product_id)
+VM-steps: 19
+╭──────────╮
+│ count(*) │
+╞══════════╡
+│        7 │
+╰──────────╯
+VM-steps: 101
+```
 
-Capture plans, elapsed-time distributions, row counts, and I/O under representative data and concurrent load. Separate a cold-cache run from a warm one. A high count of repeated customer IDs does not automatically make indexing useless: an individual customer might still account for only a small fraction of orders.
+Nineteen steps for the deletion and about a hundred for Alice's orders, instead of three million each. The reference that remains on the list, from the lines to the products, will get its index below.
 
-An index can help reads while slowing writes to the indexed columns. Large text keys consume more storage than compact identifiers. Additional indexes can also increase backup size, cache pressure, and migration time. Compare the full workload rather than only the fastest demonstrated read.
+## Values that sort the way you ask
 
-Review overlapping indexes by actual use. An index on `(customer_id, order_date)` may cover some purposes of an index on customer alone, but different widths, uniqueness, predicates, and engine access paths can justify keeping both. Do not delete one based on column-prefix similarity alone.
+An index is a sorted list. It helps with "from … to" and "the newest" only if the values sort in the order that you have in mind. This is decided when the data type is chosen. A shop that keeps its dates as the text it prints on the invoice gets this order:
 
-Statistics maintenance helps planning; rebuild or reorganization is a separate operation. SQL Server, PostgreSQL, and SQLite expose different maintenance tools, costs, and locking behavior. Routine rebuilding of every index is not a universal requirement. Investigate measured bloat, fragmentation, or plan problems, then choose the engine-supported remedy.
+```sql
+SELECT column1 AS "date" FROM (VALUES ('12.01.2025'), ('02.02.2025'), ('01.03.2025')) ORDER BY column1;
+```
+```text
+╭────────────╮
+│    date    │
+╞════════════╡
+│ 01.03.2025 │
+│ 02.02.2025 │
+│ 12.01.2025 │
+╰────────────╯
+```
 
-## Check your understanding
+March, February, January. No index on such a column can find the orders of a month. Written as `2025-01-12` the order of the text is the order of time, and that is why SQLite, which has no date type, uses this form. In PostgreSQL and MySQL take the type `date`. The same goes for numbers kept as text, where `'100'` comes before `'9'`, and for email addresses with changing capital letters.
 
-1. Why might a scan be reasonable for the three-row introductory example?
-2. How is an index on `(customer_id, order_date)` different from the reverse order?
-3. Why would an index help one email lookup more than a query returning every customer?
-4. What work does an extra index add to an order insert?
+The query has to do its part. These two ask for the same month, with an index on the date in place:
 
-[Database Indexing](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/05_indexing.md) explains the storage structures and engine-specific maintenance. Continue with [data integrity](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/05_data_integrity.md) to separate finding data quickly from enforcing its rules.
+```sql
+CREATE INDEX orders_date ON orders (order_date);
+.stats vmstep
+SELECT count(*) FROM orders WHERE substr(order_date, 1, 7) = '2025-06';
+SELECT count(*) FROM orders WHERE order_date >= '2025-06-01' AND order_date < '2025-07-01';
+.stats off
+DROP INDEX orders_date;
+```
+```text
+╭──────────╮
+│ count(*) │
+╞══════════╡
+│    31155 │
+╰──────────╯
+VM-steps: 4031168
+╭──────────╮
+│ count(*) │
+╞══════════╡
+│    31155 │
+╰──────────╯
+VM-steps: 93480
+```
+
+The first cuts the month out of every date and compares it, for a million orders. The index is sorted by the date and knows nothing of what `substr` will return. The second says from where to where, and reads that stretch. Write the condition on the column itself, and if you often need a calculated value such as `lower(email)`, there are [indexes on expressions](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/08_covering_partial_and_expression_indexes.md).
+
+## A help or a rule?
+
+An ordinary index is a help. You can create it today, in a year, or never, and the answers stay the same. A unique index is a rule about the shop: no two accounts with the same email address. It belongs into the design from the beginning, because later it may be impossible. If the rule has not been enforced for a year, there will be duplicates, and then [the index cannot be created](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/11_index_maintenance_bloat_and_online_operations.md) until somebody has decided for every pair which of the two accounts is the right one.
+
+So go through the tables and ask for each what must not occur twice. One review for each customer and book? One open shopping basket for each customer? Write it as `UNIQUE`, not as an index with a clever name, so that the next reader sees that it is a rule. And do not add an ordinary index on the same columns. The rule has already brought one.
+
+## The list for the opening
+
+Three indexes are left for the three questions that are not answered yet. Each has its question written beside it:
+
+```sql
+-- newest orders of a customer; reference to customers (created above as orders_customer_date)
+-- sold copies of a book; reference to products
+CREATE INDEX items_product ON order_items (product_id, quantity);
+-- packing: the oldest open orders
+CREATE INDEX orders_open ON orders (order_date) WHERE status = 'open';
+
+EXPLAIN QUERY PLAN SELECT sum(quantity) FROM order_items WHERE product_id = 20;
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE status = 'open' ORDER BY order_date LIMIT 50;
+```
+```text
+QUERY PLAN
+`--SEARCH order_items USING COVERING INDEX items_product (product_id=?)
+QUERY PLAN
+`--SCAN orders USING INDEX orders_open
+```
+
+The word `SCAN` in the last plan is no reason to worry. It is the small index that is read from its beginning, it contains nothing but open orders in the right order, and after fifty of them the server stops.
+
+The comments are the most useful part of this list. In three years somebody will ask whether an index can go, and without knowing its question nobody will dare to answer.
+
+What did we leave out? There is no index on the title of a book, since 500 books are read through in no time. There is none on the status alone, and none on the date of all orders, because no question on the list needs it. The evaluation at the end of the year does not count, since it reads most of the orders anyway, and an index [does not help with that](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/05_indexing.md). Each further index would have to be updated with every new order. What this costs, and how to weigh it against the questions, is worked out in the note on [indexes for a workload](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/02_indexing_strategies.md).
+
+This list is a first guess. It rests on questions that somebody has imagined, and in the running shop others will come up. That is no harm. Leave the guesses about ordinary indexes open to change, and put the care into what cannot be changed so easily: the keys and their order, the references, the types and the rules.
+
+## Questions
+
+<details>
+<summary>1. Customers may write one review for each book. The page of a book shows its reviews, newest first, and the account page shows the reviews of the customer. Which key and which indexes does the table <code>reviews (customer_id, product_id, written_on, stars)</code> need?</summary>
+
+The key `(customer_id, product_id)` is the rule "one review for each book", and because the customer comes first it also serves the account page and the reference to the customers. A second index `(product_id, written_on)` serves the page of the book, in the right order, and the reference to the products. With the key turned around the second index would be on the customer. Then the page of the book would find its reviews with the key, but it would have to sort them.
+
+</details>
+
+<details>
+<summary>2. On MySQL, somebody adds the index <code>(customer_id, order_date)</code> to the orders. What happens to the index that MySQL has made for the foreign key?</summary>
+
+It disappears without a word, because the new one can do its work:
+
+<!-- run: mysql -->
+```sql
+CREATE INDEX orders_customer_date ON orders (customer_id, order_date);
+SELECT index_name, column_name FROM information_schema.statistics
+WHERE table_schema = DATABASE() AND table_name = 'orders' ORDER BY index_name, seq_in_index;
+DROP INDEX orders_customer_date ON orders;
+```
+```text
+Query OK, 0 rows affected
+Records: 0  Duplicates: 0  Warnings: 0
+
++----------------------+-------------+
+| INDEX_NAME           | COLUMN_NAME |
++----------------------+-------------+
+| orders_customer_date | customer_id |
+| orders_customer_date | order_date  |
+| PRIMARY              | order_id    |
++----------------------+-------------+
+3 rows in set
+
+ERROR 1553 (HY000): Cannot drop index 'orders_customer_date': needed in a foreign key constraint
+```
+
+This is right, since an index on the customer alone would be superfluous beside it. From now on the new index does two jobs, and MySQL refuses to drop it as long as no other one can take over the reference.
+
+</details>
+
+<details>
+<summary>3. A price is stored as text, <code>'19.90'</code>. Which books cost between 9 and 20 euros, according to an index on this column?</summary>
+
+None at all. As text, `'9'` is greater than `'20'`, so nothing lies between them. If the query converts the text to a number, the result is right, but then the index is of no use, as with the cut-out month. Store the price as a whole number of cents, and both problems are gone.
+
+</details>
+
+<details>
+<summary>4. "We open with fifty customers. Let us add indexes when something gets slow." Is that wrong?</summary>
+
+For ordinary indexes it is quite sensible, if somebody keeps an eye on it. Measuring real queries is better than guessing. It is wrong for everything that has to be right from the first row: unique rules, the order of the columns in a primary key, and data types that sort. An index for each foreign key costs hardly anything at this size and prevents the surprise that comes with the first big deletion.
+
+</details>

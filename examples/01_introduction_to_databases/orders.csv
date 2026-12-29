@@ -1,0 +1,5 @@
+order_id,order_date,customer,email,title,price,copies
+101,2025-01-10,Alice,alice@example.com,Database Basics,15.00,2
+101,2025-01-10,Alice,alice@example.com,SQL Practice,25.00,1
+102,2025-01-12,Alice,alice@example.com,Database Basics,15.00,1
+103,2025-01-12,Bob,bob@example.com,SQL Practice,25.00,2

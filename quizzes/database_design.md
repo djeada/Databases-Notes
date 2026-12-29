@@ -1,275 +1,329 @@
 # Database Design Quiz
 
-Notes: [Data Models](../notes/01_introduction_to_databases/04_data_models.md), [Requirements Analysis](../notes/02_database_design/01_requirements_analysis.md), [Normalization](../notes/02_database_design/02_normalization.md), [Denormalization](../notes/02_database_design/03_denormalization.md), [Data Integrity](../notes/02_database_design/05_data_integrity.md)
+Notes: [Data Models](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md), [Requirements Analysis: What Must the Database Remember?](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/01_requirements_analysis.md), [Normalization: Every Fact in One Place](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/02_normalization.md), [Denormalization: Storing Something Twice on Purpose](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/03_denormalization.md), [Indexing Strategies: Design for a Specific Query](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/04_indexing_strategies.md), [Data Integrity: Rules That Keep the Data True](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/05_data_integrity.md)
 
-Check how well you can model facts, place them in the right tables and protect them with constraints.
+Find out what the shop has to remember, put each fact in one place, and let the database refuse what cannot be true. The tables are those of the bookshop: `customers`, `products`, `orders` and `order_items`.
 
-#### Q. A single `order_lines` table repeats `customer_name` on every line. Renaming Alice on one order leaves two different names for customer 1. Which problem is this?
+#### Q. The shop keeps a single table `sales` with one row per order and book, and every row repeats the customer's email address. Alice's new address is written only into the row of order 102. What has happened, and what is the cure?
 
-* [ ] Insertion anomaly
-* [x] Update anomaly
-* [ ] Deletion anomaly
-* [ ] Phantom read
+* [x] An update anomaly; store the address once, in `customers`
+* [ ] A deletion anomaly; mark old rows instead of removing them
+* [ ] An insertion anomaly; allow `NULL` in the column `email`
+* [ ] A lost update; run the change at Serializable isolation
 
-> **Explanation:** The same fact is stored in several rows, and an update reached only some of them, breaking `customer_id → customer_name`. Normalization stores the name once with its owner.
+> **Explanation:** The address is written down three times, and the change reached one of the three places. A query for customer 1 now returns two addresses, and nothing in the table says which one is newer. With the address in `customers`, a new one is a change of one row, and every order shows it through the customer's number.
 
-#### Q. An `orders` table stores `products = '10,20,30'` in one column. Which redesign follows first normal form?
+#### Q. In the same single table `sales`, Bob's only order is cancelled and its row is deleted. What else does the shop lose?
 
-* [ ] Store the list as a JSON array instead of text
-* [x] Add an order-items table with one row per product line
-* [ ] Add `product_1`, `product_2` and `product_3` columns
-* [ ] Move the list into a separate `products_text` table
+* [ ] The primary key of the other rows
+* [x] Bob's name and email address
+* [ ] All other orders of the same day
+* [ ] Nothing, a primary key prevents that
 
-> **Explanation:** 1NF represents separate facts separately, so each product reference, with its quantity, gets its own row. Numbered columns still hard-code a repeating group.
+> **Explanation:** This is a deletion anomaly. The only place that knew Bob was the row of his order. The counterpart is the insertion anomaly: a new book cannot be written down until somebody orders it. Both disappear when customers, books and orders have tables of their own.
 
-#### Q. Does a `DATE` column violate first normal form because a date contains a year, month and day?
+#### Q. A column `books` holds lists such as `'10x2, 20x1'`, which means two copies of book 10 and one of book 20. Why is `WHERE books LIKE '%10%'` a bad way to find the orders with book 10?
 
-* [ ] Yes, it must be split into three columns
-* [x] No, it is used as one value in the model
-* [ ] Yes, unless it is stored as text
-* [ ] No, because dates are exempt from normalization
+* [ ] It misses every order in which book 10 comes second
+* [ ] `LIKE` stops reading the list at the first comma
+* [ ] `LIKE` gives exact results only with an index
+* [x] It also finds ten copies of another book, `'20x10'`
 
-> **Explanation:** "Atomic" means atomic for the chosen model, not impossible to subdivide. The 1NF concern is bundling several independently used facts into one value.
+> **Explanation:** For the database the cell is a piece of text and not a list of books. In first normal form each book gets a row of its own in `order_items`, with the number and the quantity in separate columns. Then `WHERE product_id = 10` finds the right rows and `sum(quantity)` works too.
 
-#### Q. What does the functional dependency `product_id → product_title` assert?
+#### Q. A date has a year, a month and a day in it. Does the column `order_date DATE` violate first normal form?
 
-* [ ] Equal titles imply equal product IDs
-* [x] Equal product IDs imply equal titles
-* [ ] Product IDs are derived from the titles
-* [ ] A product can have several titles
+* [ ] Yes, it needs three separate columns
+* [ ] Yes, unless the date is stored as text
+* [x] No, the shop uses it as one value
+* [ ] No, normal forms apply only to keys
 
-> **Explanation:** `X → Y` means knowing X determines Y. The reverse need not hold: several products can share a title.
+> **Explanation:** What counts as one value depends on what you do with it. First normal form is about several facts in one cell, such as a list of books that you want to search. A date is one fact, even though a function can take the month out of it.
 
-#### Q. `order_items` has key `(order_id, line_number)` and also stores `customer_id`, which depends only on `order_id`. What is the lowest normal form this table fails?
+#### Q. You search 1.8 million order lines and find no title that belongs to two different book numbers. Is "the title determines the book" now a rule of the shop?
+
+* [x] No, a second edition next month may have the same title
+* [ ] Yes, 1.8 million rows without a counterexample prove it
+* [ ] Yes, if the same query finds nothing next week either
+* [ ] No, because a text column can never determine a number
+
+> **Explanation:** Data can disprove a dependency and never prove one. In the four rows of the small shop a name belongs to one customer; in the big shop several customers share a name. Whether a dependency holds is a question for the owner.
+
+#### Q. `order_items` has the primary key `(order_id, line_number)`. Somebody adds the column `order_date` to it. Which is the lowest normal form that the table now violates?
 
 * [ ] First normal form
 * [x] Second normal form
-* [ ] Fourth normal form
-* [ ] Fifth normal form
+* [ ] Third normal form
+* [ ] Boyce-Codd normal form
 
-> **Explanation:** A non-key fact depending on a proper subset of a candidate key is a partial dependency, which 2NF forbids. Move order-level facts into `orders`.
+> **Explanation:** The date depends on `order_id` alone, which is only a part of the key. Second normal form forbids that. An order with five lines would store its date five times, and one of them could be wrong. The date belongs in `orders`.
 
-#### Q. `orders(order_id, customer_id, customer_name)` follows `order_id → customer_id → customer_name`. What does third normal form suggest?
+#### Q. The table `orders(order_id, customer_id, customer_name)` has the key `order_id`. What does third normal form ask for?
 
+* [x] Move `customer_name` to the table `customers`
 * [ ] Add `customer_name` to the primary key
-* [x] Move `customer_name` to a `customers` table
-* [ ] Duplicate `customer_name` into `order_items`
-* [ ] Replace `customer_id` with `customer_name`
+* [ ] Copy `customer_name` to `order_items` as well
+* [ ] Replace `customer_id` by `customer_name`
 
-> **Explanation:** The name depends on the order only through the customer, a transitive dependency. Storing it with the customer means a rename changes one row; a join reconstructs it for reports.
+> **Explanation:** The name depends on the customer, and the customer on the order. This detour over a column that is not a key is what third normal form forbids. Each table should hold facts about its own key, and a join brings the name back for the page of an order.
 
-#### Q. A product's current price is 18.00, but an order line from last year stored 15.00. What should the design do?
+#### Q. `products` has a `price_cents`, and `order_items` has a `unit_price_cents`. In the shop both are 1500 for book 10. Is the second column redundant?
 
-* [ ] Drop the line price and join to the current price
-* [x] Keep both, because they are different facts
-* [ ] Update the old line to 18.00 for consistency
-* [ ] Store only the price that is higher
+* [ ] No, but a trigger must keep both columns equal
+* [x] No, it records what the customer paid on that day
+* [ ] Yes, third normal form removes it from the lines
+* [ ] Yes, it only saves the join with `products`
 
-> **Explanation:** The current catalog price and the price charged on a past sale describe different times. Replacing the line price with a join would destroy historical information, so it is not redundant duplication.
+> **Explanation:** Two columns repeat a fact only if they must be the same forever. If book 10 goes up to 17 dollars, an invoice for order 101 that is calculated with today's price shows 59 dollars, although Alice paid 55. The price in the line is a fact of its own.
 
-#### Q. `customer_id` alone uniquely identifies a customer row. What is `(customer_id, email)`?
+#### Q. The number `customer_id` alone identifies a customer. What is the pair `(customer_id, email)`?
 
 * [ ] A candidate key
-* [x] A non-minimal superkey
-* [ ] A composite foreign key
-* [ ] A partial dependency
+* [ ] A foreign key
+* [x] A superkey
+* [ ] A partial key
 
-> **Explanation:** It identifies rows, so it is a superkey, but it is not minimal: removing `email` still leaves an identifier. A candidate key is a minimal identifier.
+> **Explanation:** The pair identifies a customer, but it contains more than is needed: without the address it still does. Such a set is a superkey. A candidate key is one from which nothing can be left out, here `customer_id` and also `email`, which is unique.
 
-#### Q. In `enrolment(student, subject, teacher)`, each teacher teaches exactly one subject, so `teacher → subject`, but a teacher has many students. What is the lowest normal form this relation fails?
+#### Q. Customers get advice. In `advice(customer, topic, adviser)` the key is `(customer, topic)`, and every adviser knows exactly one topic. Which is the lowest normal form that this table violates?
 
-* [ ] Second normal form (2NF)
-* [ ] Third normal form (3NF)
-* [x] Boyce–Codd normal form
-* [ ] First normal form (1NF)
+* [ ] Second normal form
+* [ ] Third normal form
+* [x] Boyce-Codd normal form
+* [ ] Fourth normal form
 
-> **Explanation:** Every attribute belongs to a candidate key, so 3NF's prime-attribute exception is met. BCNF requires every determinant to be a superkey, and `teacher` is not.
+> **Explanation:** The adviser determines the topic, but the adviser is not a key. Third normal form lets this pass because `topic` is part of a key. Boyce-Codd normal form does not: whatever determines something must be a key or contain one. Otherwise an `UPDATE` can give one adviser two topics.
 
-#### Q. The enrolment relation is split into `(teacher, subject)` and `(student, teacher)`. What is the main cost of this BCNF decomposition?
+#### Q. The table `advice` is cut into `advisers(adviser, topic)` with the key `adviser`, and `advised(customer, adviser)`. Which rule can no key check any more?
 
-* [ ] The join can invent false teacher–subject pairs
-* [x] One-teacher-per-subject needs a cross-table rule
-* [ ] Each student's name must now be stored twice
-* [ ] The split loses each student's teacher assignment
+* [ ] An adviser knows exactly one topic
+* [ ] An adviser appears only once in `advisers`
+* [ ] A customer has the same adviser only once
+* [x] A customer has only one adviser for each topic
 
-> **Explanation:** The split is lossless, but the simple keys no longer stop Alice having two Databases teachers. This is why dependency preservation matters alongside losslessness.
+> **Explanation:** The customer now stands in one table and the topic in the other, so Alice can get two advisers for SQL. The cut loses no rows, but it does not preserve this dependency. If you need both rules, keep the topic in the table and guard it with a foreign key over `(adviser, topic)`.
 
-#### Q. A customer's preferred languages and favourite categories are independent lists stored together as `(customer, language, category)`. Which design follows fourth normal form?
+#### Q. Alice reads two languages and likes three subjects, and the two lists have nothing to do with each other. How many rows does she need in one table `(customer, language, subject)`, and how many in two separate tables?
 
-* [ ] Keep one table but make `category` nullable
-* [x] Store languages and categories in two separate tables
-* [ ] Concatenate languages into one column per customer
-* [ ] Add a surrogate key to the combined table
+* [ ] 3 rows, and 5 in two tables
+* [ ] 5 rows, and 6 in two tables
+* [x] 6 rows, and 5 in two tables
+* [ ] 6 rows, and 6 in two tables
 
-> **Explanation:** Independent multivalued facts force a row for every language/category pairing. Separating them removes those repeated combinations. If the lists were not independent, the split would invent preferences.
+> **Explanation:** Every language needs a row with every subject, which makes $2 \cdot 3 = 6$ rows. Two tables need $2 + 3 = 5$. A third language costs three rows in the first design and one in the second. Fourth normal form asks for the cut, but only if the lists are really independent.
 
-#### Q. Approved triples are `(S1, P1, J1)`, `(S1, P2, J2)` and `(S2, P1, J2)`. If you store only the three pairwise projections and join them back, which unapproved triple appears?
+#### Q. The four rows of `sales` are cut into `placed(order_id, customer_id)` and `bought(customer_id, product_id, copies)`. A join over `customer_id` returns seven rows. What has been lost?
 
-* [ ] `(S2, P2, J1)`
-* [x] `(S1, P1, J2)`
-* [ ] `(S2, P1, J1)`
-* [ ] `(S1, P2, J1)`
+* [x] The knowledge which purchase belongs to which order
+* [ ] Three of the original rows, which must be loaded again
+* [ ] Nothing, a `DISTINCT` in the join removes the surplus
+* [ ] The rule that every order has exactly one customer
 
-> **Explanation:** The pairs `(S1, P1)`, `(S1, J2)` and `(P1, J2)` all exist, so the join creates a spurious tuple. 5NF analysis checks whether a multiway relationship really decomposes.
+> **Explanation:** Alice's two orders are combined with all three of her purchases, and three of these combinations never happened. Too many rows are a loss too, because nobody can tell the true ones from the false ones. `DISTINCT` does not help, since the false rows are all different.
 
-#### Q. What makes a decomposition lossless?
+#### Q. You cut one table into two. Which condition guarantees that a join gives back exactly the old rows?
 
-* [ ] Every table keeps the original primary key
-* [x] Rejoining yields exactly the original facts
-* [ ] No column appears in more than one piece
-* [ ] Every piece has the same number of rows
+* [ ] Each column of the old table is in one of the parts
+* [ ] Both parts have as many rows as the old table
+* [ ] No column of the old table occurs in both parts
+* [x] The common columns are a key of at least one part
 
-> **Explanation:** A lossless split loses no facts and adds no false combinations when rejoined. Splitting names and emails into tables with no reliable link would fail this test.
+> **Explanation:** `purchases` and `people` share `customer_id`, which is the key of `people`, so each purchase finds exactly one person. That all columns are still there is not enough: `placed` and `bought` have them all and return seven rows instead of four.
 
-#### Q. A sample table shows every book with exactly one author. What can you conclude about the dependency `book_id → author_id`?
+#### Q. Suppliers may deliver certain books to certain branches. Allowed are `(Lee, 10, North)`, `(Lee, 20, South)` and `(Rao, 10, South)`. You store only the three tables of pairs and join them. Which triple appears that nobody has allowed?
 
-* [ ] It holds, because the sample has no counterexample
-* [x] Nothing yet: dependencies come from business rules
-* [ ] It holds only after you add a unique index
-* [ ] It never holds for many-to-many data
+* [ ] `(Rao, 20, North)`
+* [x] `(Lee, 10, South)`
+* [ ] `(Rao, 10, North)`
+* [ ] `(Lee, 20, North)`
 
-> **Explanation:** A sample without contradictions does not prove a rule. Ask the business whether co-authored books are forbidden before designing around it.
+> **Explanation:** The pairs (Lee, 10), (Lee, South) and (10, South) all exist, each from a different triple, and the join puts them together. Fifth normal form asks whether a table of triples may be replaced by its pairs. Here it may not.
 
-#### Q. To speed up order pages, you add a stored `total_cents` column to `orders`. What new responsibility does this create?
+#### Q. The big shop has a million orders and all useful indexes. For which page does a stored copy, such as a column with the total of each order, save the most work?
 
-* [ ] Every read must recompute the total to verify it
-* [x] Every write to order lines must also update the total
-* [ ] The `order_items` table can now be dropped
-* [ ] The total must be indexed to be correct
+* [x] The ten largest orders of all time
+* [ ] One order with its books and its customer
+* [ ] The name and the address of one customer
+* [ ] The seven orders of Alice, newest first
 
-> **Explanation:** A stored aggregate is a second representation of a calculation. Every path that changes line items must maintain it, or a drift-detection and rebuild process must exist.
+> **Explanation:** The size of an order is written down nowhere, so PostgreSQL has to add up 1.8 million lines: 16,578 pages, against 13 with a stored total and an index on it. One order with its books costs 16 pages, and 4 with a copy. A copy pays when you search, sort or add up by something that no table contains.
 
-#### Q. A denormalized summary is maintained by a periodic background job instead of in the writing transaction. What must readers accept?
+#### Q. Order 102 has a stored total of 2,400 cents. Program A adds a line for 2,500 and program B at the same moment one for 1,800. Each inserts its line, adds up all lines that it sees, and writes the sum into `orders`. A commits first, after B has already added up. Which total is stored in PostgreSQL at Read Committed?
 
-* [ ] Writes to the source table are blocked during refresh
-* [x] They may see values older than the source data
-* [ ] The summary can never drift from the source
-* [ ] The source table must become read-only
+* [ ] 2,400
+* [x] 4,200
+* [ ] 4,900
+* [ ] 6,700
 
-> **Explanation:** Background refresh trades freshness for cheaper writes. Record refresh progress and agree on how much staleness is acceptable.
+> **Explanation:** B could not see A's line, because A had not committed when B added up. B then waits for the row of the order and writes $2400 + 1800 = 4200$ over A's 4,900. The real sum is 6,700. No statement failed, and nobody gets a message.
 
-#### Q. A report joining orders and lines is slow. What do the notes recommend before adding a denormalized copy?
+#### Q. Two programs may add lines to the same order at the same moment. Which statement keeps the stored total right in PostgreSQL, without any other precaution?
 
-* [ ] Convert the whole schema to a document store
-* [x] Inspect the plan, indexes and rows actually read
-* [ ] Duplicate the line columns into `orders`
-* [ ] Add an application cache in front of every query
+* [x] `UPDATE orders SET total_cents = total_cents + 1800 WHERE order_id = 102;`
+* [ ] `UPDATE orders SET total_cents = 4200 WHERE order_id = 102 AND total_cents < 4200;`
+* [ ] `UPDATE orders SET total_cents = (SELECT sum(quantity * unit_price_cents) FROM order_items WHERE order_id = 102) WHERE order_id = 102;`
+* [ ] `UPDATE orders SET total_cents = 4200 WHERE order_id = 102;`
 
-> **Explanation:** A suitable index or a smaller result can remove the bottleneck without duplicating data. Denormalization should be justified by measurement and documented with its authoritative source.
+> **Explanation:** An `UPDATE` that adds the difference works with the latest version of the row, even if it had to wait for another program. A sum that was calculated before the wait does not contain the other line. The alternative is to lock the order with `SELECT ... FOR UPDATE` before touching its lines.
 
-#### Q. With SQLite foreign keys enabled, what happens to staff rows when their department is deleted?
+#### Q. For the sake of an index each line should also carry the day of its order. How can the database itself make sure that the copy never differs from `orders.order_date`?
 
-```sql
-CREATE TABLE staff (
-    staff_id INTEGER PRIMARY KEY,
-    department_id INTEGER REFERENCES departments(department_id)
-        ON DELETE SET NULL,
-    name TEXT NOT NULL
-);
-```
+* [ ] With a `CHECK` that looks the day up in `orders`
+* [ ] With a generated column that reads it from `orders`
+* [ ] With a `UNIQUE` over `(order_id, order_date)` in the lines
+* [x] With a foreign key over `(order_id, order_date)`
 
-* [ ] They are deleted along with the department
-* [x] They stay, with `department_id` set to `NULL`
-* [ ] The department delete is rejected with an error
-* [ ] They keep the old ID, which now dangles
+> **Explanation:** The foreign key refers to a unique pair in `orders`, so a line with another day is refused, and `ON UPDATE CASCADE` carries a correction over. A `CHECK` in PostgreSQL may not contain a subquery, and a generated column sees only its own row. That makes it right for the price of a line, `quantity * unit_price_cents`.
 
-> **Explanation:** `SET NULL` retains the employee but removes the reference, which requires the column to be nullable. `CASCADE` would delete the staff rows; `RESTRICT` would reject the delete.
+#### Q. `settings` refers to `customers` with `ON DELETE CASCADE`, and `reviews` with `ON DELETE SET NULL`. Carol has settings and one review but no orders. What is left after her row in `customers` is deleted?
 
-#### Q. Why might `ON DELETE CASCADE` from `customers` to `orders` be the wrong choice?
+* [ ] Her settings, without a customer
+* [x] Her review, without a customer
+* [ ] Her settings and her review
+* [ ] Neither settings nor review
 
-* [ ] Cascades are not supported on foreign keys
-* [x] It could erase order history needed for accounting
-* [ ] It makes every customer insert much slower
-* [ ] It prevents any customer from ever being deleted
+> **Explanation:** `CASCADE` deletes the row that refers to her, `SET NULL` keeps it and empties the reference. That fits the meaning: nobody misses the settings, but a review is worth something without its author. The column of the reference must allow `NULL` for this.
 
-> **Explanation:** Cascade should be chosen because dependent rows are meant to disappear, not to silence a foreign-key error. Historical orders often need retention or anonymization instead.
+#### Q. Alice has settings (`ON DELETE CASCADE`) and two orders, whose foreign key has no `ON DELETE` clause. What does `DELETE FROM customers WHERE customer_id = 1;` do?
 
-#### Q. In SQLite, a child row's foreign key is declared `DEFERRABLE INITIALLY DEFERRED`. Inside one transaction you insert the child, then its parent, then commit. What happens?
+* [ ] It fails, but her settings are already gone
+* [ ] It deletes Alice, her settings and her orders
+* [ ] It deletes Alice and leaves two orders of nobody
+* [x] It fails, and her settings are still there
 
-* [ ] The child insert fails immediately
-* [x] The commit succeeds because the reference is valid at commit
-* [ ] The commit succeeds even if the parent is never inserted
-* [ ] SQLite ignores the deferral and rejects the commit
+> **Explanation:** Without a clause the deletion is refused as long as an order refers to her, and a statement that fails takes back everything it has done. That is the right setting for orders, which have to be kept for the accounts. To forget a customer with orders, remove the name and the address and keep the row.
 
-> **Explanation:** Deferral moves the check to commit time. Without the parent insert, the commit itself would fail.
+#### Q. In SQLite a foreign key is declared `DEFERRABLE INITIALLY DEFERRED`. In one transaction you insert an order line, then the order that it refers to, and then you commit. What happens?
 
-#### Q. A cinema has `UNIQUE (screening_id, seat_number)`. Which booking is rejected after `(100, 'A1')` is stored?
+* [ ] The first `INSERT` fails, since the order is missing
+* [x] All of it succeeds, the check happens at `COMMIT`
+* [ ] The `COMMIT` fails, since the sequence was wrong
+* [ ] It succeeds, and would do so without the order too
 
-* [ ] `(101, 'A1')`
-* [ ] `(100, 'A2')`
-* [x] `(100, 'A1')`
-* [ ] `(102, 'B7')`
+> **Explanation:** A deferred constraint is checked at the end of the transaction. In between the line may be without an order. If the order never came, the `COMMIT` would fail. PostgreSQL knows the same words; MySQL checks foreign keys at once.
 
-> **Explanation:** The pair must be unique, not each column on its own. Seat A1 can be booked for other screenings.
+#### Q. The table of sign-ups for a reading evening has `UNIQUE (evening_id, seat)`. Whoever is on the waiting list has `NULL` in `seat`. How many people can wait for the same evening in PostgreSQL, MySQL and SQLite?
 
-#### Q. An application checks "is this seat free?" and then inserts a booking. Why does the notes' design still rely on a unique constraint?
+* [ ] Nobody, `UNIQUE` implies `NOT NULL`
+* [ ] One, a second `NULL` is a duplicate
+* [ ] As many as there are seats
+* [x] Any number, two `NULL`s do not collide
 
-* [ ] Constraints always run faster than any `SELECT`
-* [x] Two clients can both pass the check before either inserts
-* [ ] The check cannot read uncommitted rows of its own
-* [ ] Unique constraints also lock the whole bookings table
+> **Explanation:** `NULL` means "not known", and two unknown values are not regarded as equal. So each seat can be given away once, and the waiting list has no limit. The same friendliness is a trap where a value should be there: then add `NOT NULL`.
 
-> **Explanation:** A check followed by a write races with concurrent writers. The database rule is evaluated for every insert, so only one booking for the pair can succeed.
+#### Q. Before it creates an account, the website looks whether the email address is already in use. Why does the table still need `UNIQUE (email)`?
 
-#### Q. Which kind of integrity does `CHECK (price_cents >= 0)` protect?
+* [x] Two requests can both look before either of them inserts
+* [ ] A constraint is always faster than a `SELECT` with an index
+* [ ] A `SELECT` cannot see rows of transactions that have ended
+* [ ] Without it the foreign key in `orders` could not be created
 
-* [ ] Entity integrity
-* [ ] Referential integrity
-* [x] Domain integrity
-* [ ] Business integrity
+> **Explanation:** Between the look and the insert another process can do the same thing. The website is also not the only program that writes: there are imports and people with a console. The constraint is checked for every insert, whoever makes it. The look before is still good for a friendly message.
 
-> **Explanation:** Domain integrity limits an attribute's allowed values. Entity integrity concerns unambiguous identifiers, referential integrity valid relationships, and business integrity larger multi-row invariants.
+#### Q. In SQLite the shop's column is `stock INTEGER NOT NULL CHECK (stock >= 0)`, and the table is not `STRICT`. What happens to a product with the stock `'many'`?
 
-#### Q. In an ordinary (non-`STRICT`) SQLite table, what happens when you insert `'abc'` into an `INTEGER` column?
+* [ ] It is refused because `'many'` is not a number
+* [ ] It is stored with the stock 0
+* [x] It is stored with the text `'many'`
+* [ ] It is stored with `NULL` as the stock
 
-* [ ] It is rejected with a datatype mismatch
-* [x] It is stored as text due to type affinity
-* [ ] It is silently converted to the integer 0
-* [ ] It is stored as `NULL` instead
+> **Explanation:** In SQLite the type of a column is a preference, not a rule. A text that does not look like a number stays a text, and since any text counts as greater than any number, even the `CHECK` lets it through. A `STRICT` table refuses it, and so does PostgreSQL.
 
-> **Explanation:** Ordinary SQLite tables use type affinity rather than strict enforcement. A `STRICT` table (SQLite 3.37+) rejects the value; PostgreSQL also rejects it.
+#### Q. A model can be conceptual, logical or physical. Which sentence belongs to the physical one?
 
-#### Q. In the conceptual, logical and physical design levels, which one does "index `orders.customer_id`" belong to?
+* [ ] An order belongs to exactly one customer
+* [x] There is an index on `orders.customer_id`
+* [ ] `orders` has a column `customer_id`, a foreign key
+* [ ] The shop knows a customer by the email address
 
-* [ ] Conceptual
-* [ ] Logical
-* [x] Physical
-* [ ] Requirements
+> **Explanation:** The conceptual model says what is true in the business, the logical one which tables express it, and the physical one how it lies in the files. An index can be added on any afternoon without a change to the tables or to a query. What an order is cannot.
 
-> **Explanation:** An index is an access-path decision for a particular engine. "An order has a customer" is conceptual, and "store `customer_id` as a foreign key" is logical.
+#### Q. The table `settings` uses `customer_id` as its primary key and at the same time as a foreign key to `customers`. How many rows of settings can Alice have?
 
-#### Q. A `customer_preferences` table uses `customer_id` as both its primary key and a foreign key to `customers`. What relationship does this implement?
+* [ ] Exactly one
+* [x] None or one
+* [ ] One or more
+* [ ] Any number
 
-* [ ] One-to-many
-* [x] One-to-zero-or-one
-* [ ] Many-to-many
-* [ ] Exactly one-to-one
+> **Explanation:** A key cannot occur twice, so there cannot be a second row. But nothing demands that there is a first one: Alice may never have told the shop which language she wants. If every customer needed settings, the columns could stand in `customers` as `NOT NULL`.
 
-> **Explanation:** The primary key prevents a second preference row for a customer, and the foreign key requires the customer to exist. Nothing forces every customer to have a preference row.
+#### Q. An order lists several books, and a book occurs in several orders. Where does the shop write down which book is in which order?
 
-#### Q. Orders can contain many products, and products appear in many orders. How is this represented relationally?
+* [ ] In a column `product_ids` of `orders`
+* [ ] In a column `order_id` of `products`
+* [x] In a table with one row per order and book
+* [ ] In one column for each book in `orders`
 
-* [ ] A `product_ids` array column on `orders`
-* [x] A junction table like `order_items`
-* [ ] A foreign key from `products` to `orders`
-* [ ] A self-join on the `orders` table
+> **Explanation:** There is no room on either side, because the number of partners is not known. The relationship gets a table of its own, `order_items`. It is also the only right place for facts about the pair: how many copies, and at which price.
 
-> **Explanation:** A junction table records each order–product association as its own row, here with quantity and purchase price. Its composite key `(order_id, line_number)` identifies each line.
+#### Q. The owner says that every order lists at least one book. The tables of the shop have all their foreign keys. What happens to an order without lines?
 
-#### Q. Which rule can a foreign key from `order_items` to `orders` not enforce on its own?
+* [ ] The foreign key of `order_items` refuses it
+* [ ] The primary key of `order_items` refuses it
+* [x] It is stored, since no rule speaks about it
+* [ ] It is stored, but no query can return it
 
-* [ ] Each item refers to an existing order
-* [x] Every completed order has at least one item
-* [ ] An item cannot point to a missing order ID
-* [ ] Deleting an order affects its items
+> **Explanation:** A foreign key can demand that a line belongs to an order. It cannot demand that an order has a line. Such a rule needs a second, deferred foreign key from the order to its first line, or a transaction that every program goes through.
 
-> **Explanation:** A foreign key checks that referenced rows exist. "At least one item" involves several rows and the checkout workflow, so it needs a deliberate implementation.
+#### Q. "The page of an evening must be fast." Which version of this sentence can be tested before the opening?
 
-#### Q. Which performance requirement is testable enough to guide design?
+* [ ] All queries behind the page use an index, and none reads a whole table
+* [ ] The page is at least as fast as the pages of comparable bookshops
+* [ ] On average the page takes less than 200 ms on a normal working day
+* [x] With 50,000 customers and 10 requests per second, 95 of 100 requests take under 200 ms
 
-* [ ] "Order history pages should always feel fast to customers."
-* [x] "95% of order-history requests finish in 200 ms at 500 req/s."
-* [ ] "The database should scale well as the business grows."
-* [ ] "Queries should use indexes wherever that is possible."
+> **Explanation:** A requirement that can be measured names the size of the data, the load, a limit and a share of the requests. An average hides the slow ones, and "normal" is not a number. Whether an index is used is a means and not what the visitor notices.
 
-> **Explanation:** A useful target names the latency, the proportion of requests and the expected traffic. "Fast" or "scales well" cannot be evaluated or tested.
+#### Q. In PostgreSQL 100,000 calendars were sold at 19.99 dollars. `SELECT sum(price)` returns `1.9998366e+06`, which is 836.60 dollars too much. Which type does the column have?
+
+* [x] `real`
+* [ ] `numeric(10, 2)`
+* [ ] `integer`, in cents
+* [ ] `money`
+
+> **Explanation:** A `real` keeps a binary number with about six decimal digits, and 19.99 has no exact form in it. Each single price looks right, and the errors add up. Money is counted, not measured: store whole cents in an integer or use `numeric`. Both return exactly 1,999,000 dollars here.
+
+#### Q. Alice orders at 20:30 in New York. What does PostgreSQL keep in a column of the type `timestamptz`?
+
+* [ ] The time 20:30 and the name `America/New_York`
+* [ ] The time 20:30 and the offset of five hours
+* [ ] The time 20:30, and the zone of the server
+* [x] The moment in UTC, and no time zone at all
+
+> **Explanation:** In spite of its name the type stores no zone. It converts to UTC when storing and to the zone of the reader when showing, so an accountant in Berlin sees 02:30 on the next day. That is right for things that have happened. For a future event store the local time and the name of the zone.
+
+#### Q. PostgreSQL has `email` as `UNIQUE`, and `alice@example.com` is stored. How many of these three are accepted as new addresses: `'Alice@example.com'`, `'alice@example.com '` (with a space at the end) and `'alice@example.com'`?
+
+* [ ] None
+* [ ] One
+* [x] Two
+* [ ] Three
+
+> **Explanation:** `UNIQUE` compares the texts exactly, so a capital letter or a space makes a new address, and Alice has three accounts. Decide on one form and let the database guard it, for example with `CREATE UNIQUE INDEX one_account ON customers (lower(trim(email)));`.
+
+#### Q. In PostgreSQL `parcels` has a foreign key over `(order_id, order_date)` to `orders`. There is no order 999. What happens to a parcel with the values `(999, NULL)`?
+
+* [x] It is accepted, since one column of the key is empty
+* [ ] It is refused, since there is no order with this number
+* [ ] It is refused, since a foreign key never allows `NULL`
+* [ ] It is accepted, and the order 999 is created with it
+
+> **Explanation:** By default a foreign key over several columns is not checked as soon as one of them is `NULL`. `MATCH FULL` forbids the half-empty key. The simplest protection is `NOT NULL` on both columns, and to leave it out only where you can say what the gap means.
+
+#### Q. The four tables of the shop are created in PostgreSQL with their primary keys, foreign keys and the `UNIQUE` email address, but without any `CREATE INDEX`. Which search has no index to use?
+
+* [ ] The customer with the address `bob@example.com`
+* [ ] The order with the number 103
+* [ ] The lines of the order 103
+* [x] The orders of the customer 2
+
+> **Explanation:** Primary keys and `UNIQUE` bring an index, because the database could not check them otherwise, and `(order_id, line_number)` begins with the order. A foreign key brings none in PostgreSQL and SQLite; MySQL creates one. Without it, deleting a customer reads all orders as well.
+
+#### Q. The column `came` shall record who really appeared at a reading evening. Which definition also gives the right answer on the day before the evening?
+
+* [ ] `came BOOLEAN NOT NULL DEFAULT false`
+* [ ] `came BOOLEAN NOT NULL DEFAULT true`
+* [x] `came BOOLEAN`, with `NULL` until it is known
+* [ ] `came TEXT NOT NULL DEFAULT ''`
+
+> **Explanation:** There are three answers: yes, no, and not known yet. With `DEFAULT false` everybody has already failed to come on the day before. This is one of the cases in which you can say in one sentence what the gap means, and then `NULL` is the honest value.

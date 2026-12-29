@@ -1,231 +1,114 @@
 # Partitioning vs. Sharding
 
-**Partitioning** divides a logical dataset into pieces. **Sharding** places horizontal pieces on separate nodes or clusters and introduces distributed routing and coordination. They are not mutually exclusive terms: a sharded system may also use date partitions inside each shard. The operational boundary—one engine versus multiple independently failing participants—is usually the useful comparison.
+The table with the million orders has become a burden, and in the meeting there are two proposals. One colleague wants to cut it into years. The other wants to spread the customers over four servers. Both say "we divide the table", and both draw the same picture on the whiteboard.
 
-## Partitioning
+The difference is where the parts are. **Partitioning** divides a table inside one server: the parts are separate files, but they share one processor, one log, one transaction and one point of failure. **Sharding** puts the parts on several servers, which share nothing. How each is done is told in the notes on [partitioning](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/02_partitioning.md) and [sharding](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/03_sharding.md). Here we give both the same work and compare.
 
-Before diving into syntax or strategies, picture a single table stretching far beyond your screen. By splitting that table into *partitions* the database can prune irrelevant chunks during a query and treat maintenance tasks like backups or index rebuilds piece-by-piece rather than all-at-once. Think of it as shelving volumes in a giant library rather than piling every book on one table.
+## Two questions, four designs
 
-```
-┌─────────────────────────────┐
-│        big_sales            │
-│ ─────────────────────────── │
-│  2023-01-…  ▸ Partition p23 │
-│  2024-01-…  ▸ Partition p24 │
-│  2025-01-…  ▸ Partition p25 │
-└─────────────────────────────┘
-```
+The orders exist in four designs now: as one table, as a table with one part for each year, on four servers by a hash of the customer, and on four servers that each have parts for the years. Every one of these tables has an index on the customer and none on the date. We ask each design for all orders of Alice and for the number of orders on Christmas Eve, and count the pages of 8 kB that PostgreSQL reads. The program is [`four_designs.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/06_distributed_databases/four_designs.py).
 
-### How the Database Decides Where a Row Lands
-
-Although every engine offers its own bells and whistles, five patterns dominate:
-
-* Range partitioning slices by continuous spans such as dates or ID intervals, ideal when queries naturally filter by that range.
-* List partitioning corrals discrete categories—for example, country codes or product tiers—into their own sections.
-* Hash partitioning sends each row through a hash function, scattering hot spots and keeping partitions roughly the same size.
-* MySQL KEY partitioning uses an engine-supplied hash over selected columns. Uniqueness across partitions depends on supported key constraints; it is not a consequence of partitioning alone.
-* Composite partitioning layers one technique atop another (range → hash is common) for workloads with multiple access patterns.
-
-Mathematically you can model a simple range splitter with
-
-$$
-partition_{id} =
-\left\lfloor
-  \frac{row_{value}-\min}{\Delta}
-\right\rfloor$$
-
-where $\Delta$ is the chosen interval width.
-
-### Hands-On: PostgreSQL Range Partitioning
-
-Let's take a look at some examples:
-
-**Create the parent (partitioned) table**
-
-```sql
-CREATE TABLE orders (
-  id         bigint,
-  order_date date,
-  amount     numeric
-) PARTITION BY RANGE (order_date);
+<!-- run: postgres big -->
+```console
+$ python -m shards 4
+shard 1 runs on 127.0.0.11
+shard 2 runs on 127.0.0.12
+shard 3 runs on 127.0.0.13
+shard 4 runs on 127.0.0.14
+$ python -m shards load
+$ python -m four_designs
+pages read                                one server                  four servers
+                                one table    by year      one table        by year
+all orders of Alice                    10         16          1 x 9         1 x 13
+orders on Christmas Eve 2025        6,370      2,562      4 x 1,593        4 x 641
 ```
 
-**psql output:**
+![For each of the four designs a rectangle that is divided into its parts. The parts that must be searched are colored. For Alice these are all years but only one server, for Christmas Eve only one year but all servers](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/06_distributed_databases/04_partitioning_vs_sharding_designs.svg)
 
-```
-CREATE TABLE
-```
+Start with Christmas Eve. Without an index on the date the single table is read from the first to the last page. The parts help at once: 2023 and 2024 cannot contain the day and are skipped, and 40% of the pages remain. Four servers read as many pages together as one did, but each of them only a quarter, and all at the same time. With both, each server reads a tenth of the original table.
 
-* By specifying `PARTITION BY RANGE (order_date)`, you tell PostgreSQL that `orders` won’t store rows itself but will route them to child tables based on the `order_date` value.
-* The parent holds partition metadata, not table rows. An insert is routed to a matching child; it fails if no partition accepts the row and no suitable default partition exists.
-* Useful when your data has a natural order (e.g., time series), so you can group rows into contiguous non‐overlapping spans—improving manageability and performance.
+For Alice it is the other way round. The parts make her page *more* expensive, 16 pages instead of 10, since her orders may be in any year and three indexes have to be searched instead of one. The four servers do not make it cheaper either. What they change is that the other three are not disturbed.
 
-**Define a specific partition for the year 2025**
+So neither method makes a good query much faster. Parts save work for questions that name the date. Shards do not save work but distribute it, and only for questions that name the customer do they distribute it well. An index on the date would have answered the question of Christmas Eve better than any of them.
 
-```sql
-CREATE TABLE orders_2025
-  PARTITION OF orders
-  FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+## One server dies
+
+The second difference does not show in any plan. We kill the third of the four servers, and then 1,000 customers try to buy something:
+
+```console
+$ python -m shards kill 3
 ```
 
-**psql output:**
+```python
+import psycopg
+from shards import address, place
 
+def buy(customer):
+    shard = place(customer) % 4 + 1
+    try:
+        with psycopg.connect(host=address(shard), user="shop", dbname="shop") as db:
+            db.execute("INSERT INTO orders VALUES (%s, %s, '2026-01-02', 'open')", [1_000_000 + customer, customer])
+        return True
+    except psycopg.OperationalError:
+        return False
+
+print(sum(buy(customer) for customer in range(1, 1001)), "of 1,000 customers could buy")
 ```
-CREATE TABLE
-```
-
-* `orders_2025` is now a real table that will physically contain all rows whose `order_date` ≥ 2025-01-01 and < 2026-01-01.
-* The `FROM` value is inclusive, the `TO` value is exclusive. This ensures partitions don’t overlap and every date is covered exactly once (assuming you add adjacent ranges).
-* From here on, any insertion like
-
-```sql
-INSERT INTO orders (id, order_date, amount)
-VALUES (123, '2025-05-05', 49.95);
-```
-
-will go straight into `orders_2025` without touching other partitions.
-
-**Verify partition pruning with an `EXPLAIN`**
-
-```sql
-EXPLAIN SELECT * FROM orders WHERE order_date = '2025-05-05';
+```text
+753 of 1,000 customers could buy
 ```
 
-**psql output:**
-
-```
-->  Seq Scan on orders_2025  (cost=0.00..35.50 rows=5 width=...)
-```
-
-* Instead of scanning every partition in turn, PostgreSQL’s planner “prunes” away all that don’t match the `WHERE` clause at plan time.
-* You see only `orders_2025` in the plan, proving that lookups on `orders` automatically get optimized to target just the relevant partition.
-* Partition pruning can drastically reduce I/O and CPU work, especially when you have many partitions (e.g., one per month or year).
-
-| Keyword / Option           | Meaning                                              | Typical Use-Case                                             |
-| -------------------------- | ---------------------------------------------------- | ------------------------------------------------------------ |
-| `PARTITION BY RANGE (...)` | Chooses range strategy and the column(s)             | Time-series or numeric intervals                             |
-| `FOR VALUES FROM () TO ()` | Declares the lower-inclusive, upper-exclusive bounds | Adjacent partitions must not overlap                         |
-| `DEFAULT PARTITION`        | Catch-all for rows that fit no explicit slice        | Shields you from insert errors when ranges lag behind growth |
-
-### Why Teams Embrace Partitioning
-
-Query latency drops because only relevant partitions are scanned. Maintenance windows shrink: vacuuming a quiet 2022 table can happen while 2025 receives writes. Resource allocation becomes flexible; you might place cold partitions on slower disks. Even fault isolation improves—a corrupt partition rarely topples the rest of the schema.
-
-## Sharding
-
-While partitioning rearranges furniture within one house, sharding is more like buying extra houses in new neighborhoods. Each *shard* is a full database instance containing a subset of the rows, and together they form a loose federation under the application layer.
-
-```
-                ┌───────────────┐
-     Client  ►  │ Router / API  │
-                └────┬───┬──────┘
-                     │   │
-        ┌────────────┘   └────────────┐
-   ┌─────────────┐               ┌─────────────┐
-   │  Shard A    │               │  Shard B    │   …
-   │ users 1-N/2 │               │ users N/2+1 │
-   └─────────────┘               └─────────────┘
+```console
+$ python -m shards start 3
+$ python -m shards stop
 ```
 
-### Motivations That Push Teams Toward Shards
+Three quarters of the customers have noticed nothing. If the one server with the partitioned table dies, nobody can buy anything. On the other hand, four machines fail four times as often as one, and any question about the whole shop fails as soon as one of them is missing. Neither method is protection against failure. For that you need a [copy](https://github.com/djeada/Databases-Notes/blob/main/notes/09_database_replication/01_intro_to_replication.md) of the server, or of each of the four.
 
-A single server inevitably runs out of CPU, memory, or I/O bandwidth. By sprinkling data across multiple machines the system gains horizontal scalability. Query throughput rises because shards answer requests in parallel. Resilience improves as well; if shard B disappears during a nightly redeploy shard A soldiers on, keeping part of the application available.
+## What you give up
 
-### Popular Strategies for Splitting the Data
+Partitioning takes away very little, because everything still happens in one database. A transaction may touch all parts, a join works as before, and a dump contains everything. There is one real restriction: a [unique key must contain the column](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/02_partitioning.md) by which the table is divided. And it can be undone with a few statements.
 
-* Range-based sharding collects logically adjacent rows (for example, user IDs 1–1 000 000) on the same host, which simplifies range queries at the cost of potential hot shards.
-* Hash-based sharding feeds the sharding key through a hash and assigns modulo-based buckets, making load nicely uniform but scattering neighbor records.
-* Directory-based sharding stores a mapping table (often called a *lookup service*) telling the router exactly where each key lives, favoring flexibility over pure mathematical routing.
+Sharding takes away what one database guarantees. Unique numbers, foreign keys, transactions and joins stop at the border of a server, and beyond it your program or a [protocol between servers](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/01_distributed_database_systems.md) is responsible. The choice of the key is hard to correct, and four servers want to be watched, updated and backed up.
 
-### Hands-On: MongoDB Hash Sharding
+## Which one?
 
-Below you’ll see each shell command, the trimmed MongoDB response, and an expanded explanation—still in a single‐level list for clarity.
+Ask what hurts, and not how big the table is.
 
-**Enable sharding on the target database**
+| What hurts | What helps |
+| --- | --- |
+| A query reads too many rows | an [index](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/02_indexing_strategies.md), then partitioning |
+| Deleting old rows takes hours and leaves holes | partitioning by date, then dropping a part |
+| `VACUUM` of one huge table never comes to an end | partitioning |
+| Too many readers | copies |
+| The shop must survive the death of a machine | copies |
+| More writes than one machine can take | sharding |
+| More data than one machine can hold or restore in time | sharding |
+| Data has to stay in its country | sharding by country |
 
-```js
-sh.enableSharding("ecommerce");
-```
+They do not exclude each other. The last design of our table is the usual one in a big system: the hash of the customer chooses the server, and there the year chooses the part. The two keys solve two problems. The customer distributes the work, and the date keeps it small and lets each server throw away 2023 in a moment.
 
-**Shell output:**
+If you begin with partitioning, choose the parts for the problem of today and do not think of them as shards for tomorrow. Parts by year would be terrible shards, because all new orders go to the same one.
 
-```json
-{ "ok" : 1 }
-```
+## Questions
 
-* This tells the cluster’s config servers that the `ecommerce` database is now eligible to have its collections distributed across shards.
-* Existing collections remain untouched until you shard them explicitly.
-* You must enable sharding on a database before you can shard any of its collections.
+<details>
+<summary>1. The first colleague says: "Then let us make 16 parts by a hash of the customer. That is halfway to sharding, and it also makes Alice's page faster." Is he right?</summary>
 
-**Shard a specific collection using a hashed key**
+Alice's page reads one part and one smaller index, which may save one page of ten. She will not notice. For all other questions there are now 16 indexes to search, and old orders can no longer be dropped by year. It does prepare for sharding, because a whole part can be moved to another server later, but that is worth it only if the day is near.
 
-```js
-sh.shardCollection("ecommerce.orders", { "user_id" : "hashed" });
-```
+</details>
 
-**Shell output:**
+<details>
+<summary>2. The orders are on four servers with parts for the years. Which parts are read for the orders that Alice has placed in 2025?</summary>
 
-```json
-{ "collectionsharded" : "ecommerce.orders", "ok" : 1 }
-```
+One of the twelve. The hash of the customer names the server, and the date names the part. The query has to contain both conditions, though. If the program only says `customer_id = 1` and filters the year itself, three parts are read.
 
-* By choosing `{ user_id: "hashed" }`, you tell MongoDB to compute a hash of each document’s `user_id` field and use that to assign it to a chunk.
-* The system splits the key’s hash space into multiple chunks (default 2 per shard initially) to start distributing data.
-* As data grows, the balancer process will migrate chunks among shards to even out storage and load.
+</details>
 
-* **Inspect how data is distributed across shards**
+<details>
+<summary>3. A table grows by 2 GB per day and only the last 30 days are ever used. The server writes without trouble. Partition or shard?</summary>
 
-```js
-db.orders.getShardDistribution();
-```
+Partition by day. Each night one part is added and the oldest one is dropped, which takes a moment and leaves no holes. The table then stays at about 60 GB for ever, which one server can easily hold. Sharding would divide a problem that no longer exists.
 
-**Shell output:**
-
-```
-Shard shard0000: 45% data
-Shard shard0001: 55% data
-```
-
-* This utility reports the approximate percentage of documents or data size on each shard for the `orders` collection.
-* A near‐even split (45% vs 55%) confirms the hash function is effectively spreading user records across shards.
-* Use this periodically to catch hotspots; if one shard drifts too far in usage, you can trigger a manual rebalance or adjust chunk settings.
-
-| Flag / Parameter                 | What It Controls                                              | Insight                              |
-| -------------------------------- | ------------------------------------------------------------- | ------------------------------------ |
-| `"hashed"` in `shardCollection`  | Routing is based on the hash of the key rather than raw value | Avoids regional hot spots            |
-| `--chunkSize` in `mongos` config | Maximum chunk (sub-shard) size in MB                          | Smaller chunks migrate more smoothly |
-| `balancerStopped`                | Boolean to pause automatic rebalancing                        | Handy during peak traffic windows    |
-
-## Side-by-side comparison
-
-| Dimension | Local table partitioning | Sharding across nodes |
-|---|---|---|
-| Data location | Partitions managed by one database instance or coordinated engine | Partition owners spread across separate nodes; a routing layer locates them |
-| Primary benefit | Pruning, retention, and manageability of a large table | Distribute capacity and isolate some resource demands |
-| Transaction scope | Often supported within the same engine's normal transaction model | Cross-shard transactions require engine support or application coordination; **not every operation needs 2PC** |
-| Failure behavior | The database can still be one failure domain | Individual shards can fail independently; availability depends on replication and routing |
-| Key constraint | Unique keys and partitioning rules may interact (engine-specific) | Global uniqueness, joins, and cross-shard invariants may need extra design |
-| Ongoing cost | Partition boundaries, metadata, pruning, and maintenance | Rebalancing, routing, multi-shard backups, fan-out, and operational overhead |
-
-**Neither technique guarantees lower latency.** A query without the relevant partition or shard key may still visit all pieces; a hot key may overload one shard even when total bytes are balanced.
-
-## Blending the Two
-
-Large platforms often partition *inside* every shard, marrying the easy pruning of partitions with the elastic headroom of shards. For example, an e-commerce company might hash-shard by user ID and range-partition each shard’s `orders` table by month, yielding fast user look-ups *and* swift archival of old months.
-
-## Choose using the bottleneck and failure model
-
-1. If the problem is **retention or scanning dated data on one engine**, prototype date partitioning and verify pruning with the engine's plan tool.
-2. If the problem is **total write capacity or storage beyond one node**, identify a routing key, estimate per-key skew, and test cross-shard reads before sharding.
-3. If the problem is **availability**, first specify replica placement, election, and failover behavior; sharding alone does not replicate a lost row.
-4. Before either migration, inventory primary/unique constraints, backup/recovery steps, and application queries that do not carry the chosen key.
-
-Monitor bytes **and** requests per partition or shard, hot keys, and migration latency. A single coefficient of variation of partition sizes does not reveal read hot spots or determine an automatic rebalance threshold.
-
-## Review questions
-
-1. In plain language, how does partition pruning differ from query routing in a sharded setup?
-2. When would list partitioning outperform hash partitioning, and why?
-3. What failure scenarios does sharding mitigate that partitioning alone cannot?
-4. How does the two-phase commit protocol address multi-shard transaction consistency?
-5. Imagine a write-heavy workload with seasonal spikes; sketch a hybrid design combining both techniques to tame those spikes.
+</details>

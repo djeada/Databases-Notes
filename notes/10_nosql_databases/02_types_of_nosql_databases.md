@@ -1,401 +1,229 @@
 # Types of NoSQL Databases
 
-NoSQL databases are commonly grouped by data model: key-value, document, wide-column, and graph. These categories describe how data is represented and accessed; they do **not** by themselves guarantee horizontal scalability, eventual consistency, low latency, or schema flexibility. Those properties depend on the specific product, deployment, indexes, workload, and consistency settings.
+Alice has ordered two copies of *Database Basics* and one of *SQL Practice*. That is order 101 of our small bookshop. Four databases store it, and each of them sees something else. The first sees a name and some bytes. The second sees a form with fields and lists. The third sees a row in the sorted history of a customer. The fourth sees dots and lines.
 
-The main types of NoSQL databases are:
+What a database sees decides what you can ask it. This is the best way to tell the families of NoSQL databases apart, better than the names of the products, which come and go. This note stores the same three orders four times, asks the same questions, and shows where each family stops.
 
-- **Key-Value Stores**
-- **Document Stores**
-- **Column-Family Stores**
-- **Graph Databases**
+![Order 101 in four families: a key with unreadable bytes, a document with nested fields, a partition of rows sorted by date, and a graph of customer, order and books](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/10_nosql_databases/02_types_of_nosql_databases_families.svg)
 
-## Key-Value Stores
+## Key-value: a name and a box
 
-Key-value stores manage data as a collection of key-value pairs, where the key is a unique identifier and the value is the data associated with that key. This model is analogous to a **dictionary** or hash table, providing a straightforward and efficient way to store and retrieve data.
+A **key-value store** works like a cloakroom. You hand in a thing and get it back for its number. In Redis:
 
-- The data model uses simple key-value pairs, where each key is unique within the dataset.
-- Performance is characterized by simple and fast data access, enabling rapid retrieval and storage operations.
-- Many key-value systems can distribute keys across nodes, but scaling behavior depends on key distribution, hot keys, replication, network cost, and the implementation.
-- Operations are optimized for read and write operations, making them ideal for scenarios requiring high-throughput and low-latency access.
-- The simplicity of the key-value model reduces the complexity of data management, making it easier to implement and maintain.
-
-### Use Cases
-
-- Key-value stores are ideal for caching frequently accessed data to enhance application performance and reduce latency. By storing data in memory, they enable quick retrieval without repeatedly querying the primary database.
-- They are used in session management to maintain user session information in web applications, ensuring seamless user experiences across multiple interactions.
-- Key-value stores handle application configuration settings, allowing dynamic updates and retrieval of configuration data without downtime.
-- They support real-time analytics by managing high-speed data ingestion and retrieval, making them suitable for scenarios where timely data processing is crucial.
-- These stores are utilized in leaderboard and counting systems, where quick increments and retrievals are necessary for maintaining rankings and counts.
-
-### Examples
-
-- **Redis** is an in-memory data structure store used as a database, cache, and message broker. Redis supports various data structures like strings, hashes, lists, sets, and sorted sets, providing versatility beyond simple key-value pairs.
-- **Riak** is a distributed NoSQL key-value data store that offers high availability, fault tolerance, and scalability. Riak is designed to handle large amounts of data with minimal downtime.
-- **Amazon DynamoDB** is a fully managed NoSQL database service that supports key-value and document data structures. DynamoDB provides seamless scalability, high availability, and integrates with other AWS services.
-
-### Sample Data
-
-- **Key**: `user123`, Value: `"John Smith"`
-- **Key**: `user456`, Value: `"Jane Doe"`
-- **Key**: `session789`, Value: `{"id": 789, "user": "John Smith", "timestamp": "2024-09-14T12:34:56Z"}`
-
-**Example Usage in Redis:**
-
-```bash
-# Set key-value pairs
-SET user123 "John Smith"
-SET user456 "Jane Doe"
-SET session789 '{"id":789,"user":"John Smith","timestamp":"2024-09-14T12:34:56Z"}'
-
-# Retrieve values
-GET user123  # Returns "John Smith"
-GET session789  # Returns {"id": 789, "user": "John Smith", "timestamp": "2024-09-14T12:34:56Z"}
+<!-- run: redis -->
+```text
+redis> SET order:101 '{"customer": "Alice", "items": [[10, 2], [20, 1]]}'
+OK
+redis> GET order:101
+"{\"customer\": \"Alice\", \"items\": [[10, 2], [20, 1]]}"
+redis> GET order:999
+(nil)
 ```
 
-Input key-value rows after the `SET` commands:
+The database finds the key through a hash table, no matter whether there are a thousand keys or a hundred million. What lies in the box is no concern of the database. It cannot tell you which orders contain book 20, and it cannot change the quantity of one line. Your program has to fetch the value, change it, and put it back as a whole. If two programs do this at the same time, one change is lost.
 
-| key | value |
-|---|---|
-| `user123` | John Smith |
-| `user456` | Jane Doe |
-| `session789` | `{"id":789,"user":"John Smith","timestamp":"2024-09-14T12:34:56Z"}` |
+A pure key-value store such as [Memcached](https://docs.memcached.org/) ends here. Redis goes a step further. The value may be a list, a set, a hash or a sorted list, and there are commands that work inside of it. Here is Alice's cart as a hash, with the number of the book and the quantity:
 
-The two `GET` commands return:
-
-| key | result |
-|---|---|
-| `user123` | John Smith |
-| `session789` | `{"id":789,"user":"John Smith","timestamp":"2024-09-14T12:34:56Z"}` |
-
-Redis commands like `SET` and `GET` facilitate straightforward interactions with the key-value pairs, enabling rapid data manipulation and retrieval.
-
-## Document Stores
-
-Document stores manage data in **documents**, typically using formats like JSON, BSON, or XML. Each document contains semi-structured data that can vary in structure, allowing for **flexibility** in data modeling. Documents are grouped into **collections** within the database, which serve as logical groupings of related documents.
-
-- The data model stores data in documents with nested structures, supporting complex data types and hierarchical relationships.
-- Its schema-less nature allows each document to have a different structure, accommodating evolving data requirements without the need for predefined schemas.
-- Document stores support rich query capabilities, including indexing, aggregation, and searching within nested fields, enhancing data retrieval efficiency.
-- They are designed for horizontal scalability, allowing collections to grow and distribute across multiple servers seamlessly.
-- Some document stores provide ACID transactions at the document level, ensuring data consistency and reliability.
-
-### Use Cases
-
-- Document databases are ideal for content management systems, allowing for dynamic and varied content structures that can evolve over time.
-- They handle user profiles and personalization data, accommodating diverse user attributes and preferences without rigid schemas.
-- E-commerce applications benefit from storing product catalogs with varying attributes, such as different categories of products requiring distinct fields and data types.
-- Analytics platforms utilize document stores to store and analyze semi-structured data from various sources, enabling flexible data ingestion and processing for analytical purposes.
-- They serve as backend databases for mobile applications, where data models can change rapidly based on feature updates and user requirements.
-
-### Examples
-
-- **MongoDB** is a popular open-source document database known for its flexibility, scalability, and robust querying capabilities. MongoDB supports indexing, aggregation, and replication, making it suitable for a wide range of applications.
-- **CouchDB** uses JSON to store data and JavaScript for queries, providing a RESTful HTTP API for easy integration with web applications.
-- **RavenDB** is a transactional, open-source document database designed for the .NET platform, offering features like full-text search, replication, and easy scalability.
-
-### Sample Data
-
-**Example Document in MongoDB:**
-
-```json
-{
-  "_id": "user123",
-  "name": "John Smith",
-  "email": "john@example.com",
-  "orders": [
-    {"id": 1, "product": "Laptop", "price": 1200},
-    {"id": 2, "product": "Mouse", "price": 30}
-  ],
-  "address": {
-    "street": "123 Main St",
-    "city": "Anytown",
-    "zip": "12345"
-  },
-  "preferences": {
-    "newsletter": true,
-    "notifications": ["email", "sms"]
-  }
-}
+```text
+redis> HSET cart:1 10 2 20 1
+(integer) 2
+redis> HINCRBY cart:1 20 1
+(integer) 2
+redis> HGETALL cart:1
+1) "10"
+2) "2"
+3) "20"
+4) "2"
+redis> EXPIRE cart:1 86400
+(integer) 1
 ```
 
-Example `users` collection row:
+The quantity was raised inside the server, so nothing can be lost between reading and writing. The last command throws the cart away after a day.
 
-| _id | name | email | orders |
-|---|---|---|---|
-| user123 | John Smith | john@example.com | Laptop: 1200; Mouse: 30 |
+It fits when the program always knows the key: the session of a visitor, a cart, a counter, a cached page. It does not fit as soon as you want to search by the content. You can keep a second key such as `orders_with:20`, but then your program is the one who must keep it correct. How to choose keys is described in the note on [key-value modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/06_key_value_modeling.md), and the server in the note on [Redis](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/10_redis.md).
 
-- The `orders` field contains an array of order documents, allowing for multiple orders per user.
-- The `address` and `preferences` fields demonstrate nested data structures, showcasing the ability to represent complex relationships within a single document.
-- A dynamic schema allows additional fields to be added without affecting other documents, enabling flexible data evolution.
+## Document: a form that can be read
 
-**Query Examples:**
+A **document store** also saves an order under its number. But it understands the content:
 
+<!-- run: mongo -->
 ```javascript
-// Find user by ID
-db.users.find({ "_id": "user123" })
+db.orders.insertMany([
+  {_id: 101, customer: "Alice", order_date: ISODate("2025-01-10"), status: "completed",
+   items: [{product_id: 10, title: "Database Basics", quantity: 2}, {product_id: 20, title: "SQL Practice", quantity: 1}]},
+  {_id: 102, customer: "Alice", order_date: ISODate("2025-01-12"), status: "open",
+   items: [{product_id: 10, title: "Database Basics", quantity: 1}]},
+  {_id: 103, customer: "Bob", order_date: ISODate("2025-01-12"), status: "completed", gift_wrap: "stars",
+   items: [{product_id: 20, title: "SQL Practice", quantity: 2}]}
+]).acknowledged;
+db.orders.find({"items.product_id": 20}, {customer: 1});
+db.orders.updateOne({_id: 101, "items.product_id": 20}, {$inc: {"items.$.quantity": 1}}).modifiedCount;
+```
+```text
+true
+[ { _id: 101, customer: 'Alice' }, { _id: 103, customer: 'Bob' } ]
+1
 ```
 
-Input is the `user123` document shown above. Result:
+The question about book 20 is answered by the server, and an index on `items.product_id` makes it fast. One line has been changed without sending the whole order back and forth. Bob's order has a field that the others lack, and nobody had to change a table for it.
 
-| _id | name | email |
-|---|---|---|
-| user123 | John Smith | john@example.com |
+It fits when things are loaded and saved as a whole and look different from each other: orders, articles, products with different properties, answers to forms. It does not fit well when the same fact belongs to many documents. The title *SQL Practice* now stands in two orders, and if it changes, you must decide whether the old orders change too. Questions across everything, such as the revenue per author, are possible but need more work than in SQL. How to decide what goes into one document is the subject of the note on [document modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/05_document_modeling.md).
 
-```javascript
-// Retrieve users with orders over $1000
-db.users.find({ "orders.price": { $gt: 1000 } })
+[MongoDB](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/04_mongodb.md) is the best-known product. [CouchDB](https://docs.couchdb.org/en/stable/intro/overview.html) is spoken to over HTTP, and its copies may be changed independently of each other. It keeps both versions of a document that was changed in two places, until somebody decides. DynamoDB is counted here as well as among the key-value stores, and [Amazon itself](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Introduction.html) names both.
+
+## Wide-column: many short lists, sorted
+
+A **wide-column store** looks like a table at first sight, and Cassandra even has a language that resembles SQL:
+
+<!-- run: cassandra -->
+```sql
+CREATE TABLE orders_by_customer (
+  customer_id int, order_date date, order_id int, status text, total_cents int,
+  PRIMARY KEY ((customer_id), order_date, order_id)
+) WITH CLUSTERING ORDER BY (order_date DESC, order_id DESC);
+INSERT INTO orders_by_customer (customer_id, order_date, order_id, status, total_cents) VALUES (1, '2025-01-10', 101, 'completed', 5500);
+INSERT INTO orders_by_customer (customer_id, order_date, order_id, status, total_cents) VALUES (1, '2025-01-12', 102, 'open', 1500);
+INSERT INTO orders_by_customer (customer_id, order_date, order_id, status, total_cents) VALUES (2, '2025-01-12', 103, 'completed', 5000);
+SELECT order_date, order_id, status, total_cents FROM orders_by_customer WHERE customer_id = 1;
+```
+```text
+ order_date | order_id | status    | total_cents
+------------+----------+-----------+-------------
+ 2025-01-12 |      102 |      open |        1500
+ 2025-01-10 |      101 | completed |        5500
+
+(2 rows)
 ```
 
-Result:
+The primary key has two parts, and they do different work. The part in the inner parentheses, `customer_id`, is the **partition key**. It decides on which server the rows lie, and all orders of Alice lie together. The rest sorts the rows within this **partition**. So the newest orders of one customer are a single short reading from one place, whether the cluster has three servers or three hundred.
 
-| _id | name | matching order |
-|---|---|---|
-| user123 | John Smith | Laptop, 1200 |
-
-```javascript
-// Update a user's email
-db.users.update(
-  { "_id": "user123" },
-  { $set: { "email": "newemail@example.com" } }
-)
-```
-
-Resulting document fields:
-
-| _id | name | email |
-|---|---|---|
-| user123 | John Smith | newemail@example.com |
-
-```javascript
-// Add a new order to a user's orders
-db.users.update(
-  { "_id": "user123" },
-  { $push: { "orders": { "id": 3, "product": "Keyboard", "price": 50 } } }
-)
-```
-
-Starting `orders` array: Laptop (1200), Mouse (30). Resulting array:
-
-| order id | product | price |
-|---:|---|---:|
-| 1 | Laptop | 1200 |
-| 2 | Mouse | 30 |
-| 3 | Keyboard | 50 |
-
-These queries demonstrate the powerful and flexible querying capabilities of document stores, enabling complex data manipulations and retrievals with ease.
-
-## Column-Family Stores
-
-Column-family stores organize data into rows and dynamic **columns** grouped into column families. This structure allows for efficient storage and retrieval of large datasets with varying attributes, making them ideal for handling complex and scalable data requirements.
-
-- The data model stores data in tables with rows identified by unique keys, and columns are grouped into column families. Each column family contains related columns, enabling logical data separation and efficient access.
-- Columns can be added on the fly, allowing for flexible and adaptive data schemas that can evolve based on application needs.
-- The system is optimized for high write throughput and designed for horizontal scalability, ensuring performance remains consistent as data volume grows.
-- These databases are designed for distributed environments, efficiently partitioning and replicating data across multiple nodes to ensure availability and fault tolerance.
-- They are ideal for managing sparse data where different rows may have different columns, reducing storage overhead and improving performance.
-
-### Use Cases
-
-- Column-family databases are ideal for storing time-series data, such as logs, sensor data, or financial transactions, where data is continuously ingested and needs to be efficiently queried based on time ranges.
-- They handle big data analytics by managing massive datasets required for analytical processing, enabling real-time insights and data-driven decision-making.
-- Suitable for IoT data management, storing and querying vast amounts of data generated by interconnected devices, sensors, and applications.
-- They manage large volumes of user interaction data to power recommendation engines, analyzing patterns and relationships to suggest relevant products or content.
-- These databases store and retrieve personalized content for users based on their interactions and preferences, ensuring tailored experiences.
-
-### Examples
-
-- **Apache Cassandra** handles large amounts of data across commodity servers, offering high availability with no single point of failure. Cassandra's decentralized architecture ensures data is evenly distributed and easily scalable.
-- **Apache HBase** is modeled after Google's Bigtable, designed for non-relational, distributed data. It integrates seamlessly with Hadoop and supports real-time read/write access to large datasets.
-- **ScyllaDB** is a drop-in replacement for Cassandra, designed for low latency and high throughput. It leverages a modern, asynchronous architecture to maximize hardware utilization and performance.
-
-### Sample Data
-
-| Row Key   | Column Family: **UserInfo**                             | Column Family: **UserOrders**                   |
-|-----------|---------------------------------------------------------|-------------------------------------------------|
-| `user123` | `name: John`, `email: john@example.com`, `age: 30`      | `order1: Laptop`, `order2: Mouse`, `order3: Keyboard` |
-| `user456` | `name: Jane`, `email: jane@example.com`, `age: 25`      | `order1: Keyboard`, `order2: Monitor`           |
-
-Data is organized with a row key and column families like **UserInfo** and **UserOrders**, containing relevant columns. This structure allows for efficient querying and management of related data.
-
-**CQL (Cassandra Query Language) Example:**
+The other side of this is that little else can be asked. Which orders are open?
 
 ```sql
--- Create Keyspace with replication settings
-CREATE KEYSPACE ecommerce WITH replication = {
-  'class': 'SimpleStrategy',
-  'replication_factor' : 3
-};
-
--- Create Table with dynamic columns
-CREATE TABLE ecommerce.users (
-    user_id text PRIMARY KEY,
-    name text,
-    email text,
-    age int,
-    orders map<text, text>
-);
-
--- Insert Data into the table
-INSERT INTO ecommerce.users (user_id, name, email, age, orders)
-VALUES (
-  'user123',
-  'John',
-  'john@example.com',
-  30,
-  {'order1': 'Laptop', 'order2': 'Mouse', 'order3': 'Keyboard'}
-);
-
-INSERT INTO ecommerce.users (user_id, name, email, age, orders)
-VALUES (
-  'user456',
-  'Jane',
-  'jane@example.com',
-  25,
-  {'order1': 'Keyboard', 'order2': 'Monitor'}
-);
+SELECT * FROM orders_by_customer WHERE status = 'open';
+```
+```text
+InvalidRequest: Error from server: code=2200 [Invalid query] message="Cannot execute this query as it might involve data filtering and thus may have unpredictable performance. If you want to execute this query despite the performance unpredictability, use ALLOW FILTERING"
 ```
 
-The resulting `ecommerce.users` rows are:
+Cassandra refuses, because it would have to look at every row on every server. The usual answer is a second table, `orders_by_status`, which the program fills as well. You begin with the questions and make one table for each. That is the reverse of the way in which tables are designed for SQL.
 
-| user_id | name | email | age | orders |
-|---|---|---|---:|---|
-| user123 | John | john@example.com | 30 | Laptop, Mouse, Keyboard |
-| user456 | Jane | jane@example.com | 25 | Keyboard, Monitor |
+It fits when a great many writes arrive and the questions are few and known: messages in a chat, measurements of devices, page views, the history of a customer. It does not fit when people want to explore the data, and it is too much machinery for a few gigabytes. See the notes on [wide-column modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/07_wide_column_modeling.md) and on [Cassandra](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/11_cassandra.md).
 
-This example demonstrates how column-family stores can efficiently handle dynamic and varied data structures, enabling flexible and scalable data management.
+The name has led to two misunderstandings. "Wide-column" does not mean that the data are stored column by column. That is done by [column stores](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/02_row_based_vs_column_based_databases.md) such as ClickHouse, which are made for reports over billions of rows. And it does not mean that each row brings its own columns. In the ancestor of the family, Google's [Bigtable](https://docs.cloud.google.com/bigtable/docs/overview), and in HBase this is true: a row is a sorted collection of cells, and any row may have other ones. In Cassandra the columns are declared in the table, as you have seen, and a column without a value is simply not stored. If you need free names there, a column of the type `map` can hold them, but it is one column with a small collection in it.
 
-## Graph Databases
+## Graph: the lines are the data
 
-Graph databases use **nodes**, **edges**, and properties to represent and store data, focusing on the relationships and connections between data entities. This model excels at handling data with complex **relationships**, making it ideal for applications that require intricate data interconnections.
+In a **graph database** each customer, order and book is a **node**, and the connections between them are stored as **relationships** with a name and a direction. The shop asks: what could we recommend to Bob? Perhaps something from the orders of people who have bought the same book as he.
 
-- The data model comprises nodes (entities), edges (relationships), and properties (attributes), allowing for intuitive representation of real-world relationships and interconnected data.
-- Relationships are directly modeled as first-class citizens, enabling efficient traversal and querying of connections between entities.
-- Performance is optimized for traversing connections, allowing rapid exploration of complex networks and relationships without the performance penalties typical of join operations in relational databases.
-- Graph databases offer flexible schemas that can evolve with changing data models, accommodating new types of relationships and entities as needed.
-- Many graph databases utilize index-free adjacency, meaning each node directly references its adjacent nodes, resulting in faster traversal and query performance.
+In Neo4j the question looks like the path that you would draw on paper. This is how the shop looks there. (The output comes from a separate run with Neo4j 2026.11.)
 
-### Use Cases
-
-- Graph databases are ideal for social networks, modeling and querying relationships between users such as friendships, followers, and interactions, enabling features like friend recommendations and network analysis.
-- They power recommendation engines by analyzing user behavior, preferences, and connections to suggest relevant products, content, or services based on interconnected data.
-- In fraud detection, graph databases help identify suspicious patterns and connections within transaction data, enabling the detection of fraudulent activities through network analysis.
-- They are used to build knowledge graphs, representing complex interlinked information for applications like search engines, enhancing search capabilities and semantic understanding.
-- Graph databases manage relationships within IT infrastructure in network and IT operations, such as dependencies between servers, applications, and services, facilitating efficient troubleshooting and optimization.
-- They track and analyze relationships and dependencies within supply chains, improving visibility and efficiency across the entire network.
-
-### Examples
-
-- **Neo4j** is a leading open-source graph database implemented in Java, known for its robust querying capabilities using the Cypher query language and its strong community support.
-- **OrientDB** supports multiple data models, including graph, document, key-value, and object models, providing versatility and flexibility for diverse application needs.
-- **Amazon Neptune** is a fully managed graph database service that supports both the Property Graph model and RDF, enabling seamless integration with other AWS services and scalable graph processing.
-
-### Sample Data
-
-**Nodes:**
-
-- **User**: `{ "id": 1, "name": "John Smith", "email": "john@example.com" }`
-- **User**: `{ "id": 2, "name": "Jane Doe", "email": "jane@example.com" }`
-- **Product**: `{ "id": 101, "name": "Laptop", "price": 1200 }`
-- **Product**: `{ "id": 102, "name": "Mouse", "price": 30 }`
-
-**Edges:**
-
-- `(User:1)-[:FRIEND]->(User:2)` indicates John is friends with Jane.
-- `(User:1)-[:PURCHASED]->(Product:101)` indicates John purchased a laptop.
-- `(User:2)-[:PURCHASED]->(Product:102)` indicates Jane purchased a mouse.
-- `(User:2)-[:PURCHASED]->(Product:101)` indicates Jane also purchased a laptop.
-- `(User:1)-[:LIKES]->(Product:102)` indicates John likes the mouse.
-
-| node id | label | name |
-|---:|---|---|
-| 1 | User | John Smith |
-| 2 | User | Jane Doe |
-| 101 | Product | Laptop |
-| 102 | Product | Mouse |
-
-| start node | relationship | end node |
-|---|---|---|
-| John Smith | FRIEND | Jane Doe |
-| John Smith | PURCHASED | Laptop |
-| Jane Doe | PURCHASED | Mouse |
-| Jane Doe | PURCHASED | Laptop |
-| John Smith | LIKES | Mouse |
-
-**Cypher Query Examples (Neo4j):**
-
+<!-- run: no -->
 ```cypher
-// Find friends of John
-MATCH (john:User {name: 'John Smith'})-[:FRIEND]->(friend)
-RETURN friend.name;
+CREATE (alice:Customer {name: "Alice"}), (bob:Customer {name: "Bob"}),
+       (basics:Product {title: "Database Basics"}), (practice:Product {title: "SQL Practice"}),
+       (o101:Order {order_id: 101}), (o102:Order {order_id: 102}), (o103:Order {order_id: 103}),
+       (alice)-[:PLACED]->(o101), (alice)-[:PLACED]->(o102), (bob)-[:PLACED]->(o103),
+       (o101)-[:CONTAINS {quantity: 2}]->(basics), (o101)-[:CONTAINS {quantity: 1}]->(practice),
+       (o102)-[:CONTAINS {quantity: 1}]->(basics), (o103)-[:CONTAINS {quantity: 2}]->(practice);
+
+MATCH (:Customer {name: "Bob"})-[:PLACED]->()-[:CONTAINS]->(shared:Product)
+      <-[:CONTAINS]-()<-[:PLACED]-(other:Customer)-[:PLACED]->()-[:CONTAINS]->(tip:Product)
+WHERE tip <> shared
+RETURN DISTINCT other.name AS customer, tip.title AS recommendation;
+```
+```text
++------------------------------+
+| customer | recommendation    |
++------------------------------+
+| "Alice"  | "Database Basics" |
++------------------------------+
 ```
 
-Using the node and relationship tables above, the result is:
+SQL can do this too. The same path is a chain of joins:
 
-| friend.name |
-|---|
-| Jane Doe |
-
-```cypher
-// Recommend products purchased by friends
-MATCH (john:User {name: 'John Smith'})-[:FRIEND]->(friend)-[:PURCHASED]->(product)
-RETURN DISTINCT product.name;
+<!-- run: postgres -->
+```sql
+SELECT DISTINCT c.name AS customer, tip.title AS recommendation
+FROM orders AS mine
+JOIN order_items AS shared ON shared.order_id = mine.order_id
+JOIN order_items AS same ON same.product_id = shared.product_id
+JOIN orders AS theirs ON theirs.order_id = same.order_id AND theirs.customer_id <> mine.customer_id
+JOIN customers AS c ON c.customer_id = theirs.customer_id
+JOIN orders AS more ON more.customer_id = c.customer_id
+JOIN order_items AS i ON i.order_id = more.order_id AND i.product_id <> shared.product_id
+JOIN products AS tip ON tip.product_id = i.product_id
+WHERE mine.customer_id = 2;
+```
+```text
+ customer | recommendation
+----------+-----------------
+ Alice    | Database Basics
+(1 row)
 ```
 
-Result:
+For a path with a fixed length both work. The graph begins to pay off when the length is not known: "how are these two accounts connected?", "which parts does this machine contain, with all the parts of the parts?" In SQL these need a [recursive query](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/09_hierarchical_data.md), and in Cypher a small star in the path.
 
-| product.name |
-|---|
-| Laptop |
-| Mouse |
+It fits when the question is about connections over several steps: fraud, networks, recommendations, who may enter what through which group. It does not fit for sums over everything, and a graph is hard to divide among servers, since every cut goes through some lines. More about this in the notes on [graph modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/08_graph_modeling.md) and on [Neo4j](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/05_neo4j.md). Amazon Neptune is a service of the same kind and understands [three graph languages](https://docs.aws.amazon.com/neptune/latest/userguide/intro.html).
 
-```cypher
-// Find users who have purchased the same product as John
-MATCH (john:User {name: 'John Smith'})-[:PURCHASED]->(product)<-[:PURCHASED]-(other:User)
-WHERE other.name <> 'John Smith'
-RETURN other.name, product.name;
-```
+## The same questions, four answers
 
-Result:
+What does each family need for the daily questions of the shop?
 
-| other.name | product.name |
-|---|---|
-| Jane Doe | Laptop |
+| Question | Key-value | Document | Wide-column | Graph |
+| --- | --- | --- | --- | --- |
+| show order 101 | one read | one read | one read, if a table has this key | a node and its neighbors |
+| the newest orders of Alice | a list of your own | an index | one read, sorted already | from Alice to her orders |
+| orders with book 20 | a set of your own | an index | a second table | from the book to its orders |
+| revenue per month | not in the server | a pipeline | a table of sums, filled by you | possible, but not its strength |
+| what else did buyers of this book buy | not in the server | `$lookup`, laborious | a table made elsewhere | one path |
 
-```cypher
-// Shortest path between two users
-MATCH path = shortestPath((john:User {name: 'John Smith'})-[:FRIEND*]-(jane:User {name: 'Jane Doe'}))
-RETURN path;
-```
+"Of your own" means that your program has to write this structure along with every order, and has to correct it when something goes wrong. The less a server knows about the content, the more your program must do. In exchange there is less in the server that could be slow.
 
-Result:
+Tables with SQL would have "a query" in every row. This is why most applications are well served by a relational database as the first one, and add one of the others for the question where it is much better.
 
-| path |
-|---|
-| John Smith -[:FRIEND]-> Jane Doe |
+## Not in the picture
 
-These queries demonstrate the power of graph databases in uncovering relationships, making recommendations, and analyzing network structures efficiently.
+A few more kinds are often counted among NoSQL. **Search engines** find documents by their words and sort them by how well they fit, see [Elasticsearch and OpenSearch](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/12_elasticsearch_and_opensearch.md). **Time series databases** specialize in measurements with a time, and **vector databases** find pictures or texts of similar meaning. Both also exist as additions to other databases, for example as extensions of PostgreSQL.
 
-## Characteristics of NoSQL Databases
+The borders have become blurred anyway. PostgreSQL stores documents in a [`jsonb`](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/03_postgresql.md) column and can index their fields. MongoDB joins collections and searches along relationships with `$graphLookup`. So do not ask only "does it have this feature?", but "is this what it was built for?"
 
-NoSQL databases offer a range of characteristics that make them suitable for modern, scalable, and flexible applications. These characteristics distinguish NoSQL databases from traditional relational databases, providing advantages in specific scenarios.
+## What the family does not tell you
 
-- NoSQL databases allow for dynamic and evolving data structures, enabling developers to adjust data models without the constraints of predefined schemas, which supports rapid development and iteration.
-- They are designed for horizontal scalability, allowing the system to scale out across multiple servers or nodes, accommodating growing data volumes and increasing traffic without significant performance degradation.
-- NoSQL systems achieve high availability through built-in replication and fault tolerance mechanisms, with data often replicated across multiple nodes or data centers to ensure minimal downtime and data loss in case of failures.
-- They utilize a distributed architecture that partitions and distributes data across multiple nodes or servers, enhancing performance, reliability, and scalability by balancing the load and minimizing bottlenecks.
-- Replication and consistency guarantees vary by product. Some NoSQL systems expose eventual or tunable consistency, while others provide strongly consistent or transactional operations for defined scopes.
-- They optimize for specific workloads, such as read-heavy, write-heavy, or mixed operations, ensuring efficient data processing and retrieval tailored to application needs.
-- NoSQL databases support a variety of data models (key-value, document, column-family, graph), allowing developers to choose the most appropriate model based on the application's requirements and data characteristics.
-- They provide developer-friendly APIs, often supporting multiple programming languages and offering features like RESTful interfaces, making integration and development easier.
-- NoSQL systems are typically cost-effective, leveraging commodity hardware and open-source technologies, reducing infrastructure costs and providing scalable solutions without the need for expensive proprietary systems.
-- They benefit from an active community and extensive ecosystems, offering a wealth of tools, libraries, and resources that facilitate development, deployment, and management of NoSQL databases.
+Many claims about "NoSQL" are really claims about single products, and often old ones. Three of them deserve a closer look.
 
-## Focused modeling notes
+*NoSQL has no transactions.* Every database here changes one thing in one step: one key, one document, one row, one node. For several things at once it depends on the product. MongoDB has transactions over [several documents](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/04_crud_in_sql_vs_nosql.md), [DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Introduction.html) over several items, and in Neo4j [every access](https://neo4j.com/docs/operations-manual/current/database-internals/transaction-management/) happens in a transaction. In Redis `MULTI` runs several commands without anybody in between, but does not take them back if one of them fails.
 
-The model categories above become useful only when connected to concrete access patterns:
+*NoSQL is eventually consistent.* Whether you may read an old value is mostly a setting, and often one for each single request. The note on [consistency settings](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/09_consistency_transactions_and_replication.md) tries it out.
 
-- [Document modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/05_document_modeling.md) — embedding, references, bounded aggregates, schema evolution.
-- [Key-value modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/06_key_value_modeling.md) — key design, TTL, caching, atomic operations, hotspots.
-- [Wide-column modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/07_wide_column_modeling.md) — query-first tables, partition keys, bucketing, denormalization.
-- [Graph modeling](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/08_graph_modeling.md) — nodes, relationships, traversal depth, supernodes, projections.
-- [Consistency, transactions, and replication](https://github.com/djeada/Databases-Notes/blob/main/notes/10_nosql_databases/09_consistency_transactions_and_replication.md) — guarantees that are separate from the data model.
+*NoSQL scales, SQL does not.* Key-value and wide-column stores are easy to spread over many servers, because each question names the key and thus the server. The questions that they refuse are just those that would have to ask all servers. A relational database that is only asked by key can be [divided](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/03_sharding.md) as well. It is the questions that scale, not the family.
+
+## Questions
+
+<details>
+<summary>1. The shop has 100,000 products with very different properties: books have an ISBN, lamps have a wattage, shoes have a size. Which family fits, and is a relational database out of the question?</summary>
+
+The document store fits: each product is one document with its own fields, is read as a whole, and can be found by its properties. A relational database is not out of the question. The common fields go into columns, and the special ones into a `jsonb` column with an index. If the shop already uses PostgreSQL, this saves a second database.
+
+</details>
+
+<details>
+<summary>2. In Cassandra, a colleague makes the status the partition key of the orders: <code>PRIMARY KEY ((status), order_date, order_id)</code>. Now the query for open orders works. What is wrong?</summary>
+
+There are only a few different values, so there are only a few partitions. All completed orders of all years lie in a single one, on the same servers, and it grows forever. The strength of the family, spreading rows over many servers, is gone. A better key has many values, for example the status together with the day.
+
+</details>
+
+<details>
+<summary>3. A game keeps the points of 5 million players and shows the best ten and the rank of the player. Would you put the points under one key per player?</summary>
+
+Then "the best ten" would mean reading 5 million keys. The question is about the order of all players, so the structure must know this order. Redis has the sorted set for it: `ZADD` sets the points, `ZRANGE` with `REV` returns the best, and `ZREVRANK` gives the rank, all without looking at every player. In SQL an index on the points gives the best ten at once, but the rank has to be counted.
+
+</details>
+
+<details>
+<summary>4. "We store people and their friendships, so we need a graph database." What would you ask back?</summary>
+
+What will be asked. "Show the friends of Alice" is one step, and a table with two columns and an index does it perfectly well. "Friends of friends" is two steps and still an ordinary join. Only when paths of unknown length or many steps are the daily work is a graph database worth learning and running. Nearly all data are connected somehow, and that alone is no reason.
+
+</details>

@@ -1,811 +1,362 @@
-# Normalization: Store Each Fact in the Right Place
+# Normalization: Every Fact in One Place
 
-Normalization is a way to organize related facts so a change does not require editing many copies of the same information. Begin with the problems in a combined table, then use the normal forms to explain how to separate it safely. Each split should keep the same facts: changing the table design should not change who ordered a product, its quantity, or the price charged.
+Carol helps out in the bookshop and keeps a list of the orders. One line for each order, with the books and the copies in the last column:
 
-You should already understand rows, primary keys, and foreign keys from [data models](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md).
+<!-- run: sqlite -->
+```sql
+CREATE TABLE list (order_id INTEGER PRIMARY KEY, customer TEXT, books TEXT);
+INSERT INTO list VALUES (101, 'Alice', '10x2, 20x1'), (102, 'Alice', '10x1'),
+                        (103, 'Bob', '20x2'), (104, 'Carol', '20x10');
+SELECT * FROM list WHERE books LIKE '%10%';
+```
+```text
+╭──────────┬──────────┬────────────╮
+│ order_id │ customer │   books    │
+╞══════════╪══════════╪════════════╡
+│      101 │ Alice    │ 10x2, 20x1 │
+│      102 │ Alice    │ 10x1       │
+│      104 │ Carol    │ 20x10      │
+╰──────────┴──────────┴────────────╯
+```
 
-## Start with a table that repeats facts
+She wanted to know who has bought book 10. The last line is wrong. Order 104 does not contain book 10, it contains ten copies of book 20. The database cannot tell the difference, because for the database the column holds a piece of text and not books.
 
-Suppose every order line stores the customer's details and the product's title, along with the quantity and price charged. Prices are integer cents throughout the examples:
+**Normalization** is the craft of cutting tables so that such things do not happen. It has a reputation of being dry theory, and it comes down to one question that you ask about every column: *what is this a fact about?* We take one bad table, watch it go wrong, find out why, and cut it. Then we check that nothing was lost by cutting, which is less obvious than it sounds.
 
-| order_id | line_number | customer_id | customer_name | product_id | product_title | quantity | purchase_price_cents |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 101 | 1 | 1 | Alice | 10 | Database Basics | 2 | 1500 |
-| 101 | 2 | 1 | Alice | 20 | SQL Practice | 1 | 2500 |
-| 102 | 1 | 1 | Alice | 10 | Database Basics | 1 | 1500 |
+## One value in each cell
 
-The row's identifier is the pair `(order_id, line_number)`. Alice's name is repeated, even though it describes a customer rather than a particular line.
-
-If she changes her name, all three rows need an update. Missing one update leaves contradictory names for customer 1. This is an **update anomaly**: a problem caused by storing one fact in several places.
-
-Two other anomalies follow. We cannot record a new product without inventing an order line, an **insertion anomaly**. Deleting the last line containing a product would lose its title, a **deletion anomaly**.
-
-The update problem becomes visible if only the third row is changed:
-
-| order_id | line_number | customer_id | customer_name |
-| --- | --- | --- | --- |
-| 101 | 1 | 1 | Alice |
-| 101 | 2 | 1 | Alice |
-| 102 | 1 | 1 | Alice Smith |
-
-All three rows refer to the same customer, yet two different names are stored. Updating `customer_name` in a single customer row would avoid this disagreement; the order lines would refer to that row by `customer_id`.
-
-The insertion problem is different. Suppose product 30, *Indexing Illustrated*, is available for sale but has not been ordered. The combined table requires a non-null `order_id` and `line_number`, so the following product cannot be recorded on its own:
-
-| product_id | product_title |
-| --- | --- |
-| 30 | Indexing Illustrated |
-
-In a separate `products` table it can be stored immediately, whether or not any `order_items` row refers to it. Inventing an order to hold product 30 would assert a purchase that never happened.
-
-For the deletion problem, imagine removing order line `(101, 2)`, the only line referring to product 20. The remaining order data contains only these product details:
-
-| order_id | line_number | product_id | product_title |
-| --- | --- | --- | --- |
-| 101 | 1 | 10 | Database Basics |
-| 102 | 1 | 10 | Database Basics |
-
-Product 20's title has disappeared, even though deleting one order line should not delete the catalog entry. With a separate `products` table, the row `(20, SQL Practice)` remains until someone deliberately removes that product.
-
-## Make the anomalies visible in SQL
-
-Run this separate SQLite experiment in a fresh database. It records the intentionally repeated customer name from the opening example:
+The first repair is easy. If several books belong to an order, they need several rows. The other facts about the order come along:
 
 ```sql
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE norm_raw_lines (
-    order_id INTEGER NOT NULL,
-    line_number INTEGER NOT NULL,
-    customer_id INTEGER NOT NULL,
-    customer_name TEXT NOT NULL,
-    product_id INTEGER NOT NULL,
-    product_title TEXT NOT NULL,
-    quantity INTEGER NOT NULL,
-    purchase_price_cents INTEGER NOT NULL,
-    PRIMARY KEY (order_id, line_number)
+CREATE TABLE sales (
+    order_id INTEGER NOT NULL, product_id INTEGER NOT NULL, copies INTEGER NOT NULL, order_date TEXT NOT NULL,
+    customer_id INTEGER NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL, title TEXT NOT NULL,
+    PRIMARY KEY (order_id, product_id)
 );
-INSERT INTO norm_raw_lines VALUES
-    (101, 1, 1, 'Alice', 10, 'Database Basics', 2, 1500),
-    (101, 2, 1, 'Alice', 20, 'SQL Practice', 1, 2500),
-    (102, 1, 1, 'Alice', 10, 'Database Basics', 1, 1500);
-UPDATE norm_raw_lines SET customer_name = 'Alice Smith' WHERE order_id = 102;
-
-SELECT customer_id, COUNT(DISTINCT customer_name) AS stored_names
-FROM norm_raw_lines
-GROUP BY customer_id;
+INSERT INTO sales
+SELECT order_id, product_id, quantity, order_date, customer_id, name, email, title
+FROM order_items JOIN orders USING (order_id) JOIN customers USING (customer_id) JOIN products USING (product_id);
+SELECT * FROM sales;
 ```
-
-| customer_id | stored_names |
-|---|---|
-| 1 | 2 |
-
-The update succeeded because the raw table has no rule connecting the repeated names. Yet the business rule `customer_id → customer_name` has been broken. Normalization changes the representation so this fact is stored at its proper owner rather than trusting every writer to repair every copy. This experiment deliberately leaves conflicting names; the normal-form walkthrough below uses the consistent opening data so each split can be compared without also changing values.
-
-## First normal form: represent separate facts separately
-
-Suppose the bookstore needs to find each ordered product and record its quantity. A column such as `products` holding `'(10, 2), (20, 1)'` bundles several independently meaningful product references into one value. Having to parse this string to find product 20 or to read its quantity is a warning sign.
-
-For this first step, focus on order 101 and leave names, titles, and prices aside. In the before table at the end of this section, each entry inside `products` is a `(product_id, quantity)` pair. This makes the quantities part of the input rather than introducing them during the split.
-
-Separating the order from its individual lines gives two tables:
-
 ```text
-orders(order_id, customer_id)
-order_items(order_id, line_number, product_id, quantity)
+╭──────────┬────────────┬────────┬────────────┬─────────────┬───────┬───────────────────┬─────────────────╮
+│ order_id │ product_id │ copies │ order_date │ customer_id │ name  │       email       │      title      │
+╞══════════╪════════════╪════════╪════════════╪═════════════╪═══════╪═══════════════════╪═════════════════╡
+│      101 │         10 │      2 │ 2025-01-10 │           1 │ Alice │ alice@example.com │ Database Basics │
+│      101 │         20 │      1 │ 2025-01-10 │           1 │ Alice │ alice@example.com │ SQL Practice    │
+│      102 │         10 │      1 │ 2025-01-12 │           1 │ Alice │ alice@example.com │ Database Basics │
+│      103 │         20 │      2 │ 2025-01-12 │           2 │ Bob   │ bob@example.com   │ SQL Practice    │
+╰──────────┴────────────┴────────┴────────────┴─────────────┴───────┴───────────────────┴─────────────────╯
 ```
 
-The `orders` table records which customer placed the order. The `order_items` table records each product and its quantity on a separate line. Each line can be identified by `(order_id, line_number)` without parsing a list or relying on its position in a comma-separated string.
+Now `WHERE product_id = 10` finds the right rows, and `sum(copies)` works. A table in which each cell holds one value, and in which each row can be recognized by a key, is in **first normal form**, 1NF for short.
 
-Each cell then carries one value *for this model*, and each row has an identifiable key. This is the practical idea behind **first normal form (1NF)**. Removing the repeating group does not, by itself, guarantee 2NF or 3NF: the opening combined table already has single values in every cell and still repeats customer and product facts. The two small tables in this focused example also happen to meet the higher forms under our stated rules; later sections return to the full combined table to show the remaining problems.
+What counts as one value depends on what you do with it. A date has a year, a month and a day in it and is one value all the same. A document with the settings of a customer can be one value, if the database only ever has to hand it back. As soon as you search in the middle of the cell, it is a list and wants to be rows.
 
-“Atomic” does not mean physically indivisible: a date can remain one value despite containing a year, month, and day. A list or JSON document can also be a legitimate opaque value for a different requirement. The problem here is that the application treats its elements as independently related products.
+## What goes wrong now
 
-Before 1NF, `products` contains a repeating group:
-
-| order_id | customer_id | products |
-| --- | --- | --- |
-| 101 | 1 | `(10, 2), (20, 1)` |
-
-After removing the repeating group, `orders` (key: `order_id`):
-
-| order_id | customer_id |
-| --- | --- |
-| 101 | 1 |
-
-`order_items` (key: `(order_id, line_number)`; `order_id` references `orders`):
-
-| order_id | line_number | product_id | quantity |
-|---|---|---|---|
-| 101 | 1 | 10 | 2 |
-| 101 | 2 | 20 | 1 |
-
-## Understand a dependency with a question
-
-A **functional dependency** `X → Y` means that knowing X determines Y. Ask: “if two rows have the same X, must they have the same Y?”
-
-In our bookstore:
-
-```text
-customer_id → customer_name
-product_id → product_title
-order_id → customer_id
-(order_id, line_number) → product_id, quantity, purchase_price_cents
-```
-
-These are assumed business rules. A sample with no contradictions does not prove a rule. Product titles, for example, need not determine product IDs because several products can share a title.
-
-Consider a hypothetical catalog with an additional customer and a new product that happens to share an existing title:
-
-| customer_id | customer_name |
-| --- | --- |
-| 1 | Alice |
-| 2 | Bob |
-
-| product_id | product_title |
-| --- | --- |
-| 10 | Database Basics |
-| 20 | SQL Practice |
-| 31 | Database Basics |
-
-The product title *Database Basics* identifies both products 10 and 31. Therefore, `product_title → product_id` does not hold, even though `product_id → product_title` does. A dependency has a direction: the fact that every product ID has one title does not imply that every title belongs to only one product.
-
-The dependency `order_id → customer_id` also becomes testable with two order lines:
-
-| order_id | line_number | customer_id |
-| --- | --- | --- |
-| 101 | 1 | 1 |
-| 101 | 2 | 1 |
-| 103 | 1 | 2 |
-
-Both lines belonging to order 101 must have customer 1. If the second row instead had customer 2, the two rows would contradict the rule about who placed that order. However, the two rows share `order_id = 101` but have different line numbers, showing why `order_id` alone cannot identify a line; the pair `(order_id, line_number)` is needed.
-
-These examples illustrate how to check a proposed dependency against rows. They do not prove that the rule holds for every possible future row. That requires the intended business meaning of the columns.
-
-## Second normal form: use the whole key
-
-Return to the full combined table from the opening example. Its candidate key is `(order_id, line_number)`. But `order_id → customer_id`: finding the customer needs only part of that key. Through `customer_id → customer_name`, the customer's name also depends on `order_id` alone.
-
-The combined table is in 1NF but not 2NF because these customer details depend on a proper subset of the key:
-
-```text
-order_lines(order_id, line_number, customer_id, customer_name,
-            product_id, product_title, quantity, purchase_price_cents)
-```
-
-The two rows for order 101 must repeat `customer_id = 1`, although the customer is a property of the order rather than of either individual line. If the order were reassigned to another customer, both rows would need an update to avoid contradictory customer IDs within the same order.
-
-Moving the order details to their own relation removes that partial dependency:
-
-```text
-orders(order_id, customer_id, customer_name)
-order_items(order_id, line_number, product_id, product_title, quantity, purchase_price_cents)
-```
-
-The `orders` row represents each order once; line-specific quantity and charged price stay with the line. This is an *intermediate* 2NF design, **not yet 3NF**: customer names and product titles still live in tables identified by something other than their natural owner.
-
-In the old combined line table, `order_id = 101` appears twice and each row repeats `customer_id = 1`. In the new `orders` table, order 101 appears once. This fixes the partial dependency because `customer_id` depends on `order_id`, not on the entire `(order_id, line_number)` key. By contrast, the quantity of product 10 is 2 on line `(101, 1)` and 1 on line `(102, 1)`: that value really does describe a particular line and should remain there.
-
-Notice that 2NF does not mean all repetition has gone away. `customer_name` still appears in both orders and `product_title` still appears in two order items. Those repetitions have different causes, which 3NF addresses next. Repeated foreign-key values such as `product_id = 10` are needed to record which product each line refers to; they are not redundant copies of the product's title.
-
-A **candidate key** is a minimal set of attributes identifying a row: removing any column stops it being a key. **2NF** requires 1NF and that no non-prime attribute depend on a proper subset of **any** candidate key. A *prime attribute* belongs to at least one candidate key; for this example, `customer_id` is not prime in the combined line table. A single-column candidate key cannot have this kind of partial dependency, but any other candidate keys must still be checked.
-
-Before 2NF, `order_lines` (key: `(order_id, line_number)`):
-
-| order_id | line_number | customer_id | customer_name | product_id | product_title | quantity | purchase_price_cents |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 101 | 1 | 1 | Alice | 10 | Database Basics | 2 | 1500 |
-| 101 | 2 | 1 | Alice | 20 | SQL Practice | 1 | 2500 |
-| 102 | 1 | 1 | Alice | 10 | Database Basics | 1 | 1500 |
-
-After removing the partial dependencies, `orders` (key: `order_id`):
-
-| order_id | customer_id | customer_name |
-| --- | --- | --- |
-| 101 | 1 | Alice |
-| 102 | 1 | Alice |
-
-`order_items` (key: `(order_id, line_number)`; `order_id` references `orders`):
-
-| order_id | line_number | product_id | product_title | quantity | purchase_price_cents |
-| --- | --- | --- | --- | --- | --- |
-| 101 | 1 | 10 | Database Basics | 2 | 1500 |
-| 101 | 2 | 20 | SQL Practice | 1 | 2500 |
-| 102 | 1 | 10 | Database Basics | 1 | 1500 |
-
-## Third normal form: remove the extra hop
-
-The 2NF `orders` table still repeats Alice's name across her orders. The dependency has an extra hop:
-
-```text
-order_id → customer_id → customer_name
-```
-
-Similarly, in the 2NF line table, `(order_id, line_number) → product_id → product_title`.
-
-So the intermediate 2NF tables still store a customer name with each order and a product title with each line: `orders(order_id, customer_id, customer_name)` and `order_items(..., product_id, product_title, ...)`. Orders 101 and 102 both say Alice, and lines `(101, 1)` and `(102, 1)` both say *Database Basics*. In each case the repeated value is determined by a non-key column (`customer_id` or `product_id`), not by the key of the table it sits in.
-
-Separating customer and product details from orders and order lines produces the 3NF design:
-
-```text
-customers(customer_id, customer_name)
-products(product_id, product_title)
-orders(order_id, customer_id)
-order_items(order_id, line_number, product_id, quantity, purchase_price_cents)
-```
-
-Now renaming Alice changes one customer row, and changing a catalog title changes one product row. The other two anomalies from the opening example also disappear: product 30, *Indexing Illustrated*, can be inserted into `products` before anyone orders it, and deleting order line `(101, 2)` removes only that line while product 20 stays in `products`. Joins reconstruct the display for each order, rather than storing repeated names or titles.
-
-The extra hop `order_id → customer_id → customer_name` is eliminated from `orders`: it has `customer_id` but no longer stores `customer_name`. The product title is also removed from each order item, because `product_id` already identifies it in `products`. A later name change from Alice to Alice Smith would affect only the customer row, without requiring edits to either order or any item. The split itself keeps the original name Alice.
-
-The tables still need foreign keys. For example, `orders.customer_id` must refer to an existing customer and `order_items.product_id` must refer to an existing product. Merely moving columns without enforcing valid references would not give the same protection against inconsistent data.
-
-This illustrates **3NF**: in this example, a non-key attribute must not depend transitively on the key through another non-key attribute. This is a teaching shortcut, not the full definition for overlapping candidate keys; the formal criterion appears below. Here `customer_id` does not identify an order, and `product_id` does not identify an order line, so their names and titles belong in separate tables keyed by those IDs.
-
-Before 3NF, the two intermediate 2NF tables are `orders` (key: `order_id`):
-
-| order_id | customer_id | customer_name |
-| --- | --- | --- |
-| 101 | 1 | Alice |
-| 102 | 1 | Alice |
-
-`order_items` (key: `(order_id, line_number)`):
-
-| order_id | line_number | product_id | product_title | quantity | purchase_price_cents |
-| --- | --- | --- | --- | --- | --- |
-| 101 | 1 | 10 | Database Basics | 2 | 1500 |
-| 101 | 2 | 20 | SQL Practice | 1 | 2500 |
-| 102 | 1 | 10 | Database Basics | 1 | 1500 |
-
-After removing the transitive dependencies, the same purchases are stored in four tables. `customers` (key: `customer_id`):
-
-| customer_id | customer_name |
-| --- | --- |
-| 1 | Alice |
-
-`products` (key: `product_id`):
-
-| product_id | product_title |
-| --- | --- |
-| 10 | Database Basics |
-| 20 | SQL Practice |
-
-`orders` (key: `order_id`; `customer_id` references `customers`):
-
-| order_id | customer_id |
-| --- | --- |
-| 101 | 1 |
-| 102 | 1 |
-
-`order_items` (key: `(order_id, line_number)`; `order_id` references `orders`, and `product_id` references `products`):
-
-| order_id | line_number | product_id | quantity | purchase_price_cents |
-| --- | --- | --- | --- | --- |
-| 101 | 1 | 10 | 2 | 1500 |
-| 101 | 2 | 20 | 1 | 2500 |
-| 102 | 1 | 10 | 1 | 1500 |
-
-## Implement the corrected design in SQLite
-
-Run this after the raw-table experiment in the same SQLite database (with `PRAGMA foreign_keys = ON`). These four tables are the **correct** counterpart of `norm_raw_lines`. The primary and foreign keys make row identity and references explicit. Prices are integer cents.
-
-For this implementation, resolve the conflicting raw customer names to Alice Smith and also record the current catalog prices: 1800 cents for product 10 and 2500 cents for product 20. `current_price_cents` is an additional catalog fact; it is not created by normalization or inferred from the historical purchase prices. The next section explains why both prices belong in the model.
+The new table answers every question. But it says that Alice has the address `alice@example.com` three times, and each time in a place of its own. Three things can happen:
 
 ```sql
-CREATE TABLE norm_customers (
-    customer_id INTEGER PRIMARY KEY,
-    customer_name TEXT NOT NULL
-);
-CREATE TABLE norm_products (
-    product_id INTEGER PRIMARY KEY,
-    product_title TEXT NOT NULL,
-    current_price_cents INTEGER NOT NULL CHECK (current_price_cents >= 0)
-);
-CREATE TABLE norm_orders (
-    order_id INTEGER PRIMARY KEY,
-    customer_id INTEGER NOT NULL REFERENCES norm_customers(customer_id)
-);
-CREATE TABLE norm_order_items (
-    order_id INTEGER NOT NULL REFERENCES norm_orders(order_id),
-    line_number INTEGER NOT NULL,
-    product_id INTEGER NOT NULL REFERENCES norm_products(product_id),
-    quantity INTEGER NOT NULL CHECK (quantity > 0),
-    purchase_price_cents INTEGER NOT NULL CHECK (purchase_price_cents >= 0),
-    PRIMARY KEY (order_id, line_number)
-);
+BEGIN;
+UPDATE sales SET email = 'alice@new.example' WHERE order_id = 102;
+SELECT DISTINCT customer_id, name, email FROM sales WHERE customer_id = 1;
+ROLLBACK;
 
-INSERT INTO norm_customers VALUES (1, 'Alice Smith');
-INSERT INTO norm_products VALUES
-    (10, 'Database Basics', 1800),
-    (20, 'SQL Practice', 2500);
-INSERT INTO norm_orders VALUES (101, 1), (102, 1);
-INSERT INTO norm_order_items VALUES
-    (101, 1, 10, 2, 1500),
-    (101, 2, 20, 1, 2500),
-    (102, 1, 10, 1, 1500);
+INSERT INTO sales (product_id, title) VALUES (30, 'History of Computing');
 
-SELECT o.order_id, i.line_number, c.customer_name,
-       p.product_title, i.quantity, i.purchase_price_cents
-FROM norm_orders AS o
-JOIN norm_customers AS c ON c.customer_id = o.customer_id
-JOIN norm_order_items AS i ON i.order_id = o.order_id
-JOIN norm_products AS p ON p.product_id = i.product_id
-ORDER BY o.order_id, i.line_number;
+BEGIN;
+DELETE FROM sales WHERE order_id = 103;
+SELECT DISTINCT customer_id, name, email FROM sales;
+ROLLBACK;
+```
+```text
+╭─────────────┬───────┬───────────────────╮
+│ customer_id │ name  │       email       │
+╞═════════════╪═══════╪═══════════════════╡
+│           1 │ Alice │ alice@example.com │
+│           1 │ Alice │ alice@new.example │
+╰─────────────┴───────┴───────────────────╯
+Error: NOT NULL constraint failed: sales.order_id
+╭─────────────┬───────┬───────────────────╮
+│ customer_id │ name  │       email       │
+╞═════════════╪═══════╪═══════════════════╡
+│           1 │ Alice │ alice@example.com │
+╰─────────────┴───────┴───────────────────╯
 ```
 
-| order_id | line_number | customer_name | product_title | quantity | purchase_price_cents |
-|---|---|---|---|---|---|
-| 101 | 1 | Alice Smith | Database Basics | 2 | 1500 |
-| 101 | 2 | Alice Smith | SQL Practice | 1 | 2500 |
-| 102 | 1 | Alice Smith | Database Basics | 1 | 1500 |
+First, somebody corrects the address in one order, and Alice has two (an **update anomaly**). Second, the shop has a new book, but it cannot be written down as long as nobody has ordered it (an **insertion anomaly**). Third, Bob's order is deleted, and Bob with it (a **deletion anomaly**). You may remember all three from the [file of the first note](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/01_databases_intro.md). They have nothing to do with files. A real database with a primary key has them too, if the table is badly cut.
 
-The *join output* repeats names and titles to display each purchase, but the **stored data** has only one customer name and one title per product. `norm_order_items` owns each line's historical price, while `norm_products` owns the current catalog price.
+## What is a fact about what?
 
-The corrected name was chosen deliberately; blindly using `SELECT DISTINCT` on contradictory source records cannot decide which name is authoritative. A migration must resolve conflicts before adding keys and populating these tables. For a broader bookstore schema, see [data models](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md).
+Take the column `email` and ask the question. The address in the first row is a fact about Alice. It is not a fact about book 10, and not about order 101. In other words, if two rows have the same `customer_id`, they must have the same `email`. One says that `customer_id` **determines** `email`, or that there is a **functional dependency**, and writes
 
-## Purchase price is not unnecessary duplication
+$$
+\text{customer} \to \text{email}.
+$$
 
-A product's current price and the price charged on an order line are different facts. If product 10 now costs 18.00 but a past sale charged 15.00, storing both values is correct.
-
-Normalization asks what a value means before deciding where it belongs. Removing purchase price and substituting a join to the current price would destroy historical information.
-
-The distinction is visible when comparing the catalog with an earlier purchase:
-
-`products`:
-
-| product_id | current_price_cents |
-| --- | --- |
-| 10 | 1800 |
-
-`order_items`:
-
-| order_id | line_number | product_id | purchase_price_cents |
-| --- | --- | --- | --- |
-| 101 | 1 | 10 | 1500 |
-| 102 | 1 | 10 | 1500 |
-
-If the current catalog price later changes from 1800 to 2000, the `products` row changes but the two `order_items` rows stay at 1500. A report of what customers actually paid still produces 1500 for each purchase. Replacing `purchase_price_cents` with `current_price_cents` would incorrectly report 2000 for both historical orders.
-
-The numbers are not duplicate versions of the same fact: they describe the same product at different points in the business process. A schema is not more normalized merely because it stores fewer values.
-
-## Split tables without inventing combinations
-
-A good decomposition must be **lossless**: joining the pieces reconstructs the original facts without adding false combinations or losing facts. Each piece is a projection of the original relation: keep selected columns and remove duplicate rows. The important question is whether joining those projections recovers exactly the original relation.
-
-For example, split `(customer_id, customer_name, email)` into tables connected by the customer ID, rather than separating a list of names from a list of emails with no reliable link.
-
-The difference matters if two different customers happen to have the same name:
-
-| customer_id | customer_name | email |
-| --- | --- | --- |
-| 1 | Alice | alice.personal@example.test |
-| 2 | Alice | alice.work@example.test |
-
-One safe decomposition keeps the IDs in both pieces:
-
-`customer_names`:
-
-| customer_id | customer_name |
-| --- | --- |
-| 1 | Alice |
-| 2 | Alice |
-
-`customer_emails`:
-
-| customer_id | email |
-| --- | --- |
-| 1 | alice.personal@example.test |
-| 2 | alice.work@example.test |
-
-Joining on `customer_id` gives exactly the original two rows. But consider discarding the ID from `customer_emails` and keeping only `(customer_name, email)`. Joining those records to `customer_names` on the name produces this result:
-
-| customer_id | customer_name | email |
-| --- | --- | --- |
-| 1 | Alice | alice.personal@example.test |
-| 1 | Alice | alice.work@example.test |
-| 2 | Alice | alice.personal@example.test |
-| 2 | Alice | alice.work@example.test |
-
-The two cross-matched rows are invented; no original row said customer 1 had the work address or customer 2 had the personal address. The split lost the information that connected each customer to the correct email. A lossless decomposition must preserve that connection, not merely include all the original values somewhere in the pieces.
-
-Also check **dependency preservation**: can the original rules still be enforced on the separate tables without joining them merely to check validity? Some decompositions make enforcement more complicated even when the join is lossless.
-
-A lossless join and dependency preservation ask different questions. In the email example, the join reconstructs the data without extra rows because both tables retain the identifying customer ID. Dependency preservation concerns whether a rule, such as “a student has at most one teacher per subject,” can still be checked using keys or constraints within the resulting tables. The BCNF example below shows a lossless split where this second property is not automatic.
-
-## More precise definitions and higher forms
-
-Use these after the examples, rather than as the starting explanation. A **superkey** identifies a row but may contain unnecessary columns. A **prime attribute** belongs to at least one candidate key. A dependency is **nontrivial** when it determines something not already included on its left side.
-
-For example, suppose the following `orders` rows obey the rule that every order ID is unique:
-
-| order_id | customer_id | order_date |
-| --- | --- | --- |
-| 101 | 1 | 2026-10-05 |
-| 102 | 1 | 2026-10-06 |
-| 103 | 2 | 2026-10-06 |
-
-Here `order_id` is a candidate key because it identifies a row without any additional column. The pair `(order_id, customer_id)` is also a superkey, but it is not a candidate key: removing `customer_id` leaves a working key. Under these rules, `order_id` is prime, while `customer_id` and `order_date` are non-prime. The dependency `order_id → order_date` is nontrivial because the date is not part of the determinant on the left. By contrast, `(order_id, customer_id) → order_id` is trivial: the right-hand attribute is already included on the left.
-
-| Form | Rule or problem addressed |
-| --- | --- |
-| 3NF | For every nontrivial `X → A`, X is a superkey or A is prime. |
-| BCNF | For every nontrivial functional dependency, the determinant is a superkey. This removes 3NF's exception for prime attributes. |
-| 4NF | Separate independent multivalued facts, such as a person's independent lists of skills and hobbies. Formally, every nontrivial multivalued dependency has a superkey determinant. |
-| 5NF | Address join dependencies not implied by candidate keys, without creating spurious combinations. |
-| 6NF | No nontrivial join dependencies; useful in some temporal designs. Adding a timestamp alone does not establish 6NF. |
-| DKNF | All constraints follow from domains and keys. This is an ideal target, not simply the next numbered step. |
-
-The 3NF and BCNF rows differ only in the prime-attribute exception. For example, suppose each teacher teaches one subject and each student has one teacher per subject. In `(student, subject, teacher)`, `teacher → subject`, but teacher alone does not identify a row. Splitting teacher-subject and student-teacher facts is lossless, yet enforcing one teacher per student and subject now needs a cross-table rule. BCNF can therefore trade simpler facts for harder constraint enforcement. The BCNF section below works through this case with rows.
-
-For the DKNF distinction, imagine a small table of numbered order lines with a positive quantity:
-
-| order_id | line_number | quantity |
-| --- | --- | --- |
-| 101 | 1 | 2 |
-| 101 | 2 | 1 |
-| 102 | 1 | 1 |
-
-If the only business restrictions are that `order_id` and `line_number` together must be unique and `quantity` must be a positive integer, the restrictions follow from the key and the column domains. Now consider a different table where the delivery fee is set by the destination: every order with `destination = DE` must have `delivery_cents = 500`, and every order with `destination = FR` must have `delivery_cents = 900`.
-
-A row `(104, DE, 900)` has a unique order ID, a recognized destination and a nonnegative fee, yet violates the stated rule for German orders. Separate domain and key checks do not express the required relationship between `destination` and `delivery_cents`. That relationship needs an additional constraint or a different representation; it does not follow automatically from the allowed values of either column or from the key. DKNF asks whether every required constraint follows from domains and keys, not whether a table happens to look small or well-organized.
-
-Under this rule `destination → delivery_cents` is a functional dependency whose determinant is not a key, so the table also fails 3NF, and the same split fixes both. Store each destination's fee once in `delivery_rates`, keyed by `destination`, and let each order record only its destination. If the domain of an order's destination is the set of codes in `delivery_rates`, which a foreign key enforces, the fee rule now follows from the key of `delivery_rates`: the order no longer has a column in which 900 could be written for a German order.
-
-Splitting tables does not achieve DKNF in general. It works here because this rule can be rewritten as a key; a rule comparing several rows, such as "at most 50 orders per destination per day", would still need a separate constraint. See [Fagin's definition of domain-key normal form](https://s3.us.cloud-object-storage.appdomain.cloud/res-files/500-tods81.pdf).
-
-Before DKNF, `order_deliveries` (key: `order_id`; rule: the destination sets the fee):
-
-| order_id | destination | delivery_cents |
-| --- | --- | --- |
-| 101 | DE | 500 |
-| 102 | FR | 900 |
-| 103 | DE | 500 |
-
-After storing the fee with the destination, `delivery_rates` (key: `destination`):
-
-| destination | delivery_cents |
-| --- | --- |
-| DE | 500 |
-| FR | 900 |
-
-`order_destinations` (key: `order_id`; `destination` references `delivery_rates`):
-
-| order_id | destination |
-| --- | --- |
-| 101 | DE |
-| 102 | FR |
-| 103 | DE |
-
-## BCNF: show why overlapping keys matter
-
-Suppose each teacher teaches exactly one subject, and a student has one teacher for each subject. For `(student, subject, teacher)`, the candidate keys are `(student, subject)` and `(student, teacher)`. Every attribute is prime because it belongs to a candidate key.
-
-For example, Lee teaches Databases to Alice and Bob, while Rao teaches Networks to Alice. `teacher → subject` holds under the business rule. Teacher alone is not a superkey because Lee has several students. The dependency satisfies 3NF because `subject` is prime, even though `teacher` is not a superkey. It violates **Boyce–Codd normal form (BCNF)**, which requires a superkey on the left of every nontrivial functional dependency, without the prime-attribute exception.
-
-To remove the repeated teacher–subject fact, keep each teacher's subject once in `teacher_subject(teacher, subject)`, keyed by `teacher`. Record assignments in `student_teacher(student, teacher)`, keyed by `(student, teacher)`, with `teacher` referencing `teacher_subject`.
-
-The shared `teacher` determines the subject, making the join lossless. However, the split does not automatically preserve every original rule. Assigning a new teacher Chen to Databases, then assigning Alice to Chen, would pass the individual table keys but break the rule that Alice has only one teacher for Databases. The corrected *BCNF structure* therefore still needs a cross-table constraint or transaction-safe validation for that business rule. This is why lossless decomposition and dependency preservation are distinct questions.
-
-The constraint problem can be seen in actual rows. Suppose the `teacher_subject` table is extended with another Databases teacher:
-
-| teacher | subject |
-| --- | --- |
-| Lee | Databases |
-| Rao | Networks |
-| Chen | Databases |
-
-The `student_teacher` table can then contain both of these assignments without breaking its `(student, teacher)` key:
-
-| student | teacher |
-| --- | --- |
-| Alice | Lee |
-| Alice | Chen |
-
-Joining them gives:
-
-| student | subject | teacher |
-| --- | --- | --- |
-| Alice | Databases | Lee |
-| Alice | Databases | Chen |
-
-Both tables satisfy their own keys and `teacher → subject`, but the original rule that Alice has only one teacher per subject is violated. This example explains exactly what was lost from local enforcement. The decomposition is lossless, yet the `(student, subject) → teacher` rule must now be checked across the tables, for example by a safely enforced database-level mechanism. Checking once in application code without concurrency protection would not be enough.
-
-BCNF is useful when repeated facts remain because of overlapping keys. It is not a command to split every table further regardless of enforcement costs.
-
-In the valid assignments, Lee's subject is repeated on both of Lee's rows. If Lee switched to teaching Networks, both rows would need an update, the same kind of update anomaly as Alice's name in the opening example. Returning to those valid assignments, before BCNF, `student_subject_teacher` (candidate keys: `(student, subject)` and `(student, teacher)`):
-
-| student | subject | teacher |
-| --- | --- | --- |
-| Alice | Databases | Lee |
-| Bob | Databases | Lee |
-| Alice | Networks | Rao |
-
-After storing the teacher–subject fact in its own table, `teacher_subject` (key: `teacher`):
-
-| teacher | subject |
-| --- | --- |
-| Lee | Databases |
-| Rao | Networks |
-
-`student_teacher` (key: `(student, teacher)`; `teacher` references `teacher_subject`):
-
-| student | teacher |
-| --- | --- |
-| Alice | Lee |
-| Bob | Lee |
-| Alice | Rao |
-
-## 4NF: independent lists create repeated combinations
-
-Suppose a customer can have several preferred languages and several favorite categories, and these lists are independent. Alice prefers English (`en`) and German (`de`) and likes History and Computing. Independence means neither language restricts the categories: storing `(customer_name, language, category)` requires all four language/category pairings.
-
-These are **multivalued dependencies**: `customer_name →→ language` and `customer_name →→ category`. For one customer, the language list is the same regardless of which category is selected, and the category list is the same regardless of language. Adding a language requires a row for every category; deleting one combination can falsely suggest that a language is associated with only one category.
-
-Assume there are no other dependencies and the key is all three columns. The combined table has no nontrivial functional dependency with a non-superkey determinant, so it is in BCNF. It still violates **4NF**: the multivalued dependencies are nontrivial, and `customer_name` is not a superkey because a customer has several rows. BCNF alone does not remove this kind of repetition.
-
-Represent the two independent lists in `norm_languages(customer_name, language)` and `norm_categories(customer_name, category)` instead. Each table's two columns together form its key.
-
-Instead of four stored language-category combinations, we now store two language facts and two category facts. If Alice adds French, only `(Alice, fr)` needs to be inserted into `norm_languages`, not a row for every category. The query below produces all combinations when the application actually needs them.
+An arrow is a rule of the business, and a query can test whether the data obey it. Is there a customer with two addresses, or an order with two customers?
 
 ```sql
-CREATE TABLE norm_languages (
-    customer_name TEXT NOT NULL,
-    language TEXT NOT NULL,
-    PRIMARY KEY (customer_name, language)
-);
-CREATE TABLE norm_categories (
-    customer_name TEXT NOT NULL,
-    category TEXT NOT NULL,
-    PRIMARY KEY (customer_name, category)
-);
-INSERT INTO norm_languages VALUES ('Alice', 'en'), ('Alice', 'de');
-INSERT INTO norm_categories VALUES ('Alice', 'History'), ('Alice', 'Computing');
-
-SELECT l.language, c.category
-FROM norm_languages AS l
-JOIN norm_categories AS c ON c.customer_name = l.customer_name
-ORDER BY l.language, c.category;
+SELECT customer_id FROM sales GROUP BY customer_id HAVING count(DISTINCT email) > 1;
+SELECT product_id FROM sales GROUP BY product_id HAVING count(DISTINCT copies) > 1;
+```
+```text
+╭─────────────╮
+│ customer_id │
+╘═════════════╛
+╭────────────╮
+│ product_id │
+╞════════════╡
+│         10 │
+│         20 │
+╰────────────╯
 ```
 
-| language | category |
-|---|---|
-| de | Computing |
-| de | History |
-| en | Computing |
-| en | History |
+The first query finds nothing. The second finds both books, for each was bought once in one copy and once in two. So the number of copies is not a fact about the book.
 
-The join reconstructs all combinations because independence is the stated rule. If Alice prefers German only for History, that rule is false, and separating the lists would invent preferences. The decomposition is justified by meaning, not by seeing repeated strings in a sample.
+Could one find all the arrows in this way and never talk to anybody? The program [`dependencies.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/02_database_design/dependencies.py) tries it. It tests all 56 pairs of columns, with the four lines above and with the 1.8 million lines of the big shop:
 
-The text name is a short teaching identifier here; a production schema would normally reference a stable customer key.
+<!-- run: python big -->
+```console
+$ python -m dependencies
+determines       order      date  customer      name     email      book     title    copies
+order                          =         =         =         =         .         .         .
+date                 .                   .         .         .         .         .         .
+customer             .         .                   =         =         .         .         .
+name                 .         .         x                   x         .         .         .
+email                .         .         =         =                   .         .         .
+book                 .         .         .         .         .                   =         .
+title                .         .         .         .         .         =                   .
+copies               .         .         .         .         .         .         .
+12 rules in 4 lines, 10 are left in 1,820,490 lines
+```
 
-The independence assumption matters. Suppose Alice prefers English for Computing and German for History, rather than having two independent preference lists:
+![A grid of the eight columns. Ten pairs hold in both shops, two only in the four lines: name determines customer and name determines email. The pair title determines book holds in both, although it is no rule](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/02_database_design/02_normalization_rules.svg)
 
-| customer_name | language | category |
-| --- | --- | --- |
-| Alice | en | Computing |
-| Alice | de | History |
+In four lines a name belongs to one customer. In the big shop there are several people with the same name, and two rules are gone. So data can *disprove* an arrow, and more data disprove more of them. They can never prove one. Look at the pair from the title to the book. It holds in 1.8 million lines, and it is still not a rule of the shop. Next month a second edition may come out with the same title and another number. Whether an arrow is right is a question for the owner and not for the data.
 
-If we split this table into languages and categories as above, their join also produces `(Alice, en, History)` and `(Alice, de, Computing)`. Those extra combinations would claim preferences Alice never expressed. In this situation the relationship itself is a fact, so the three-column table must retain the pairings. The 4NF split is justified by independent multivalued relationships, not by repetition alone.
+## Cutting along the arrows
 
-For the original independent lists, before 4NF, `customer_preferences` (key: `(customer_name, language, category)`):
+Here is what the owner confirms:
 
-| customer_name | language | category |
-| --- | --- | --- |
-| Alice | en | History |
-| Alice | en | Computing |
-| Alice | de | History |
-| Alice | de | Computing |
+$$
+\text{order} \to \text{date, customer} \qquad \text{customer} \to \text{name, email}
+$$
 
-After separating the independent lists, `norm_languages` (key: `(customer_name, language)`):
+$$
+\text{book} \to \text{title} \qquad \text{order, book} \to \text{copies}
+$$
 
-| customer_name | language |
-| --- | --- |
-| Alice | en |
-| Alice | de |
+![The table sales with its columns colored by what they are facts about: order, customer, book, and the pair of order and book. Repeated values are dark. Below, the four tables into which it is cut, one for each color](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/02_database_design/02_normalization_facts.svg)
 
-`norm_categories` (key: `(customer_name, category)`):
+The key of `sales` is the pair of order and book. Only the number of copies needs both. All other columns are determined by less than the key, or by something that is not the key at all, and these are exactly the columns with repetitions. The two cases have names:
 
-| customer_name | category |
-| --- | --- |
-| Alice | History |
-| Alice | Computing |
+* The date depends on the order alone, which is a *part* of the key. A table in 1NF without such cases is in **second normal form**, 2NF.
+* The name depends on the customer, and the customer on the order. It is a detour over a column that is not a key. A table in 2NF without such detours is in **third normal form**, 3NF.
 
-## 5NF: three pairwise facts do not always imply a triple
+In practice you need not go through the forms one after the other. You make a table for each left side of an arrow, and put the right sides into it:
 
-A supplier–product–project relation can record which supplier is approved to supply which product to which project. Pairwise lists of supplier/product, supplier/project, and product/project are enough **only if** the business explicitly says every triple allowed by all three pairs is valid.
+<!-- run: sqlite -->
+```sql
+CREATE TABLE people    (customer_id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL);
+CREATE TABLE books     (product_id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+CREATE TABLE purchases (order_id INTEGER PRIMARY KEY, order_date TEXT NOT NULL,
+                        customer_id INTEGER NOT NULL REFERENCES people (customer_id));
+CREATE TABLE lines     (order_id INTEGER REFERENCES purchases (order_id),
+                        product_id INTEGER REFERENCES books (product_id),
+                        copies INTEGER NOT NULL, PRIMARY KEY (order_id, product_id));
 
-A supplier ID identifies a supplier, a product ID identifies a product, and a project ID identifies a project. In this example, a row means that the specific supplier is approved to deliver that specific product to that specific project. Merely having permission for each pair does not necessarily imply permission for the triple.
+INSERT INTO people    SELECT DISTINCT customer_id, name, email FROM sales;
+INSERT INTO books     SELECT DISTINCT product_id, title FROM sales;
+INSERT INTO purchases SELECT DISTINCT order_id, order_date, customer_id FROM sales;
+INSERT INTO lines     SELECT order_id, product_id, copies FROM sales;
+SELECT * FROM people;
+SELECT * FROM purchases;
+```
+```text
+╭─────────────┬───────┬───────────────────╮
+│ customer_id │ name  │       email       │
+╞═════════════╪═══════╪═══════════════════╡
+│           1 │ Alice │ alice@example.com │
+│           2 │ Bob   │ bob@example.com   │
+╰─────────────┴───────┴───────────────────╯
+╭──────────┬────────────┬─────────────╮
+│ order_id │ order_date │ customer_id │
+╞══════════╪════════════╪═════════════╡
+│      101 │ 2025-01-10 │           1 │
+│      102 │ 2025-01-12 │           1 │
+│      103 │ 2025-01-12 │           2 │
+╰──────────┴────────────┴─────────────╯
+```
 
-Consider these approved triples:
+Alice's address stands in one place. To change it is one row, a book without buyers is welcome in `books`, and Bob stays in `people` when his order is deleted. The three anomalies are gone, and not because the programs have become more careful. There is simply no second place any more.
 
-| supplier | product | project |
-| --- | --- | --- |
-| S1 | P1 | J1 |
-| S1 | P2 | J2 |
-| S2 | P1 | J2 |
+Something useful has happened along the way. An arrow has become a primary key. `customer_id` can occur only once in `people`, and so a customer *cannot* have two addresses. In `sales` this was a hope, and now it is a rule that the database checks. If the old table had already contained two addresses for Alice, the first `INSERT` would have failed, and somebody would have had to decide which one is right.
 
-Projecting them into pairs permits joining `(S1, P1)`, `(S1, J2)`, and `(P1, J2)` into `(S1, P1, J2)`, which was never approved. That is a **spurious tuple**: an invented combination. A naive three-way decomposition is lossy with respect to the intended association even if every original tuple can be recovered.
+## Is it still the same?
 
-Here are the three pairwise projections formed from those original approved triples.
+We have thrown away a table and kept four. If it was done well, a join gives us back exactly the old rows. That can be checked. `EXCEPT` shows the rows of one query that the other does not have:
 
-`supplier_product`:
+```sql
+CREATE VIEW joined AS
+SELECT order_id, product_id, copies, order_date, customer_id, name, email, title
+FROM lines JOIN purchases USING (order_id) JOIN people USING (customer_id) JOIN books USING (product_id);
 
-| supplier | product |
-| --- | --- |
-| S1 | P1 |
-| S1 | P2 |
-| S2 | P1 |
+SELECT (SELECT count(*) FROM joined) AS rows_joined,
+       (SELECT count(*) FROM (SELECT * FROM sales EXCEPT SELECT * FROM joined)) AS missing,
+       (SELECT count(*) FROM (SELECT * FROM joined EXCEPT SELECT * FROM sales)) AS surplus;
+```
+```text
+╭─────────────┬─────────┬─────────╮
+│ rows_joined │ missing │ surplus │
+╞═════════════╪═════════╪═════════╡
+│           4 │       0 │       0 │
+╰─────────────┴─────────┴─────────╯
+```
 
-`supplier_project`:
+Nothing missing, nothing added. A cut with this property is called **lossless**. It is not a matter of course. Carol has a simpler idea with two tables: which customer has placed which order, and which customer has bought which book. All columns are there, every row is correct, and the two are tied together by the customer:
 
-| supplier | project |
-| --- | --- |
-| S1 | J1 |
-| S1 | J2 |
-| S2 | J2 |
+```sql
+CREATE TABLE placed AS SELECT DISTINCT order_id, customer_id FROM sales;
+CREATE TABLE bought AS SELECT DISTINCT customer_id, product_id, copies FROM sales;
 
-`product_project`:
+SELECT order_id, name, title, copies,
+       iif((order_id, product_id, copies) IN (SELECT order_id, product_id, copies FROM sales), '', 'never') AS happened
+FROM placed JOIN bought USING (customer_id) JOIN people USING (customer_id) JOIN books USING (product_id)
+ORDER BY order_id, title, copies DESC;
+```
+```text
+╭──────────┬───────┬─────────────────┬────────┬──────────╮
+│ order_id │ name  │      title      │ copies │ happened │
+╞══════════╪═══════╪═════════════════╪════════╪══════════╡
+│      101 │ Alice │ Database Basics │      2 │          │
+│      101 │ Alice │ Database Basics │      1 │ never    │
+│      101 │ Alice │ SQL Practice    │      1 │          │
+│      102 │ Alice │ Database Basics │      2 │ never    │
+│      102 │ Alice │ Database Basics │      1 │          │
+│      102 │ Alice │ SQL Practice    │      1 │ never    │
+│      103 │ Bob   │ SQL Practice    │      2 │          │
+╰──────────┴───────┴─────────────────┴────────┴──────────╯
+```
 
-| product | project |
-| --- | --- |
-| P1 | J1 |
-| P1 | J2 |
-| P2 | J2 |
+Seven rows instead of four. Each of Alice's two orders has been combined with each of her three purchases, and three of these combinations never happened. And yet no row was lost, there are too many. What has been lost is the knowledge which are the right ones.
 
-Joining all three pairwise tables reconstructs the following rows:
+![Left: Alice's two orders and her three purchases, connected by the customer number, give six pairs, of which three are real. Right: the same with the order number, which leaves three](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/02_database_design/02_normalization_surplus.svg)
 
-| supplier | product | project | in original approvals? |
-| --- | --- | --- | --- |
-| S1 | P1 | J1 | yes |
-| S1 | P1 | J2 | no |
-| S1 | P2 | J2 | yes |
-| S2 | P1 | J2 | yes |
+When is a cut in two parts safe? The columns that both parts have in common must be a key of at least one of them. `purchases` and `people` share `customer_id`, and that is the key of `people`, so each order finds one person. `placed` and `bought` share it too, but there it is a key of neither.
 
-The row `(S1, P1, J2)` is not a harmless duplicate. It grants an approval that did not exist in the original relation. This is why the pairwise projection is not lossless under the first business rule.
+## The same number is not the same fact
 
-Replacing the three original triples with only their pairwise projections would admit `(S1, P1, J2)`, so it changes the meaning of the data.
+The shop's real table [`order_items`](https://github.com/djeada/Databases-Notes/blob/main/notes/01_introduction_to_databases/04_data_models.md) has a price, and `products` has a price too. Isn't that a repetition? It is not. One is the price today, and the other is what Alice paid on 10 January. When the price goes up, the first changes and the second must not. Two columns with the same content are redundant only if they must be the same *forever*. Whoever "normalizes" the old price away changes all old invoices. The note on [data integrity](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/05_data_integrity.md#a-price-that-changes-after-the-order) shows this with numbers.
 
-In a different business, the rules may explicitly guarantee that any supplier, product and project combination is permitted whenever all three pairwise permissions hold. For that business, the pairwise relationships themselves are the facts. A **join dependency** says that the triple relation must equal the join of these three projections for every valid state of the data.
+## A table that is still not right
 
-This second business's approvals are the before table at the end of this section. There, `(S2, P2, J1)` does not appear because supplier S2 has no permission for project J1, even though S2 can supply product P2 and P2 is approved for J1. Conversely, `(S1, P2, J2)` appears because all three relevant pairs are present. Under this business rule, every generated triple is supposed to be present, so the decomposition is lossless. The difference from the earlier counterexample is the *meaning of the approval rule*, not the shape of the table.
+Can a table be in third normal form and still repeat a fact? It takes two keys that overlap. The shop offers advice. Each adviser knows one topic, and each customer has one adviser per topic:
 
-Assume no pair of columns determines the third, so the candidate key of the combined table is `(supplier, product, project)`. There are also no independent lists that justify a two-table split. The table can therefore be in 4NF while still having a three-way join dependency not implied by its candidate key. **5NF** removes that remaining redundancy by storing the pairwise facts separately. Each resulting pair table has both columns as its key.
+```sql
+CREATE TABLE advice (
+    customer TEXT, topic TEXT, adviser TEXT NOT NULL,
+    PRIMARY KEY (customer, topic)
+);
+INSERT INTO advice VALUES ('Alice', 'SQL', 'Lee'), ('Alice', 'History', 'Rao'), ('Bob', 'SQL', 'Lee');
+UPDATE advice SET topic = 'Travel' WHERE customer = 'Bob' AND adviser = 'Lee';
+SELECT adviser, group_concat(topic, ' and ') AS topics FROM advice GROUP BY adviser;
+```
+```text
+╭─────────┬────────────────╮
+│ adviser │     topics     │
+╞═════════╪════════════════╡
+│ Lee     │ SQL and Travel │
+│ Rao     │ History        │
+╰─────────┴────────────────╯
+```
 
-5NF is useful for genuine multiway relationship rules, but a diagram with three pairwise edges is not enough evidence to remove the triple table. The first example must keep its triple approvals; only the second example's rule justifies the split.
+Lee now has two topics, against the rule, and no error came. The arrow from the adviser to the topic starts at something that is not a key. 3NF lets this pass, since `topic` is itself part of a key. **Boyce-Codd normal form**, BCNF, does not: whatever stands on the left side of an arrow must be a key of the table, or contain one. So we cut again, and the arrow becomes a key as before:
 
-Before 5NF, `approved_supplies`, under the rule that all three pairwise permissions imply approval (key: `(supplier, product, project)`):
+```sql
+CREATE TABLE advisers (adviser TEXT PRIMARY KEY, topic TEXT NOT NULL);
+CREATE TABLE advised  (customer TEXT, adviser TEXT REFERENCES advisers (adviser), PRIMARY KEY (customer, adviser));
+INSERT INTO advisers VALUES ('Lee', 'SQL'), ('Rao', 'History'), ('Chen', 'SQL');
+INSERT INTO advised VALUES ('Alice', 'Lee'), ('Alice', 'Rao'), ('Bob', 'Lee');
 
-| supplier | product | project |
-| --- | --- | --- |
-| S1 | P1 | J1 |
-| S1 | P2 | J1 |
-| S1 | P2 | J2 |
-| S2 | P2 | J2 |
+INSERT INTO advised VALUES ('Alice', 'Chen');
+SELECT customer, topic, group_concat(adviser, ' and ') AS has
+FROM advised JOIN advisers USING (adviser) GROUP BY customer, topic;
+```
+```text
+╭──────────┬─────────┬──────────────╮
+│ customer │  topic  │     has      │
+╞══════════╪═════════╪══════════════╡
+│ Alice    │ History │ Rao          │
+│ Alice    │ SQL     │ Chen and Lee │
+│ Bob      │ SQL     │ Lee          │
+╰──────────┴─────────┴──────────────╯
+```
 
-After separating the pairwise facts, `supplier_product` (key: `(supplier, product)`):
+Lee has one topic now. But Alice has two advisers for SQL, and this was the other rule! In the old table the primary key took care of it. Now the customer stands in one table and the topic in the other, and no key can see both. The cut is lossless, and still something has gone: a rule that the database was able to check. The cut does not **preserve the dependencies**, as the books put it.
 
-| supplier | product |
-| --- | --- |
-| S1 | P1 |
-| S1 | P2 |
-| S2 | P2 |
+There is a way to have both. Leave the topic in the table, and let a foreign key over two columns guarantee that it is the right one:
 
-`supplier_project` (key: `(supplier, project)`):
+```sql
+CREATE UNIQUE INDEX adviser_and_topic ON advisers (adviser, topic);
+CREATE TABLE advice_checked (
+    customer TEXT, topic TEXT, adviser TEXT NOT NULL,
+    PRIMARY KEY (customer, topic),
+    FOREIGN KEY (adviser, topic) REFERENCES advisers (adviser, topic)
+);
+INSERT INTO advice_checked VALUES ('Alice', 'SQL', 'Lee'), ('Alice', 'History', 'Rao'), ('Bob', 'SQL', 'Lee');
+INSERT INTO advice_checked VALUES ('Alice', 'SQL', 'Chen');
+UPDATE advice_checked SET topic = 'Travel' WHERE customer = 'Bob';
+```
+```text
+Error: UNIQUE constraint failed: advice_checked.customer, advice_checked.topic
+Error: FOREIGN KEY constraint failed
+```
 
-| supplier | project |
-| --- | --- |
-| S1 | J1 |
-| S1 | J2 |
-| S2 | J2 |
+The topic is repeated in each row, and it cannot be wrong. This is the first example of a repetition that is allowed because somebody watches over it. The [next note](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/03_denormalization.md) is about such cases.
 
-`product_project` (key: `(product, project)`):
+## Two lists in one table
 
-| product | project |
-| --- | --- |
-| P1 | J1 |
-| P2 | J1 |
-| P2 | J2 |
+One more kind of repetition has nothing to do with arrows. Alice reads English and German, and she likes History, Computing and Travel. The two lists have nothing to do with each other. If they are put into one table `(customer, language, subject)`, every language needs a row with every subject, or else it would look as if she read about Travel in German only. That makes $2\cdot3=6$ rows, and when she learns French, three more. In two tables there are $2+3=5$ rows, and French is one more. A table without such mixed lists is in **fourth normal form**.
 
-## 6NF and temporal facts
+The condition is that the lists are really independent. If Alice reads History in German and Computing in English, then the pairs are the fact. Cut apart, they would invent pairs, like Carol's two tables.
 
-Some temporal designs split independently changing facts into very small relations. A customer's address and credit limit may have different validity intervals. Keeping them in one versioned row can require copying one whenever only the other changes.
+The books know further forms. **Fifth normal form** asks whether a table of triples, such as supplier, book and branch, can be put together from its three tables of pairs. That is only right if every triple that the pairs allow is really meant. **Sixth normal form** keeps only one fact besides the key in each table, which is sometimes useful if every fact has its own history with dates. You will rarely need them, and the question is always the same one: does the join of the parts say exactly what the whole said?
 
-For example, separate address history `(customer_id, valid_from, valid_to, address)` and credit-limit history `(customer_id, valid_from, valid_to, limit_cents)` let each fact have its own timeline. Queries must still define interval endpoints, gaps, overlap rules, and how facts are combined at a chosen time. Timestamped tables are not automatically 6NF; the formal criterion concerns irreducible join dependencies.
+## How far to go
 
-Suppose both facts were originally kept in a single versioned customer table, with dates representing the first valid day and the first day after the interval. A range from `2026-01-01` to `2026-02-01` includes January but not February 1.
-
-The combined history is the before table at the end of this section. On February 1 only the credit limit changed, but the address had to be repeated in a new row. On March 1 only the address changed, but the credit limit had to be copied again. If these two facts genuinely vary independently, their histories can be stored separately. Adjacent intervals with the same address can be combined in the address history; adjacent intervals with the same limit can be combined in the limit history.
-
-For a query asking about `2026-02-15`, the address row valid on that date says Berlin and the limit row says 150000. The answer is obtained by matching the customer and the overlapping intervals, not by joining on equal `valid_from` dates: the starts of the two histories need not coincide.
-
-| as_of_date | customer_id | address | limit_cents |
-| --- | --- | --- | --- |
-| 2026-02-15 | 1 | Berlin | 150000 |
-
-To reconstruct the original history, join rows for the same customer whose intervals overlap, and use the intersection as the resulting interval. The Berlin address interval overlaps both credit-limit intervals, recovering the January and February rows; the Leipzig interval recovers the March row. This is a temporal join, rather than a natural join on the two date columns.
-
-Each history needs explicit rules about interval overlap, gaps, and inclusive or exclusive boundaries. This example shows why independently changing temporal facts may be separated; it does not establish that any table with timestamps is in 6NF. The formal requirement is that the relation have no nontrivial join dependency, assessed against the full set of business constraints. For interval data, the decomposition and join must use temporal semantics; see [Darwen's explanation of 6NF and temporal histories](https://www.dcs.warwick.ac.uk/~hugh/TTM/TemporalData.Warwick.pdf).
-
-Most operational designs begin with 3NF or a carefully reasoned BCNF design, then inspect actual rules that motivate higher forms. PostgreSQL and other relational engines implement the resulting tables and constraints; there is no `NORMALIZE TABLE` command that discovers your business dependencies for you.
-
-Before the temporal split discussed for 6NF, `customer_history` (key: `(customer_id, valid_from)`, with nonoverlapping intervals per customer):
-
-| customer_id | valid_from | valid_to | address | limit_cents |
-| --- | --- | --- | --- | --- |
-| 1 | 2026-01-01 | 2026-02-01 | Berlin | 100000 |
-| 1 | 2026-02-01 | 2026-03-01 | Berlin | 150000 |
-| 1 | 2026-03-01 | 2026-04-01 | Leipzig | 150000 |
-
-After giving each fact its own timeline, `customer_address_history` (key: `(customer_id, valid_from)`, with nonoverlapping intervals per customer):
-
-| customer_id | valid_from | valid_to | address |
-| --- | --- | --- | --- |
-| 1 | 2026-01-01 | 2026-03-01 | Berlin |
-| 1 | 2026-03-01 | 2026-04-01 | Leipzig |
-
-`customer_limit_history` (key: `(customer_id, valid_from)`, with nonoverlapping intervals per customer):
-
-| customer_id | valid_from | valid_to | limit_cents |
-| --- | --- | --- | --- |
-| 1 | 2026-01-01 | 2026-02-01 | 100000 |
-| 1 | 2026-02-01 | 2026-04-01 | 150000 |
-
-## A design review procedure
-
-Use a small **incorrect-versus-correct** checklist before declaring a schema normalized:
-
-| Check | Incorrect or unproven | Correct approach |
+| Form | It forbids | In our example |
 |---|---|---|
-| Business dependencies | Infer `title → product_id` from a few rows | Confirm rules with the domain; several products may share a title |
-| Keys | Inspect only the chosen primary key | Identify all candidate keys and test partial and transitive dependencies |
-| Lossless joins | Split a triple into pairs because each pair looks valid | Join projections and check for missing or spurious tuples |
-| Constraints | Assume a lossless split preserves every rule | List which rules remain local and which require cross-table enforcement |
-| Historical facts | Replace past charged price with current catalog price | Keep distinct facts with their actual owner and time meaning |
-| Performance | Duplicate customer names to avoid an unmeasured join | Measure first; plan maintenance if redundancy is justified |
+| 1NF | several values in a cell | `10x2, 20x1` |
+| 2NF | a column that depends on a part of the key | the date of the order in each line |
+| 3NF | a column that depends on another column outside the key | the name of the customer in each order |
+| BCNF | every arrow that does not start at a key | the topic of the adviser |
+| 4NF | two independent lists in one table | languages and subjects |
 
-Check insertion, update, and deletion anomalies using counterexamples, not only happy-path data. Finally compare any proposed decomposition against the application's real business rules.
+Each form includes those above it. For the tables of a shop, 3NF is the place to start, and most tables that reach it are in BCNF as well. If one is not, look at which rule would be lost before you cut.
 
-Normalization protects representation; concurrency control protects overlapping changes. A normalized schema can still suffer a lost update if the application uses unsafe read-and-write logic.
+There is no command that normalizes a table. The database does not know that `email` belongs to the customer. You have to say it, and the way to say it is a key. Normalized tables also do not protect from everything. If two programs read the stock at the same moment and both write back one less, a copy [is sold twice](https://github.com/djeada/Databases-Notes/blob/main/notes/07_concurrency_control/04_double_booking_problem.md), in the best-cut table of the world. And speed is sometimes a reason to go back a step, on purpose and with open eyes.
 
-For example, even in a normalized `inventory(product_id, stock_count)` table, two transactions may both read stock 10 and each independently decide to write 9 after one item is sold:
+## Questions
 
-| step | transaction A | transaction B | stored stock_count |
-| --- | --- | --- | --- |
-| Start |  |  | 10 |
-| Read | reads 10 |  | 10 |
-| Read |  | reads 10 | 10 |
-| Write | writes 9 |  | 9 |
-| Write |  | writes 9 | 9 |
+<details>
+<summary>1. A table <code>deliveries (order_id, postcode, city, delivered_on)</code> has the key <code>order_id</code>. In which form is it, and is it worth cutting?</summary>
 
-Two items were sold, so the correct result is 8, but the final stored value is 9. That lost update cannot be repaired by moving columns into additional tables; it needs appropriate transactional update logic, locking, or other concurrency control.
+If a postcode always belongs to one city, there is an arrow from the postcode to the city, and the postcode is not a key. So the table is in 2NF, since a key of one column has no parts, but not in 3NF. The clean cut would be a table of postcodes. Ask the owner first, though. In many countries one postcode covers several places, and then the arrow is simply wrong. And even where it holds, the address on a delivery is what was printed on the parcel. If a town changes its name later, the old delivery should perhaps not change with it.
 
-## Summary
+</details>
 
-| Normal Form | Main Rule                                                                                                                    |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| 1NF         | Each column contains atomic (single) values; no repeating groups or lists in a cell.                                         |
-| 2NF         | Must be in 1NF + no non-prime attribute depends on a proper subset of any candidate key.                                    |
-| 3NF         | Must be in 2NF + no transitive dependencies of non-key attributes on keys (in the usual simplified rule).                    |
-| BCNF        | Must be in 3NF + every determinant is a superkey (for every non-trivial functional dependency X → Y, X must be a superkey).  |
-| 4NF         | Must be in BCNF + no non-trivial multivalued dependencies unless the determinant is a superkey.                              |
-| 5NF         | Must be in 4NF + no non-trivial join dependencies unless implied by candidate keys.                                          |
-| 6NF         | No non-trivial join dependencies at all; temporal decompositions use the appropriate interval semantics.                      |
-| DKNF        | Every constraint follows from domains and keys; this is a separate criterion, not the next numbered form.                     |
+<details>
+<summary>2. You find an old table <code>sales</code> in which customer 1 has two addresses. You run <code>INSERT INTO people SELECT DISTINCT customer_id, name, email FROM sales</code>. What happens, and what would you do?</summary>
 
-### Easy way to remember (1NF–BCNF)
+`DISTINCT` keeps both rows, because they differ, and the second one violates the primary key. The whole statement fails. This is good, for there is a question here that a query cannot answer: which address is right? Usually the one of the latest order, which you can select with a [window function](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/11_window_functions.md). Write down the rows that you have decided against, so that somebody can check them.
 
-- 1NF: One value per cell.
-- 2NF: No partial dependencies.
-- 3NF: No transitive dependencies (simplified).
-- BCNF: Every determinant must be a superkey.
+</details>
 
-Remember: In the chain from 1NF through 6NF, with BCNF between 3NF and 4NF, each higher form satisfies the lower forms. These are increasingly strict conditions on the business dependencies, not a requirement to split every table at every step. A table that already satisfies a form needs no further decomposition for that form.
+<details>
+<summary>3. Carol's cut into <code>placed</code> and <code>bought</code> gave three surplus rows. How many would it be for a customer with 10 orders of 2 different books each?</summary>
 
-## Check your understanding
+The customer has 10 orders and 20 purchases (if no two are alike), and the join combines all of them: $10\cdot20=200$ rows. Of these 20 are real, and 180 never happened. The number of false rows grows with the square of the number of orders, while the number of true ones only grows in step with it. That is why such a mistake passes with test data and is noticed only when a report shows ten times the sales.
 
-1. Which anomaly appears when Alice has different names on different order lines?
-2. Why does an order's customer belong in `orders`, rather than every item row?
-3. Why should purchase price remain on the order item?
-4. What could go wrong if a decomposition loses the columns connecting its pieces?
-
-Continue with [denormalization](https://github.com/djeada/Databases-Notes/blob/main/notes/02_database_design/03_denormalization.md) to learn when a measured read workload justifies deliberate duplication.
+</details>

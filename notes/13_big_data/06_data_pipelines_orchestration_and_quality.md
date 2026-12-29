@@ -1,917 +1,279 @@
 # Data Pipelines, Orchestration, and Data Quality
 
-A data platform is more than storage and queries. Data has to move from sources to destinations reliably, transformations must run in the correct order, failures must be retried safely, and downstream users need to know whether the resulting tables are fresh and trustworthy.
+On the morning of 15 October the owner of the bookshop opens her report and is delighted: yesterday the shop sold 3,930 order lines, twice as many as ever on a Tuesday. Then she looks into the storeroom, where not twice as many books are missing.
 
-That collection of work is a **data pipeline**.
+What happened was this. Every night a job copies the sales of the day into the [warehouse](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/01_data_warehousing.md). In this night the computer was restarted just after the copying and just before the job had noted that it was done. The job was started again, saw no note, and did its work a second time. No program reported an error.
 
-## Pipeline mental model
+A chain of such jobs, from the shop to the report, is called a **data pipeline**. Copying is the easy part. This note is about what goes wrong on the way: jobs that die, rows that come too late, steps that start too early, and files that arrive in good order with nonsense inside. We shall let each of these happen and then prevent it.
 
-A simple pipeline might be:
+## Dying at every step
 
-```text
-PostgreSQL
-    │
-    ▼
-extract orders
-    │
-    ▼
-raw storage
-    │
-    ▼
-clean / deduplicate
-    │
-    ▼
-build fact_sales
-    │
-    ▼
-run quality checks
-    │
-    ▼
-publish dashboard tables
-```
+The job has two steps, copy the day and note that it is done. The warehouse is only a schema in the same PostgreSQL here:
 
-The important point is that each stage has inputs, outputs, dependencies, and failure behavior.
-
-## Batch pipeline example
-
-Suppose a daily sales report needs yesterday's completed orders.
-
-A naive process could be:
-
-```text
-02:00 export orders
-02:10 transform CSV
-02:20 load warehouse
-02:30 refresh dashboard
-```
-
-This works until the export is late. If the later steps run only according to wall-clock time, they may process incomplete data.
-
-A dependency-aware workflow is better:
-
-```text
-extract_orders
-      │
-      ▼
-validate_raw
-      │
-      ▼
-load_staging
-      │
-      ▼
-build_sales_mart
-      │
-      ▼
-test_sales_mart
-      │
-      ▼
-refresh_bi
-```
-
-The next task runs because its dependency succeeded, not merely because a clock reached a specific minute.
-
-## Orchestration
-
-An orchestrator coordinates pipeline tasks.
-
-Common responsibilities include:
-
-- scheduling,
-- dependency management,
-- retries,
-- task state,
-- parameter passing,
-- backfills,
-- logging,
-- alerting,
-- concurrency limits.
-
-Common tools include:
-
-| Tool | Typical use |
-| --- | --- |
-| Apache Airflow | general batch workflow orchestration |
-| Dagster | asset-oriented data orchestration |
-| Prefect | Python-oriented workflow orchestration |
-| cloud-native schedulers | managed integration with one cloud platform |
-| dbt Cloud jobs | SQL transformation workflows centered on dbt |
-
-The orchestrator should not usually contain all transformation logic itself. It should coordinate tools that perform the work.
-
-## DAGs
-
-A workflow is often represented as a **directed acyclic graph (DAG)**.
-
-```text
-          ┌──► customer_dimension ──┐
-extract ──┤                         ├──► sales_mart
-          └──► product_dimension ───┘
-                    ▲
-                    │
-                 orders_fact
-```
-
-"Directed" means dependencies have direction.
-
-"Acyclic" means tasks cannot depend on themselves through a loop.
-
-A cycle would be impossible to schedule:
-
-```text
-A depends on B
-B depends on C
-C depends on A
-```
-
-## Airflow-style example
-
-A simplified workflow can look like:
-
-```python
-from airflow.sdk import DAG, task
-from datetime import datetime
-
-
-with DAG(
-    dag_id="daily_sales",
-    schedule="@daily",
-    start_date=datetime(2026, 1, 1),
-    catchup=False,
-) as dag:
-
-    @task
-    def extract():
-        print("extract orders")
-
-    @task
-    def transform():
-        print("build fact_sales")
-
-    @task
-    def validate():
-        print("run quality checks")
-
-    validate(transform(extract()))
-```
-
-The important idea is the dependency graph, not the exact API syntax. Airflow versions and deployment styles evolve, so production projects should follow the documentation matching their installed version.
-
-A useful local debugging pattern is to test a DAG before relying on a scheduler. Modern Airflow documentation provides a `dag.test()` workflow for executing a DAG run locally after the metadata database is initialized.
-
-## Scheduling versus event-driven execution
-
-Not every pipeline should run at midnight.
-
-### Schedule-driven
-
-```text
-every hour
-   │
-   ▼
-load new events
-```
-
-Good for:
-- reports,
-- periodic synchronization,
-- bounded batch workloads.
-
-### Event-driven
-
-```text
-new file lands
-      │
-      ▼
-trigger processing
-```
-
-Good for:
-- unpredictable arrival times,
-- low-latency ingestion,
-- workflows where completion of one system should immediately trigger another.
-
-### Continuous streaming
-
-```text
-events arrive continuously
-        │
-        ▼
-stream processor remains running
-```
-
-Good for:
-- real-time processing,
-- high-volume event flows.
-
-The scheduling model should match the business latency requirement.
-
-## Idempotency
-
-Retries are unavoidable.
-
-A pipeline task should ideally produce the same final state when repeated with the same input.
-
-Bad pattern:
-
+<!-- run: postgres big -->
 ```sql
-INSERT INTO daily_sales
-SELECT *
-FROM staging_sales;
+CREATE SCHEMA warehouse;
+CREATE TABLE warehouse.sales (
+    day DATE NOT NULL, order_id INTEGER NOT NULL, line_number INTEGER NOT NULL,
+    product_id INTEGER NOT NULL, turnover_cents INTEGER NOT NULL
+);
+CREATE TABLE warehouse.progress (loaded_up_to DATE NOT NULL);
+INSERT INTO warehouse.progress VALUES ('2025-10-13');
 ```
 
-Example source (`staging_sales`) and target (`daily_sales`) before the insert:
+A job of a few steps can only die in a few places, so we can try them all. The program [`crash_points.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/13_big_data/crash_points.py) loads the day in four different ways. Each time it kills the job after one of the steps, looks into the warehouse, starts the job again, and looks once more:
 
-`staging_sales`
+```console
+$ python -m crash_points
+the day has 1,965 order lines
+way            dies after   then in the warehouse   after the second run
+add            INSERT                       1,965                  3,930   wrong
+add            UPDATE                       1,965                  1,965
+add new keys   INSERT                       1,965                  1,965
+add new keys   UPDATE                       1,965                  1,965
+delete, add    DELETE                           0                  1,965
+delete, add    INSERT                       1,965                  1,965
+delete, add    UPDATE                       1,965                  1,965
+replace        BEGIN                            0                  1,965
+replace        DELETE                           0                  1,965
+replace        INSERT                           0                  1,965
+replace        UPDATE                           0                  1,965
+replace        COMMIT                       1,965                  1,965
+```
 
-| sale_id | sales_date | revenue |
-|---:|---|---:|
-| 1001 | 2026-09-30 | 49.90 |
+The first way is the one of our unlucky night, and one of its two places is fatal. The other three are always right in the end. They have something in common: doing them twice gives the same result as doing them once. Such a job is called **idempotent**. It need not find out what its predecessor has managed to do. It simply does everything again.
 
-`daily_sales` is empty. After one run, it contains one row; after a retry of the same insert, it contains two copies:
+`add new keys` relies on a unique key in the warehouse and on `INSERT ... ON CONFLICT DO NOTHING`. It adds what is missing, but it does not notice that a line has changed in the meantime. `delete, add` removes the day and writes it anew, so that corrections arrive as well. But look at the zero. If the job dies between the two steps, or if somebody opens the report at this moment, the 14th of October is gone. `replace` does the same inside one [transaction](https://github.com/djeada/Databases-Notes/blob/main/notes/04_acid_properties_and_transactions/02_atomicity.md), together with the note about the progress:
 
-| sale_id | sales_date | revenue |
-|---:|---|---:|
-| 1001 | 2026-09-30 | 49.90 |
-| 1001 | 2026-09-30 | 49.90 |
-
-If the task retries, rows may duplicate.
-
-Safer options include:
-
-- delete-and-replace one known partition,
-- `MERGE` by stable key,
-- load into a temporary table then swap,
-- write immutable partitions,
-- enforce unique constraints where appropriate.
-
-Example partition replacement:
-
-```sql
+```
 BEGIN;
-
-DELETE FROM daily_sales
-WHERE sales_date = DATE '2026-09-30';
-
-INSERT INTO daily_sales
-SELECT *
-FROM staging_sales
-WHERE sales_date = DATE '2026-09-30';
-
+DELETE FROM warehouse.sales WHERE day = '2025-10-14';
+INSERT INTO warehouse.sales SELECT ... WHERE o.order_date = '2025-10-14' AND o.status = 'completed';
+UPDATE warehouse.progress SET loaded_up_to = '2025-10-14';
 COMMIT;
 ```
 
-Example `staging_sales` rows for the date being replaced:
+Make this the normal form of a nightly job. Where the warehouse consists of files, the day is a folder, and one writes a new folder and puts it in the place of the old one.
 
-| sale_id | sales_date | revenue |
-|---:|---|---:|
-| 1001 | 2026-09-30 | 49.90 |
-| 1002 | 2026-09-30 | 39.00 |
+The day is an argument of the job and is never taken from the clock. A job that asks for "yesterday" does the wrong thing when it is started again after midnight. One that is told `2025-10-14` can also be run for a day three years ago. When the owner changes the definition of turnover, a loop over 1,096 days replaces them all, one after another, and may be interrupted at any time. This is called a **backfill**, and it costs nothing extra if the job is idempotent.
 
-Before replacement, `daily_sales` contains a stale value for September 30:
+## Rows that come too late
 
-| sale_id | sales_date | revenue |
-|---:|---|---:|
-| 1000 | 2026-09-29 | 20.00 |
-| 1001 | 2026-09-30 | 45.00 |
-
-After commit, `daily_sales` has one copy of each source row for that date. Rows for other dates remain unchanged:
-
-| sale_id | sales_date | revenue |
-|---:|---|---:|
-| 1000 | 2026-09-29 | 20.00 |
-| 1001 | 2026-09-30 | 49.90 |
-| 1002 | 2026-09-30 | 39.00 |
-
-Now rerunning the same date produces the same logical result.
-
-## Checkpoints
-
-Incremental pipelines need to remember progress.
-
-Possible checkpoints include:
-
-- maximum processed ID,
-- source timestamp,
-- Kafka offset,
-- CDC log position,
-- completed partition,
-- object-storage file manifest.
-
-A timestamp-only checkpoint can be dangerous if several records share the same timestamp or clocks are inconsistent.
-
-Safer patterns often combine:
-
-```text
-(updated_at, primary_key)
-```
-
-or use a source-native change position.
-
-## Backfills
-
-A **backfill** reruns historical periods.
-
-Example:
-
-```text
-normal daily run:
-2026-09-30
-
-backfill:
-2026-09-01
-2026-09-02
-...
-2026-09-29
-```
-
-A well-designed pipeline separates **logical data date** from the current wall-clock time.
-
-Bad:
-
-```python
-date = datetime.now().date()
-```
-
-Better:
-
-```text
-task receives partition_date = 2026-09-14
-```
-
-Then the same code can process today or a historical date.
-
-## Raw, staging, and curated layers
-
-A common pattern is:
-
-```text
-raw
- │
- ├── close to source representation
- │
- ▼
-staging
- │
- ├── cleaned types and standardized names
- │
- ▼
-curated
- │
- ├── business logic and shared definitions
- │
- ▼
-marts
-    └── consumer-oriented reporting tables
-```
-
-Different organizations use names such as:
-
-- bronze / silver / gold,
-- raw / refined / curated,
-- staging / intermediate / marts.
-
-The names matter less than having clear responsibilities.
-
-## dbt
-
-dbt is commonly used to transform warehouse or lakehouse data with version-controlled SQL.
-
-A model might be:
+Loading a complete day is wasteful if there are few changes, and too slow if the report should be five minutes old and not a day. Then one wants to copy only what is new. The shop notes the time at which an order was completed, and the job remembers the latest time that it has seen, the **watermark**. Next time it asks for everything after it.
 
 ```sql
--- models/orders_daily.sql
+ALTER TABLE orders ADD COLUMN completed_at TIMESTAMPTZ, ADD COLUMN changed_by XID8;
+CREATE INDEX ON orders (completed_at);
+CREATE TABLE warehouse.completed (order_id INTEGER PRIMARY KEY, completed_at TIMESTAMPTZ NOT NULL);
 
-SELECT
-    CAST(created_at AS DATE) AS order_date,
-    COUNT(*) AS orders,
-    SUM(total_amount) AS revenue
-FROM {{ ref('stg_orders') }}
-WHERE status = 'completed'
-GROUP BY 1
+CREATE FUNCTION load_new() RETURNS SETOF INTEGER LANGUAGE sql AS $$
+    INSERT INTO warehouse.completed
+    SELECT order_id, completed_at FROM orders
+    WHERE completed_at > (SELECT coalesce(max(completed_at), '-infinity') FROM warehouse.completed)
+    RETURNING order_id;
+$$;
 ```
 
-Example `stg_orders` input rows:
-
-| created_at | status | total_amount |
-|---|---|---:|
-| 2026-10-01 09:00:00 | completed | 49.90 |
-| 2026-10-01 10:00:00 | completed | 10.00 |
-| 2026-10-01 11:00:00 | pending | 5.00 |
-| 2026-10-02 08:00:00 | completed | 12.50 |
-
-Result (`orders_daily`):
-
-| order_date | orders | revenue |
-|---|---:|---:|
-| 2026-10-01 | 2 | 59.90 |
-| 2026-10-02 | 1 | 12.50 |
-
-The `ref()` call establishes a dependency.
-
-Conceptually:
+It looks watertight. Now two parcels are packed at the same time. `A` takes a little longer, because she has to look for the tape, `B` is faster, and `C` is the job:
 
 ```text
-source orders
-     │
-     ▼
-stg_orders
-     │
-     ▼
-orders_daily
+A> BEGIN;
+BEGIN
+A> UPDATE orders SET status = 'completed', completed_at = now() WHERE order_id = 999998;
+UPDATE 1
+B> UPDATE orders SET status = 'completed', completed_at = now() WHERE order_id = 999999;
+UPDATE 1
+C> SELECT * FROM load_new();
+ load_new
+----------
+   999999
+(1 row)
+A> COMMIT;
+COMMIT
+B> UPDATE orders SET status = 'completed', completed_at = now() WHERE order_id = 1000000;
+UPDATE 1
+C> SELECT * FROM load_new();
+ load_new
+----------
+  1000000
+(1 row)
+C> SELECT order_id FROM orders WHERE completed_at IS NOT NULL EXCEPT SELECT order_id FROM warehouse.completed;
+ order_id
+----------
+   999998
+(1 row)
 ```
 
-dbt is popular because analysts and analytics engineers can express transformations in SQL while gaining dependency graphs, testing, documentation, and reproducible builds.
+Order 999998 will never arrive. When the job ran for the first time, the order was not committed and therefore invisible. When it ran for the second time, the order was visible, but with a time *before* the watermark. The time is taken when the row is written, and the row appears when the transaction ends, and in between somebody else can overtake.
 
-## Data quality
+![Time runs to the right. The transaction A writes its time early and commits late. The job runs in between, sees only order B and sets the watermark to its time, so that the later run looks to the right of it and A lies to the left](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/13_big_data/06_data_pipelines_orchestration_and_quality_watermark.svg)
 
-A pipeline is not successful merely because every task returned exit code zero.
+This is the most common way in which a pipeline loses rows, and no test with a single user will show it. Numbers from a sequence behave in the same way, since they too are given out before the commit.
 
-Example failure:
+The simple cure is to look back a little further each time, say `completed_at > watermark - interval '1 hour'`. The rows of the last hour are read again and again, which does no harm because the job is idempotent. An hour is enough if no transaction lasts longer than an hour. But there are other latecomers. The market stall has no network and sends its sales two days later, with their true time. So count how late your rows really are and be generous. A day of the shop has about 2,000 lines, and even if the job read the last thirty days again each night, that would be 60,000 lines and less than a second.
 
-```text
-extract task      SUCCESS
-transform task    SUCCESS
-load task         SUCCESS
-
-but revenue = 0 because source field changed
-```
-
-This is why data tests are necessary.
-
-## Common quality dimensions
-
-The checks below use these sample `orders` rows:
-
-| order_id | status |
-|---:|---|
-| 1001 | paid |
-| 1002 | paid |
-| 1002 | refunded |
-| NULL | pending |
-
-For referential integrity and freshness, use these separate input tables:
-
-`dim_product`
-
-| product_key | category |
-|---:|---|
-| 1 | Books |
-
-`fact_sales`
-
-| order_id | product_key | loaded_at |
-|---:|---:|---|
-| 1001 | 1 | 2026-10-04 08:00:00 |
-| 1002 | 99 | 2026-10-04 08:30:00 |
-
-### Completeness
-
-Are required records or fields present?
+PostgreSQL also knows an exact cure for the overtaking. Each transaction has a number, and `pg_snapshot_xmin(pg_current_snapshot())` is the [lowest number that is still active](https://www.postgresql.org/docs/18/functions-info.html#FUNCTIONS-PG-SNAPSHOT). Everything below it is finished for good. If each row stores the number of the transaction that has written it, the job can take exactly the rows between the bound of the last time and the new one:
 
 ```sql
-SELECT COUNT(*)
-FROM orders
-WHERE order_id IS NULL;
+CREATE TABLE warehouse.bound (upto XID8 NOT NULL);
+INSERT INTO warehouse.bound VALUES (pg_current_xact_id());
+TRUNCATE warehouse.completed;
+
+CREATE OR REPLACE FUNCTION load_new() RETURNS SETOF INTEGER LANGUAGE sql AS $$
+    WITH bounds AS MATERIALIZED (
+        SELECT upto AS old, pg_snapshot_xmin(pg_current_snapshot()) AS new FROM warehouse.bound
+    ), remember AS (
+        UPDATE warehouse.bound SET upto = new FROM bounds
+    )
+    INSERT INTO warehouse.completed
+    SELECT order_id, completed_at FROM orders, bounds WHERE changed_by >= old AND changed_by < new
+    RETURNING order_id;
+$$;
+UPDATE orders SET status = 'open', completed_at = NULL WHERE order_id >= 999998;
 ```
 
-Expected: zero.
+```text
+A> BEGIN;
+BEGIN
+A> UPDATE orders SET status = 'completed', completed_at = now(), changed_by = pg_current_xact_id() WHERE order_id = 999998;
+UPDATE 1
+B> UPDATE orders SET status = 'completed', completed_at = now(), changed_by = pg_current_xact_id() WHERE order_id = 999999;
+UPDATE 1
+C> SELECT * FROM load_new();
+ load_new
+----------
+(0 rows)
+A> COMMIT;
+COMMIT
+C> SELECT * FROM load_new();
+ load_new
+----------
+   999998
+   999999
+(2 rows)
+```
 
-Result on the sample rows:
+The first run takes nothing, although order 999999 is already visible, because a transaction with a lower number is still open. The second run gets both. The price is that one forgotten open transaction stops the loading, so watch the age of the bound.
 
-| COUNT(*) |
-|---:|
-| 1 |
+Two kinds of change are invisible to every query of this sort: a deleted row, and a row that somebody has changed without touching `completed_at`. For these one has to compare both sides now and then, day by day, count and sum. Or one reads the [log of the database](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/05_streaming_kafka_and_cdc.md#reading-along-in-the-log), in which nothing is missing.
 
-### Uniqueness
+## First this, then that
+
+The report needs the sales, the sales need the orders and the books, and the sales of the branch have to be checked before they are added. Many shops begin with a clock: orders at 2:00, books at 2:10, the report at 3:00. This works until the night in which the orders take 70 minutes. The report is then made from half the data, on time and without an error.
+
+So do not tell the computer when a step should start, but what it needs. The steps and their needs form a graph with arrows and without circles, called a **DAG** (directed acyclic graph), and an order in which every step comes after those it needs can be calculated from it. The program that does this and looks after the steps is an **orchestrator**. A small one needs less than a hundred lines, [`night_shift.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/13_big_data/night_shift.py). In this night it meets with two mishaps. An employee holds a lock on the table of books for two seconds, and the file of the branch contains one line twice.
+
+```console
+$ python -m night_shift
+load branch    done
+copy orders    done
+copy books     canceling statement due to lock timeout; next try in 1 s
+copy books     canceling statement due to lock timeout; next try in 2 s
+copy books     done
+check branch   FAILED: could not create unique index "one_row_per_line"
+sales          done
+report         done
+branch sales   skipped, because of: check branch
+```
+
+The two mishaps are treated differently, and they should be. A lock, a broken connection or a full server will probably be over soon, so the step tries again and doubles its waiting time each time. A line that stands twice in the file will still stand there twice in a minute. Trying again would only delay the alarm. Which errors belong to which kind is discussed in [Accessing a Database in Code](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/05_accessing_database_in_code.md#which-errors-deserve-a-second-try).
+
+Everything that depends on the failed step is left out, and everything else goes on. The owner has her report, without the branch. It must say so, or she will think that the branch had a bad day. Each report should show up to which day its data go and what is missing.
+
+When does one need a real orchestrator, such as [Airflow](https://airflow.apache.org/docs/apache-airflow/stable/index.html), which draws the graph, keeps a history of all runs, and repeats only the steps that have failed? Let each step fail in one night out of a thousand. Of $n$ steps all succeed with the probability $0.999^n$. With the seven steps from above there is trouble with the probability $1-0.999^7=0.007$, which means two or three nights a year. A script and a mail are enough for that. With 300 steps it is
+
+$$
+1-0.999^{300}=0.26 ,
+$$
+
+every fourth night, and somebody has to find out each time which step it was, repeat it, and let everything behind it follow. At that size the tool pays for the work of running it. The calculation also shows what automatic repetition is worth. If nine out of ten failures pass by themselves, 0.26 become 0.03.
+
+## Finished without an error, and wrong
+
+The branch sends a file with its sales each night. What can be wrong with it? The program [`broken_imports.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/13_big_data/broken_imports.py) takes a real day, damages it in seven ways, and loads it. All eight files load without an error. Then six checks look at the result. They are queries that count what should not exist: a key that occurs twice, a book that is not in `products`, a wrong day, a price outside of 3 to 200 euros, and a number of rows that differs by more than 30% from the average of the last four Tuesdays. For the last one the branch sends two numbers along, the count of the lines and the turnover that its own program has calculated.
+
+```console
+$ python -m broken_imports
+what is wrong             turnover       key    book     day   price    rows  totals
+nothing                    101,757         .       .       .       .       .       .
+sent only to 60%            58,976         .       .       .       .   ALARM   ALARM
+every line twice           203,514     ALARM       .       .       .   ALARM       .
+file of the day before     103,362         .       .   ALARM       .       .       .
+prices in euros              1,018         .       .       .   ALARM       .       .
+two columns swapped        121,661     ALARM       .       .       .       .   ALARM
+a book we do not know      101,757         .   ALARM       .       .       .       .
+the bestseller missing      98,893         .       .       .       .       .       .
+```
+
+No check catches everything. Three of the faults are noticed by one check only, and each time by a different one. The two control numbers find what happens *on the way*, a file that ends in the middle or two columns that were swapped. They are blind to what the branch does wrong before it adds up, because then the sum is wrong as well. After an update its program writes prices in euros instead of cents, and both sides agree perfectly on a turnover of 1,018 euros. Only somebody who knows what a book costs can object to that. So a contract for such a file has to say more than names and types. It says that the price is in cents, that a line occurs once, which values are allowed, when the file comes, and whom one calls.
+
+And the last line passes all six. The branch has forgotten its bestseller, three percent of the turnover are missing, and nothing looks strange. A check per book would have found it, and there will always be a next fault that passes the checks of today. Add a check for each fault that has slipped through, and compare with the source now and then.
+
+## How strict?
+
+The limit of 30% for the number of rows was a guess. Whether it is a good one can be found out from the past. For each day of 2025, when nothing was broken, we ask how often the rule would have raised an alarm. The first column compares the day with the average of the same weekday in the four weeks before. The second does the same with the growth since last year:
 
 ```sql
-SELECT order_id, COUNT(*)
-FROM orders
-GROUP BY order_id
-HAVING COUNT(*) > 1;
+WITH days AS (
+    SELECT order_date AS day, count(*)::float AS orders FROM orders GROUP BY order_date
+), compared AS (
+    SELECT day, orders / avg(orders) OVER four_weeks AS to_last_weeks,
+           (orders / year_before) / avg(orders / year_before) OVER four_weeks AS to_last_year
+    FROM days JOIN (SELECT day + 364 AS day, orders AS year_before FROM days) AS earlier USING (day)
+    WINDOW four_weeks AS (PARTITION BY extract(dow FROM day) ORDER BY day ROWS BETWEEN 4 PRECEDING AND 1 PRECEDING)
+)
+SELECT percent, count(*) FILTER (WHERE abs(to_last_weeks - 1) > percent / 100.0) AS alarms_last_weeks,
+       count(*) FILTER (WHERE abs(to_last_year - 1) > percent / 100.0) AS alarms_last_year
+FROM compared, (VALUES (5), (10), (20), (30), (40)) AS limits (percent)
+WHERE day >= '2025-01-01' GROUP BY percent ORDER BY percent;
 ```
-
-Expected: no rows.
-
-Result on the sample rows:
-
-| order_id | COUNT(*) |
-|---:|---:|
-| 1002 | 2 |
-
-### Referential integrity
-
-```sql
-SELECT COUNT(*)
-FROM fact_sales f
-LEFT JOIN dim_product p
-  ON p.product_key = f.product_key
-WHERE p.product_key IS NULL;
-```
-
-Expected: zero.
-
-Result on the sample rows:
-
-| COUNT(*) |
-|---:|
-| 1 |
-
-### Accepted values
-
-```sql
-SELECT DISTINCT status
-FROM orders
-WHERE status NOT IN (
-  'pending',
-  'paid',
-  'shipped',
-  'cancelled'
-);
-```
-
-Result on the sample rows:
-
-| status |
-|---|
-| refunded |
-
-### Freshness
-
-```sql
-SELECT MAX(loaded_at)
-FROM fact_sales;
-```
-
-Result on the sample rows:
-
-| MAX(loaded_at) |
-|---|
-| 2026-10-04 08:30:00 |
-
-The result should be within the promised freshness window.
-
-### Volume anomaly
-
-If a table normally gets 2 million rows per day and today gets 18, the pipeline probably should not silently publish.
-
-## Quality tools
-
-Teams commonly use:
-
-- dbt tests,
-- Great Expectations,
-- Soda,
-- Deequ,
-- custom SQL assertions,
-- warehouse monitoring platforms.
-
-The important feature is automated enforcement at the right point in the pipeline.
-
-## Fail closed versus fail open
-
-Suppose one data-quality test fails.
-
-Two policies are possible:
-
-### Fail closed
-
-Do not publish the new table.
-
-Useful when:
-- financial reporting,
-- regulatory data,
-- downstream automation,
-- correctness matters more than freshness.
-
-### Fail open
-
-Publish but alert.
-
-Useful when:
-- data is advisory,
-- freshness matters strongly,
-- the test has occasional false positives.
-
-This is a business decision, not only a technical one.
-
-## Data contracts
-
-A **data contract** describes expectations between producers and consumers.
-
-It may specify:
-
-- field names,
-- types,
-- nullability,
-- semantic meaning,
-- allowed values,
-- freshness,
-- ownership,
-- compatibility rules.
-
-Example:
-
 ```text
-orders.order_id
-type: integer
-nullable: false
-meaning: immutable source order identifier
-owner: commerce-platform
+ percent | alarms_last_weeks | alarms_last_year
+---------+-------------------+------------------
+       5 |               107 |              127
+      10 |                56 |               33
+      20 |                43 |                5
+      30 |                37 |                2
+      40 |                20 |                2
+(5 rows)
 ```
 
-Contracts reduce accidental breaking changes.
+With 30% there would have been 37 false alarms, all of them in December and January, when the Christmas business begins and ends. After the tenth nobody would have looked any more, and the file that was cut off on the eleventh night would have gone through. Compared with last year only two remain.
 
-## Lineage
+![Orders per day in 2025 and the band of 30 percent around the average of the same weekday in the four weeks before: from the beginning of December on the days jump out of the band at the top, and after Christmas at the bottom](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/13_big_data/06_data_pipelines_orchestration_and_quality_band.svg)
 
-Lineage answers:
+How narrow may the limit be? Even if nothing changes, the number of orders fluctuates by chance. If $n$ customers a day decide independently, the count has a standard deviation of about $\sqrt{n}$, that is $1/\sqrt{n}$ of its size. For our 1,100 orders this makes 3%, and a limit of three times that, 10%, is possible in quiet months. A branch with 20 orders a day has $1/\sqrt{20}=0.22$, or 22%, and a limit of 30% would call every fifth night. For small numbers one checks the week, not the day.
 
-> Where did this column come from?
+What happens after an alarm? For a turnover that goes to the tax office, stop, and keep yesterday's state until somebody has looked. For the list of popular books on the website, publish and write a mail. That is the owner's decision and not the programmer's. In both cases check *before* the data are published: load the file into a table of its own, check it there, and let only the last step carry it over. This intermediate table is called **staging**. If one also keeps the files as they came, there are three layers, raw, checked and ready for reports, and each can be made again from the one before.
 
-Example:
+The tools of the trade do just this. [dbt](https://docs.getdbt.com/docs/introduction), for example, keeps the transformations as SQL files under version control and runs them in the right order. It comes with [tests](https://docs.getdbt.com/docs/build/data-tests) for uniqueness, missing values, allowed values and references, and such a test is a query that must return no rows, like ours. With ten tables you can write them yourself this afternoon.
 
-```text
-postgres.orders.total
-        │
-        ▼
-raw_orders.total
-        │
-        ▼
-stg_orders.total_amount
-        │
-        ▼
-fact_sales.net_amount
-        │
-        ▼
-dashboard.revenue
-```
+## Questions
 
-Lineage is valuable during incidents.
+<details>
+<summary>1. A job does <code>UPDATE totals SET cents = cents + 101757 WHERE month = '2025-10'</code> and then notes the day as done. Both are in one transaction. Is it safe to run it again?</summary>
 
-If a source field is wrong, engineers can identify affected downstream models.
+After a crash yes. Either both are committed or none, and the second run sees from the note what is the case. But it is not idempotent, and that takes its revenge later. If the day has to be corrected, one cannot simply run the job once more, since it would add the day a second time. One would have to know what was added before. A table with one row for each day, which is replaced, and a sum over the days avoids this.
 
-## Observability
+</details>
 
-Pipeline observability should answer:
+<details>
+<summary>2. A job takes 20 minutes and runs every 15. What can happen, and what do you do about it?</summary>
 
-- Did it run?
-- Did it finish?
-- How long did it take?
-- How much data moved?
-- Is the result fresh?
-- Did quality change unexpectedly?
-- Which downstream assets are affected?
+The second run begins while the first is still at work, and the day is there twice in the end, even with `replace`. If the day is new, the `DELETE` of both finds nothing, and both insert their rows. If it was there already, the second `DELETE` waits for the first job to commit, finds the old rows gone, and does not see the new ones, because they have appeared only after it began. Two sessions of `psql` show it in a minute. Let a job take a lock with its own name at the beginning, for example with `pg_try_advisory_lock`, and stop at once if it does not get it. An orchestrator has a setting for it. The job must still become faster, because otherwise the data get older with every run.
 
-Useful signals include:
+</details>
 
-```text
-task duration
-retry count
-rows read
-rows written
-bytes processed
-freshness delay
-test failures
-schema changes
-consumer lag
-```
+<details>
+<summary>3. The nightly job uses <code>completed_at &gt; watermark</code>, and all transactions of the shop last less than a second. Twice a year the clocks of the servers are set. Which rows can be lost?</summary>
 
-## Retry strategy
+If the clock of the shop is behind, its rows get times that are earlier than some that have already been loaded, and they lie below the watermark. The same happens when a second server, whose clock runs three seconds ahead, writes to the same table: its rows push the watermark forward, and those of the first server of the next three seconds are too late. (Summer time is no problem as long as one stores UTC, as `TIMESTAMPTZ` does.) Look back further than the clocks can differ.
 
-Not every failure should retry identically.
+</details>
 
-### Transient failures
+<details>
+<summary>4. Forty checks run every night, and each raises a false alarm in one night out of a hundred. How often is somebody called for nothing, and what would you change?</summary>
 
-Examples:
-- temporary network error,
-- rate limit,
-- database connection timeout.
+A quiet night has the probability $0.99^{40}=0.67$, so there is a false alarm in every third night. Nobody stands that for long. Either make the limits wider, so that each check is wrong in one night of a thousand, which leaves 4% of the nights. Or divide the checks: a few that stop the pipeline, on keys and control numbers, which are never wrong by chance, and the others, which only appear on a list that somebody reads in the morning.
 
-Use retries with backoff.
-
-```text
-attempt 1 -> fail
-wait 30 s
-attempt 2 -> fail
-wait 2 min
-attempt 3
-```
-
-### Deterministic failures
-
-Examples:
-- SQL syntax error,
-- missing required column,
-- invalid credentials.
-
-Blind retries waste time. Fail and alert.
-
-## Dependency failure
-
-If `stg_orders` fails, `fact_sales` should not run using stale or partial data unless that behavior is explicitly intended.
-
-```text
-stg_orders  FAILED
-    │
-    └────X──► fact_sales
-```
-
-A pipeline should make stale-data behavior visible rather than accidental.
-
-## Incremental transformation
-
-Full rebuild:
-
-```sql
-CREATE OR REPLACE TABLE fact_sales AS
-SELECT order_id, sales_date, revenue
-FROM all_orders;
-```
-
-Example input (`all_orders`):
-
-| order_id | sales_date | revenue |
-|---:|---|---:|
-| 1001 | 2026-09-30 | 49.90 |
-| 1002 | 2026-09-30 | 39.00 |
-
-After the full rebuild, `fact_sales` contains:
-
-| order_id | sales_date | revenue |
-|---:|---|---:|
-| 1001 | 2026-09-30 | 49.90 |
-| 1002 | 2026-09-30 | 39.00 |
-
-Simple but expensive.
-
-Incremental model:
-
-```text
-existing table
-      +
-new/changed source rows
-      │
-      ▼
-MERGE
-```
-
-Incremental models require careful handling of:
-
-- updates,
-- deletes,
-- late events,
-- schema changes,
-- retries,
-- reprocessing.
-
-The optimization is only worthwhile when the additional state complexity is justified.
-
-## Batch size
-
-Very small batches:
-
-- high scheduling overhead,
-- many small files,
-- too many commits.
-
-Very large batches:
-
-- long recovery time,
-- large transactions,
-- poor latency.
-
-Choose batch size from actual workload and SLA.
-
-## Common production architecture
-
-```text
-Operational DBs / APIs / events
-             │
-             ▼
-      ingestion layer
- Airbyte / Fivetran / CDC
-             │
-             ▼
-    raw warehouse/lake
-             │
-             ▼
-      dbt / Spark jobs
-             │
-             ▼
-  quality tests + contracts
-             │
-             ▼
-     curated datasets
-             │
-             ▼
-       BI / ML / APIs
-
-        orchestration
-     Airflow / Dagster
-       coordinates all
-```
-
-Not every project needs every box.
-
-A small analytics project may only need:
-
-```text
-PostgreSQL -> warehouse -> dbt -> BI
-```
-
-## Choosing technologies
-
-### Managed ingestion
-
-Tools such as Fivetran or managed cloud connectors reduce operational effort.
-
-Useful when:
-- standard SaaS/database connectors exist,
-- engineering time is expensive,
-- managed retries and schema handling are valuable.
-
-### Open-source ingestion
-
-Tools such as Airbyte or Debezium give more control.
-
-Useful when:
-- custom deployment requirements exist,
-- CDC is important,
-- cost/control trade-offs favor self-management.
-
-### Airflow
-
-Useful when:
-- workflows have many heterogeneous tasks,
-- scheduling and backfills matter,
-- the organization already operates it.
-
-### Dagster
-
-Useful when:
-- teams prefer data-asset-oriented modeling,
-- software-defined assets and testability fit the development style.
-
-### dbt
-
-Useful when:
-- most transformations are SQL,
-- models live in a warehouse/lakehouse,
-- testing and documentation should be close to SQL.
-
-### Spark
-
-Useful when:
-- transformations exceed single-engine SQL comfort,
-- processing very large files,
-- workloads mix SQL and general code.
-
-## Practical pipeline checklist
-
-Before calling a pipeline production-ready, answer:
-
-1. What is the input boundary?
-2. What makes a retry safe?
-3. How is progress checkpointed?
-4. Can one historical partition be rerun?
-5. How are deletes handled?
-6. What happens when the source schema changes?
-7. Which quality checks block publication?
-8. How is freshness measured?
-9. Who owns the dataset?
-10. What downstream systems depend on it?
-11. How is failure alerted?
-12. How can a bad deployment be rolled back or repaired?
-
-## Common mistakes
-
-### Scheduling everything by clock time
-
-Dependencies should express readiness.
-
-### Retrying non-idempotent loads
-
-Retries can duplicate data.
-
-### No backfill path
-
-Eventually historical corrections will be required.
-
-### Tests only in application code
-
-Data can become wrong after extraction, transformation, or manual changes.
-
-### Silent stale data
-
-A dashboard that shows yesterday's data without warning can be worse than one that clearly reports a failed refresh.
-
-### Too much orchestration logic
-
-Keep business transformations in testable SQL or application code, not buried inside scheduler configuration.
-
-## Related notes
-
-- [Data warehousing](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/01_data_warehousing.md)
-- [Data lakes and lakehouses](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/04_data_lakes_and_lakehouses.md)
-- [Streaming, Kafka, and CDC](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/05_streaming_kafka_and_cdc.md)
-- [Spark SQL](https://github.com/djeada/Databases-Notes/blob/main/notes/13_big_data/03_spark_sql.md)
+</details>

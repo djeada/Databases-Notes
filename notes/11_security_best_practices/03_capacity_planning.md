@@ -1,390 +1,231 @@
 # Capacity Planning
 
-Capacity planning is the strategic process of determining the necessary resources required to meet current and future demands of an application or system. It involves analyzing workloads, forecasting growth, and ensuring that the infrastructure can handle anticipated loads while maintaining optimal performance and cost efficiency. Effective capacity planning helps organizations avoid performance bottlenecks, prevent downtime, and optimize resource utilization, thereby supporting business continuity and scalability.
+The plan that the shop has rented includes 500 MB of database. At the beginning of January 2026 the shop uses 228 MB, not even half. When does somebody have to act?
 
-## Objectives of Capacity Planning
+Capacity planning is the art of answering such questions while there is still time. It needs a forecast of what will come, an honest idea of how wrong the forecast may be, and the knowledge of what happens at the limit. Some resources only get slower when they become scarce, and others stop the shop from one second to the next. In this note we forecast the orders of the next three years, calculate the day on which the disk is full, let a disk overflow to see what PostgreSQL does, and derive why a server that is 90% busy is ten times slower than an empty one. How to find out what a server can do at most is the subject of the note on [load tests](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/11_benchmarking_load_testing_and_capacity.md).
 
-Capacity planning aims to align IT resources with business needs, balancing performance, cost, and scalability.
+## Three years of orders
 
-- Maintain acceptable response times, throughput, and service levels to meet user expectations and service level agreements (SLAs).
-- Optimize resource utilization to minimize waste and reduce operational expenses, ensuring that resources are neither over-provisioned nor under-utilized.
-- Ensure the system can handle increased workloads by scaling resources horizontally (adding more nodes) or vertically (adding more power to existing nodes).
-- Identify and address potential capacity-related bottlenecks or failures before they impact system availability and user satisfaction.
+Everything in the shop follows from the number of orders, so we begin there and not with percentages of the processor. An order can be counted, its history lies in the database, and the owner of the shop has an opinion about it. Here are the orders of each month:
 
-## Goals of Capacity Planning
-
-### Ensure Adequate Performance
-
-Providing sufficient resources is essential to maintain optimal system performance and meet business requirements.
-
-- Service level agreements (SLAs) play a critical role as they define performance metrics like uptime, response times, and throughput, and capacity planning ensures these metrics are consistently met.
-- Minimizing response times is essential because reducing latency significantly enhances the user experience, especially in real-time applications where delays are critical.
-- Achieving the highest possible processing rates is vital since maximizing throughput enables the system to handle increased transactions, thereby supporting business growth and scalability.
-
-**Illustrative Diagram:**
-
+<!-- run: postgres big -->
+```sql
+SELECT year, string_agg(lpad(orders::text, 6), '' ORDER BY month) AS january_to_december
+FROM (SELECT extract(year FROM order_date) AS year, extract(month FROM order_date) AS month, count(*) AS orders
+      FROM orders GROUP BY 1, 2) AS months
+GROUP BY year ORDER BY year;
 ```
-[ User Requests ] --> [ System Resources ] --> [ Application Processing ] --> [ User Responses ]
-                     (CPU, Memory, Storage)
+```text
+ year |                           january_to_december
+------+--------------------------------------------------------------------------
+ 2023 |  17889 16480 19281 18861 19869 19739 20936 21549 21067 22426 22427 43064
+ 2024 |  24224 22806 24748 24567 25543 25366 26921 27399 26992 28505 28135 49016
+ 2025 |  29321 27574 30881 30414 31601 31155 32855 32867 32716 34206 33620 54980
+(3 rows)
 ```
 
-- Incoming demands from users or applications are categorized as user requests, which drive the system's operations and determine the workload.
-- The processing of these requests is dependent on system resources, including hardware and software components that ensure efficient execution.
-- Execution of business logic and data handling falls under application processing, where the core functionality of the system is delivered.
-- The output or feedback provided to the users, often referred to as user responses, is the final step that completes the interaction cycle and ensures user satisfaction.
-Adequate resources ensure a smooth flow from requests to responses, maintaining performance standards.
+Two things are visible at once. The numbers grow, and December is far above the rest. There is a third one that one may overlook: February seems to be weak every year, but it is only short. So work with orders per *day*.
 
-### Optimize Resource Utilization
+How do they grow? There are two simple ideas. Perhaps the shop gains the same number of daily orders each year. Then the curve is a straight line. Or it gains the same percentage, and then the curve bends upward, because a larger shop also wins more. Over three years the two look alike. Over ten years they differ by a factor. The program [`forecast.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/11_security_best_practices/forecast.py) fits both by the method of least squares, with a term of its own for the days before Christmas:
 
-Efficient allocation and management of resources help organizations reduce costs and improve operational efficiency.
+```console
+$ python -m forecast
+fitted to 2023 and 2024, compared with 2025
+  same number per day  off by 28.8 per day in the past, forecast   403,555 +- 2,412
+  same percentage      off by 42.1 per day in the past, forecast   430,496
+  what happened                                                        402,190
 
-- Avoiding over-provisioning is a key strategy for cost reduction, as it minimizes capital and operational expenses on unnecessary hardware, software licenses, and maintenance.
-- Lowering power consumption and cooling requirements improves energy efficiency, contributing to environmental sustainability while also reducing utility costs.
-- Distributing workloads evenly across available resources ensures resource balancing, which prevents performance hotspots and promotes consistent system performance.
+same number:     573 + 0.5206 * day, and 857 more before Christmas
+same percentage: 604 * 1.000606 ^ day, and 1.93 times as many before Christmas
 
-### Support Future Growth
+orders in         2023     2024     2025     2026     2027     2028
+same number      263,588  334,222  402,190  471,847  541,199  612,266
+same percentage  263,588  334,222  402,190  510,215  636,531  796,427
 
-Planning for future demands ensures that the system remains scalable and can accommodate business expansion.
+228 MB now, 211 bytes per order    400 MB       500 MB
+same number per day             2027-09-04   2028-06-25
+same percentage                 2027-07-16   2028-03-17
+same number, 100 bytes more     2027-03-02   2027-10-14
+95% interval of the first line, 500 MB: 2028-06-21 to 2028-06-28
+```
 
-- Designing systems with horizontal or vertical scalability allows scalability planning, enabling seamless growth without the need for significant architectural changes.
-- Proactively scheduling upgrades or expansions helps with capacity expansion, ensuring systems remain efficient and avoid performance degradation due to resource limitations.
-- Monitoring growth patterns through trend analysis helps predict future requirements, allowing for strategic planning rather than reactive measures.
+## Test the forecast on the past
 
-## Factors Affecting Capacity
+A forecast can be tested without waiting for the future. We hide the last year from the program, let it learn from 2023 and 2024 only, and compare. This is the first part of the output, and the test should come before any look ahead.
 
-Understanding the factors that influence capacity requirements is crucial for accurate planning.
+The line forecast 403,555 orders for 2025, and 402,190 came. The curve with the percentage forecast 430,496, which is 7% too many. It also fitted the two years it knew less well. With the line, a day deviates by 28.8 orders on average, and one cannot do better. If customers come independently of each other, a day on which 817 are expected varies by chance alone by $\sqrt{817}=28.6$. The line has left nothing but this chance.
 
-### User Demand
+The `+- 2,412` behind the forecast is a **prediction interval**. In 95 of 100 cases the truth should lie within it, if the model is right. It consists of three parts. The 365 days have their own chance, together $28.8\cdot\sqrt{365}=550$. The level of the line is known only to $28.8/\sqrt{731}=1.07$ orders per day, which makes 389 in a year. And its slope is uncertain by 0.005 orders per day and day. That sounds like nothing, but the middle of 2025 lies 548 days away from the middle of the data, and the error grows with this lever: $0.00505\cdot548\cdot365=1{,}010$. Independent errors add like the sides of a right triangle, so
 
-User demand directly impacts system capacity needs.
+$$
+1.96\cdot\sqrt{550^2+389^2+1010^2}\approx2{,}400 .
+$$
 
-- The number of users accessing the system at the same time, often referred to as concurrent users, significantly impacts resource consumption, particularly in applications with high levels of user interaction.
-- The intensity of the workload is determined by transaction rates, which reflect the frequency of operations like reads, writes, updates, and deletes.
-- Storage requirements and processing power are directly influenced by data volume, as the size and complexity of the data being processed or stored create additional demand on system resources.
-- Usage behaviors, such as peak times, request types, and geographic distribution, collectively define access patterns and determine how resources must be allocated to ensure smooth operations.
+The slope is the largest part, and it grows with the distance. This is why every forecast opens like a fan, and why you should not look further ahead than your data reach back.
 
-**Example:**
+![Orders per day for each month from 2023 to 2025 as dots, with a peak every December, and two continuations to 2028, both with a peak each December: a straight line that reaches 1,700 and a curve that reaches 2,280](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/11_security_best_practices/03_capacity_planning_orders.svg)
 
-An e-commerce website experiences higher traffic during holidays and promotional events, requiring additional capacity to handle the increased load without compromising performance.
+A word of caution about these beautiful numbers. The orders of our shop are generated by a program, in which no day knows of the other. In a real shop a newspaper article lifts a whole week and a strike of the post spoils a month. The errors then hang together, and the true interval is much wider than the formula says. The test with the hidden year is honest in either case, so trust it more than the formula. If you can hide several different years, all the better.
 
-### Application Architecture
+There are ready-made methods for this. The best known has the name **ARIMA** and describes each value by its predecessors. It is in the Python package `statsmodels`, and it has to be told about the season:
 
-The design and structure of the application directly influence how resources are utilized.
-
-- Efficient algorithms and data structures are critical because they significantly reduce resource consumption and improve performance.
-- The ability of the system to manage multiple simultaneous operations depends heavily on concurrency handling, which also determines scalability under load.
-- The choice between synchronous or asynchronous communication patterns among components impacts both latency and throughput.
-- Scalability features, such as load balancing, caching, parallel processing, and adopting a microservices architecture, play a vital role in ensuring both scalability and resilience.
-
-### Infrastructure
-
-The underlying hardware and software components are key factors in effective capacity planning.
-
-- Physical capacity limits are determined by hardware resources, including CPUs, memory, storage devices, and network equipment.
-- The performance and resource efficiency of an application are influenced by the operating systems, middleware, databases, and other software components it relies on.
-- The responsiveness of distributed systems is significantly affected by network bandwidth, as it dictates how efficiently data is transferred.
-- Virtualization and cloud services add flexibility to infrastructure management but require careful resource allocation and monitoring to prevent inefficiencies.
-
-### Resource Constraints
-
-Various factors impose limitations on expanding capacity.
-
-- Financial constraints often dictate the scope of resource expansion, as budget limitations can restrict purchasing or leasing new capacity.
-- The availability of physical space in data centers can act as a bottleneck for installing additional hardware.
-- Regulatory compliance requirements, such as legal or industry standards, may restrict where data can be stored or the types of capacity that can be added.
-- Technical constraints, including compatibility issues with legacy systems or inherent limitations of existing technology, often hinder seamless capacity enhancements.
-
-## Capacity Forecasting Methods
-
-Forecasting future capacity requirements involves analyzing data and utilizing various methodologies to make informed predictions.
-
-### Historical Data Analysis
-
-Examining past performance data helps identify trends and patterns.
-
-- Trend analysis examines historical usage data to identify growth patterns, such as steady linear increases or rapid exponential expansions.
-- Seasonality detection identifies recurring fluctuations in usage, such as predictable peaks during specific times of the day, week, or year.
-- Anomaly identification highlights unusual spikes or drops in usage, potentially signaling one-time events or the emergence of new trends.
-
-**Tools Used**:
-
-- Time series analysis employs statistical methods like moving averages, exponential smoothing, or ARIMA models to forecast future usage based on historical patterns.
-- Data visualization through graphs, charts, and dashboards provides clear, intuitive representations of trends and insights, aiding in data interpretation.
-
-**Example:**
-
+<!-- run: python big -->
 ```python
-# Python example using Pandas and Matplotlib for trend analysis
-import pandas as pd
-import matplotlib.pyplot as plt
+import csv, warnings
+from collections import Counter
+from statsmodels.tsa.arima.model import ARIMA
 
-# Load historical usage data
-data = pd.read_csv('usage_data.csv', parse_dates=['date'], index_col='date')
-
-# Plot the data to visualize trends
-data['resource_usage'].plot(figsize=(12,6))
-plt.title('Historical Resource Usage')
-plt.xlabel('Date')
-plt.ylabel('Usage')
-plt.show()
+warnings.filterwarnings("ignore")
+months = Counter(row["order_date"][:7] for row in csv.DictReader(open("big_shop/orders.csv")))
+orders = [float(months[month]) for month in sorted(months)]
+for name, season in (("without a season", (0, 0, 0, 0)), ("with a season", (0, 1, 1, 12))):
+    order = (2, 1, 2) if season[3] == 0 else (0, 1, 1)
+    forecast = ARIMA(orders[:24], order=order, seasonal_order=season).fit().forecast(12)
+    print(f"{name:<17} 2025: {sum(forecast):8,.0f}   December: {forecast[-1]:7,.0f}")
+print(f"{'what happened':<17} 2025: {sum(orders[24:]):8,.0f}   December: {orders[-1]:7,.0f}")
+```
+```text
+without a season  2025:  479,045   December:  39,971
+with a season     2025:  383,002   December:  52,768
+what happened     2025:  402,190   December:  54,980
 ```
 
-The plot helps identify trends, seasonality, and anomalies in resource usage over time.
+Without a season it does not know December and is 19% too high for the year. With it, December is almost right and the year 5% too low, still worse than our line. The method is not to blame. It has seen only two Decembers, and nothing can learn more from them than they contain. A complicated model needs many years of data to beat a simple one that fits.
 
-### Benchmarking
+## The day on which the disk is full
 
-Testing the system under controlled conditions provides insights into its performance capabilities.
+From orders to bytes is a small step. The tables with their indexes have 211 bytes per order, as the program has measured: 75 for the order with its key, and 136 for the 1.8 lines. In 500 MB there is room for 1.29 million more orders, and the program adds up the forecast days until they are reached.
 
-- Performance testing simulates workloads to evaluate system behavior and ensure it meets defined performance standards.
-- Stress testing pushes the system beyond normal operational capacity to identify breaking points and potential bottlenecks.
-- Load testing gradually increases the workload to assess changes in performance metrics and determine the system's maximum sustainable capacity.
+The dates in the last part of the output deserve a second look, because they show where the uncertainty really lies. The interval of the first line is one week, from June 21 to June 28, 2028. Nobody should believe that. It only knows the errors *within* the model. The other model says March, three months earlier. And if somebody adds a column with a delivery note to each order, or two more indexes, together 100 bytes, it is October 2027, half a year earlier still. The growth of the orders was the easy part. What people will store with each of them is not in any curve.
 
-**Process**:
+So the answer to the owner is not a date but a sentence: "Between autumn 2027 and summer 2028, and I will look again every three months." And there should be a reserve in it. The database needs space for sorting, for the [log](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/07_crash_recovery_in_databases.md), for [dead rows](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/12_write_performance_vacuum_and_bloat.md), and for a second copy of an index while it is rebuilt. If we want to keep 20% free, the limit is 400 MB, and the program gives a date between March and September 2027. From this one counts back the time that the remedy needs. If the approval takes a month, the order a month and the move another one, the work begins in December 2026. The interesting date is always the one on which it is too late to begin.
 
-1. Defining test scenarios ensures alignment with **expected workloads** and user behavior patterns.
-2. Executing tests involves using tools like Apache JMeter, LoadRunner, or Gatling to simulate users and transactions effectively.
-3. Analyzing results includes evaluating resource utilization, response times, error rates, and throughput to pinpoint **performance limitations** and areas for improvement.
+![Size of the database in megabytes from 2023 to 2028. Three continuations reach the line of 400 megabytes between March and September 2027 and the line of 500 between October 2027 and June 2028](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/11_security_best_practices/03_capacity_planning_disk.svg)
 
-**Example:**
+The orders carry their own date, so the shop's past could be counted afterward. For most sizes that is not possible, and somebody must write them down. A table and a job that runs once a day are enough:
 
-```bash
-# Using Apache JMeter to run a load test
-jmeter -n -t test_plan.jmx -l results.jtl -e -o /path/to/output/report
+<!-- run: postgres big -->
+```sql
+CREATE TABLE size_history (day DATE, name TEXT, bytes BIGINT, PRIMARY KEY (day, name));
+INSERT INTO size_history
+SELECT current_date, relname, pg_total_relation_size(oid) FROM pg_class
+WHERE relkind = 'r' AND relnamespace = 'public'::regnamespace;
 ```
 
-Flags:
+Begin with it today. A year of history is what one always lacks when the question comes.
 
-| **Option**       | **Description**                                                   |
-|-------------------|-------------------------------------------------------------------|
-| **-n**           | Non-GUI mode for command-line execution.                         |
-| **-t**           | Specifies the test plan file.                                    |
-| **-l**           | Specifies the results log file.                                  |
-| **-e** and **-o**| Generate an HTML report at the specified output path.            |
+## What happens at the limit
 
-### Modeling and Simulation
+Let us see what we are afraid of. The program [`full_disk.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/11_security_best_practices/full_disk.py) starts a small PostgreSQL server on a disk of 130 MB and inserts orders until nothing fits any more:
 
-Creating mathematical or virtual models helps predict system behavior under various scenarios.
-
-- **Mathematical Models**: Use equations and formulas to represent system performance, such as queuing theory models to analyze waiting lines and service times.
-- **Simulation Tools**: Software that mimics the operation of a real-world system, allowing experimentation without affecting production environments.
-- **Capacity Planning Software**: Specialized tools that integrate modeling techniques, forecasting algorithms, and reporting capabilities.
-
-**Benefits:**
-
-- Allows testing of "what-if" scenarios to evaluate the impact of changes like adding resources or altering configurations.
-- Helps understand complex interactions within the system that may not be evident through empirical testing alone.
-
-**Example:**
-
-Using queuing theory to estimate response time:
-
-$$R = \frac{S}{1 - U}$$
-
-where:
-
-- $R$: Response time
-- $S$: Service time
-- $U$: Utilization (arrival rate $\lambda$ multiplied by service time $S$)
-
-As utilization approaches 1 (full capacity), response time increases exponentially, indicating the need for additional capacity.
-
-## Capacity Planning Process
-
-A systematic approach ensures that all aspects of capacity planning are addressed comprehensively.
-
-### Step 1: Workload Characterization
-
-Understanding the nature of workloads is fundamental.
-
-- Categorize different types, such as interactive transactions, batch jobs, analytical queries, or background processes.
-- Collect data on resource consumption, including CPU usage, memory utilization, disk I/O, and network throughput.
-- Determine the criticality of workloads to prioritize resource allocation for mission-critical applications.
-
-**Example Table:**
-
-| Workload Type      | CPU (%) | Memory (GB) | Disk I/O (MB/s) | Priority  |
-|--------------------|---------|-------------|-----------------|-----------|
-| Web Transactions   | 30      | 16          | 50              | High      |
-| Batch Processing   | 20      | 32          | 100             | Medium    |
-| Data Analytics     | 50      | 64          | 200             | High      |
-| Background Tasks   | 10      | 8           | 20              | Low       |
-
-### Step 2: Resource Measurement
-
-Collecting accurate data on current resource usage provides a baseline.
-
-- To monitor current usage, deploy tools that can collect real-time and historical performance data, ensuring a clear understanding of resource utilization.
-- Establishing baseline performance is essential for defining benchmarks that reflect normal operating conditions, helping to identify anomalies or deviations.
-- It is crucial to identify constraints by examining resource limitations, such as fully utilized CPU cores or storage devices nearing capacity, to prevent bottlenecks.
-
-**Tools:**
-
-- For system monitoring, utilize tools such as `top`, `htop`, `vmstat`, or `iostat`, which provide quick and actionable insights into system performance.
-- Implementing advanced monitoring solutions like Prometheus, Nagios, or Zabbix allows for comprehensive data collection and analysis, ensuring better visibility across systems and networks.
-
-### Step 3: Demand Forecasting
-
-Predicting future resource needs based on various factors.
-
-- **Predict Future Demand**: Incorporate business growth projections, marketing initiatives, or anticipated user base expansion.
-- **Incorporate External Factors**: Consider industry trends, competitor activities, or regulatory changes that may affect demand.
-- **Adjust for Seasonality**: Account for predictable fluctuations, such as end-of-month processing or holiday spikes.
-
-**Example Calculation:**
-
-If current CPU usage is 70% with 1,000 users, and user count is expected to grow by 50% next year:
-
-- **Projected CPU Usage**: \( 70\% \times 1.5 = 105\% \)
-- **Action Required**: Upgrade CPU capacity to handle the projected load.
-
-### Step 4: Gap Analysis
-
-Identifying discrepancies between current capacity and future requirements.
-
-- To compare capacity vs. demand, leverage forecasting data to evaluate whether current resources are sufficient to meet anticipated future needs effectively.
-- Identifying shortfalls involves pinpointing areas where resources, such as storage space or network bandwidth, fall short of requirements.
-- It is essential to assess over-provisioning to detect underutilized resources that can be reallocated or scaled down, optimizing both performance and cost.
-
-**Visualization Example:**
-
-```
-[Current Capacity] ----------------- [Future Demand]
-     CPU: 80% utilized                      CPU: 110% projected
-     Memory: 60% utilized                   Memory: 90% projected
-     Storage: 70% utilized                  Storage: 95% projected
+<!-- run: postgres -->
+```console
+$ python -m full_disk data
+INSERT:      ERROR:  could not extend file "base/5/...": No space left on device
+SELECT:      still possible
+CHECKPOINT:  WARNING:  terminating connection because of crash of another server process
+(the ballast is thrown overboard, the cause repaired, the server started)
+SELECT:      all committed orders are there
 ```
 
-CPU and storage are projected to exceed current capacity, indicating the need for upgrades.
+The insert fails with a clear message, and reading still works. So the shop can show its books but not sell any. This would be bearable, but it does not stay like that. At the next [checkpoint](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/07_crash_recovery_in_databases.md) the server has to write a small file, cannot do it, and goes down with everything that is running. In our runs it came up again by itself, with the disk as full as before. Now the same with a full disk under the write-ahead log. Here the server was told to archive its log before deleting it, and the archive has been failing without anybody noticing:
 
-### Step 5: Planning and Implementation
-
-Developing and executing a plan to address capacity needs.
-
-- Outlining specific strategies, such as hardware upgrades, cloud resource scaling, or architectural changes, is essential when developing a capacity plan to address system requirements effectively.
-- Ranking initiatives based on urgency, their impact on performance, and the availability of resources is critical for prioritizing actions and ensuring that the most pressing issues are addressed first.
-- Executing the plan involves implementing solutions, which may include procuring additional resources, making configuration changes, or optimizing software to enhance performance.
-- Establishing ongoing monitoring ensures continuous monitoring of capacity, allowing regular reassessment and proactive adaptation to evolving demands or unexpected changes.
-
-**Example Action Plan:**
-
-I. **Immediate Actions**:
-
-- Increase cloud instances for web servers to handle projected user growth.
-- Optimize database queries to reduce CPU load.
-
-II. **Short-Term Actions**:
-
-- Upgrade storage systems to higher capacity and performance SSDs.
-- Implement caching mechanisms to reduce database load.
-
-III. **Long-Term Actions**:
-
-- Redesign application architecture to microservices for better scalability.
-- Migrate to a more scalable cloud platform.
-
-## Tools and Techniques
-
-Leveraging the right tools and techniques enhances the effectiveness of capacity planning efforts.
-
-### Monitoring Tools
-
-**System and Network Monitoring**
-
-- Comprehensive monitoring is provided by Nagios, covering system metrics, network protocols, and applications.
-- Distributed monitoring and strong visualization capabilities are features of Zabbix.
-- A robust time-series database and query language (PromQL) are integral to Prometheus, enhancing its monitoring system.
-
-**Application Performance Management (APM)**
-
-- Application performance, user experience, and infrastructure are efficiently monitored by New Relic.
-- AI-powered monitoring for applications, infrastructure, and user experience is a key feature of Dynatrace.
-- Real-time monitoring and detailed analytics for application performance are strengths of AppDynamics.
-
-**Example:**
-
-Set up Prometheus to collect metrics and Grafana to visualize them for real-time insights into system performance.
-
-### Load Testing Tools
-
-- **Apache JMeter** is a widely used open-source tool designed for load testing and performance measurement across various applications.
-- High-performance testing is made efficient with Gatling, an open-source framework based on Scala, known for its scalability and speed.
-- A versatile solution, LoadRunner supports a broad range of protocols and technologies, making it a powerful commercial tool for load testing.
-- **BlazeMeter** offers a cloud-based service that integrates seamlessly with tools like JMeter, enabling scalable and flexible load testing.
-
-**Example Usage:**
-
-Create a JMeter test plan simulating 1,000 concurrent users performing typical transactions to evaluate system performance under load.
-
-### Modeling and Simulation Software
-
-- The MATLAB environment provides a high-level programming language ideal for numerical computation, data analysis, and advanced visualization.
-- For statistical computing and creating detailed graphics, R offers a robust programming language and development environment.
-- With powerful libraries like Pandas, NumPy, SciPy, and Matplotlib, Python is a versatile language for data analysis, statistical modeling, and visualization.
-- Complex system modeling is effectively managed using Arena Simulation Software, a discrete event simulation tool widely used in operations research and system analysis.
-
-**Example:**
-
-Use Python and Pandas to develop a predictive model of resource usage based on historical data and forecast future requirements.
-
-```python
-# Sample Python code for forecasting
-import pandas as pd
-from statsmodels.tsa.arima_model import ARIMA
-
-# Load data
-data = pd.read_csv('resource_usage.csv', parse_dates=['date'], index_col='date')
-
-# Fit ARIMA model
-model = ARIMA(data['usage'], order=(2,1,2))
-model_fit = model.fit(disp=0)
-
-# Forecast
-forecast = model_fit.forecast(steps=12)[0]
-print(forecast)
+```console
+$ python -m full_disk log
+INSERT:      PANIC:  could not write to file "pg_wal/xlogtemp...": No space left on device
+SELECT:      psql: error: connection to server on socket "/disk/.s.PGSQL.5432" failed: No such file or directory
+(the ballast is thrown overboard, the cause repaired, the server started)
+SELECT:      all committed orders are there
 ```
 
-The code forecasts resource usage for the next 12 periods (e.g., months).
+The first insert that finds no space takes the whole server down, and it does not come up again, since even the recovery needs to write. The [documentation](https://www.postgresql.org/docs/18/diskusage.html#DISK-FULL) says the same in one sentence. Nothing that was committed is lost in either case. But the shop is closed until somebody finds space.
 
-### Cloud Services
+Both rescues were easy because of a trick. On each disk lay a file of 24 MB without any meaning. Throwing it away gave the server the room to start. On a real disk take a few gigabytes. And never look for space by deleting files of the database, least of all in the folder `pg_wal`, however large it may be. Repair the reason why it does not shrink. Usually it is a failing archive, or the place kept for a [replica](https://github.com/djeada/Databases-Notes/blob/main/notes/09_database_replication/02_master_standby_replication.md) that has been gone for weeks.
 
-Leveraging cloud services offers flexibility and scalability for capacity planning.
+Other things that stop suddenly are the number of connections, the [numbers of an `INTEGER` key](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/06_working_with_billion_row_table.md#the-number-that-runs-out), and the [partition for the next year](https://github.com/djeada/Databases-Notes/blob/main/notes/06_distributed_databases/02_partitioning.md#the-year-that-is-missing). For all of these calculate a date, as we did for the disk. They give no warning by becoming slow.
 
-**Amazon Web Services (AWS):**
+## What becomes slow
 
-- Auto Scaling dynamically adjusts the number of compute instances to match changing demand levels, optimizing cost and performance.
-- CloudWatch provides real-time monitoring of AWS resources and applications, enabling users to set alarms, collect metrics, and gain insights into performance.
+The processor and the disk's speed behave differently. They are never full, they are only busy, and whoever comes has to wait. How long? Imagine a counter with one clerk who needs the time $S$ for a customer on average. Customers come at random moments, $\lambda$ per second. The clerk is busy for the share $U=\lambda S$ of the time.
 
-**Microsoft Azure:**
+Let $R$ be the time that a customer spends there, waiting included. By [Little's law](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/08_connection_pooling_batching_and_n_plus_one.md) there are on average $N=\lambda R$ people at the counter. A new customer finds these $N$ before him, waits for each of them, and is then served himself:
 
-- Azure Monitor delivers comprehensive full-stack monitoring across applications, infrastructure, and networks to ensure reliability and performance.
-- Azure Autoscale dynamically adjusts compute resources based on predefined scaling rules, ensuring efficient handling of workload variations.
+$$
+R=N\cdot S+S=\lambda RS+S=U\cdot R+S\qquad\Longrightarrow\qquad R=\frac{S}{1-U} .
+$$
 
-**Google Cloud Platform (GCP):**
+At half load everything takes twice as long as at an empty counter, at 80% five times and at 90% ten times. This is often called exponential growth, and it is worse. An exponential curve is finite everywhere. This one has a wall at $U=1$, and at the wall the line of people grows without end.
 
-- Cloud Monitoring (formerly Stackdriver Monitoring) tracks the performance and availability of cloud applications, offering alerts and dashboards.
-- Compute Engine Autoscaler automatically manages the number of virtual machine instances based on utilization metrics like CPU or memory usage.
+We have used two assumptions. Customers come independently of each other, and the remaining time of the one who is just being served is as long as a full one. This is right if the service times vary at random (more exactly, are exponentially distributed), and then the formula is called **M/M/1**. The program [`one_counter.py`](https://github.com/djeada/Databases-Notes/blob/main/examples/11_security_best_practices/one_counter.py) lets 400,000 customers come and measures the time in units of $S$. It also tries a clerk who always needs the same time, and four clerks with one common line:
 
-**Example:**
+```console
+$ python -m one_counter
+busy                            30%    50%    70%    80%    90%    95%
+1 / (1 - U)                     1.4    2.0    3.3    5.0   10.0   20.0
+one clerk, times vary           1.4    2.0    3.3    5.0    9.6   21.2
+one clerk, always the same      1.2    1.5    2.2    3.0    5.5   10.4
+four clerks                     1.0    1.1    1.4    1.8    2.9    5.7
+```
 
-Configure AWS Auto Scaling to maintain a desired performance level by adding or removing EC2 instances in response to traffic patterns.
+![Time in the shop in units of the service time against how busy it is. The formula rises to 10 at 90 percent and 20 at 95. With equal service times it is about half of that, and with four clerks the curve stays flat for longer and then rises just as steeply](https://github.com/djeada/Databases-Notes/raw/refs/heads/main/assets/11_security_best_practices/03_capacity_planning_queue.svg)
 
-**Configuration Steps:**
+With equal service times there is half as much waiting. Four clerks are nearly as good as an empty shop up to 70%, so a server with many processors may be busier than one with few. But all the curves go up at the same wall. A database is more complicated than a counter, as its queries also wait for locks and for each other, so take the formula as the friendly version. The [measured curve](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/11_benchmarking_load_testing_and_capacity.md#how-much-can-it-take) of a real server has the same shape.
 
-1. Defining a launch configuration involves specifying the **instance type, AMI (Amazon Machine Image)**, security groups, and key pairs to ensure the desired infrastructure setup.
-2. Creating an auto-scaling group requires setting the **minimum, maximum, and desired capacity** for instances, as well as associating the group with scaling policies.
-3. Setting scaling policies includes defining rules based on **performance metrics** such as CPU utilization, which trigger scaling actions to optimize resource use.
+From this comes the old advice to plan for 70% at most. At 70% a tenth more load makes everything 1.3 times slower, from $3.3\thinspace S$ to $4.3\thinspace S$. At 85% the same tenth makes it 2.3 times slower, from $6.7\thinspace S$ to $15\thinspace S$. So at 70% an error in the forecast is a nuisance, and at 85% it is an incident.
 
-## Review questions
+## The busiest hour
 
-- What are the key objectives and goals of capacity planning in database systems?
-- How do factors like user demand, application architecture, and infrastructure influence capacity planning?
-- What methods and tools are used for capacity forecasting, including historical data analysis and benchmarking?
-- What are the essential steps in the capacity planning process, from workload characterization to implementation?
-- How do performance monitoring tools and cloud services support effective capacity planning and resource management?
+The disk must hold the sum of all years, but the processor must bear the worst hour. So the forecast has to be read differently here. The line gives 1,995 orders for a day before Christmas 2025. To get from there to requests per second one needs two more numbers, which the web server's log knows: the share $h$ of the busiest hour in the day, and the number $v$ of page views for each order. Suppose they are 12% and 60, and the chain of a thousand shops uses our software. Then
 
-## Related notes
+$$
+\frac{1995\cdot1000\cdot h\cdot v}{3600}=\frac{1{,}995{,}000\cdot0.12\cdot60}{3600}\approx4{,}000\ \text{views per second} .
+$$
 
-- [Performance monitoring and tuning](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/05_performance_monitoring_and_tuning.md)
-- [Database hardening and patch management](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/11_database_hardening_and_patch_management.md)
-- [Incident response and disaster recovery drills](https://github.com/djeada/Databases-Notes/blob/main/notes/11_security_best_practices/12_incident_response_and_disaster_recovery_drills.md)
-- [Choosing a database](https://github.com/djeada/Databases-Notes/blob/main/notes/12_database_engines/07_choosing_database.md)
+If a load test says that the server can do 7,000, it is busy at 57% in the busiest hour, and a view takes $1/(1-0.57)=2.3$ times $S$. For the next years the two models say:
+
+| before Christmas | 190 more each year | busy | time | 25% more each year | busy | time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2025 | 1,995 | 57% | $2.3\thinspace S$ | 1,995 | 57% | $2.3\thinspace S$ |
+| 2026 | 2,185 | 62% | $2.7\thinspace S$ | 2,494 | 71% | $3.5\thinspace S$ |
+| 2027 | 2,375 | 68% | $3.1\thinspace S$ | 3,117 | 89% | $9.1\thinspace S$ |
+| 2028 | 2,565 | 73% | $3.7\thinspace S$ | 3,896 | 111% | never done |
+
+For the disk the models were three months apart, because most of what will lie on it is there already. For the busiest hour they differ by two years and more. So here it is worth looking again each January, when the last December has shown which of them is right.
+
+## Before you buy
+
+A larger server is the most expensive remedy and rarely the best first one. Ask what fills the disk and what keeps the processor busy. An index that nobody uses can [go](https://github.com/djeada/Databases-Notes/blob/main/notes/05_storage_and_indexing/11_index_maintenance_bloat_and_online_operations.md), and old orders can move to an [archive](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/06_working_with_billion_row_table.md). Often [one statement](https://github.com/djeada/Databases-Notes/blob/main/notes/08_database_performance/01_query_optimization_techniques.md) needs a third of the whole time. Halving it takes a sixth off the load, and the year 2028 of the table becomes 2026.
+
+In the cloud, people hope that the machine will grow by itself. For web servers this works well, since they remember nothing, and ten more can be started within minutes. A database cannot be doubled on the afternoon of December 20. A larger one means a restart or a [switch to a prepared copy](https://github.com/djeada/Databases-Notes/blob/main/notes/09_database_replication/02_master_standby_replication.md), and more web servers in front of the same database only mean more people at the same counter. Disks that grow by themselves do exist, and they are convenient. Set an upper limit and an alarm all the same, because the bill grows with them, and find out beforehand whether they can shrink again.
+
+Write the plan on half a page: the present value, the forecast with its range, the limit, the reserve, the time the remedy needs, and the date of the next look. When that date comes, compare the forecast with what happened. That is the only way to learn how much your forecasts are worth.
+
+## Questions
+
+<details>
+<summary>1. A processor is busy at 70% with 1,000 users in the peak hour. Next year 50% more users are expected. What do you calculate, and what if a second, equal server takes half of the reading, which is 80% of the load?</summary>
+
+The load becomes $0.7\cdot1.5=1.05$. More than one server can do, so the queue would grow as long as the peak lasts. Of the 105%, 84 are reads and 21 writes. The first server keeps 42% for reading and 21% for writing, 63% together. The second one has the other half of the reads, and it has to repeat the writes as well, so it is busy at up to 63% too. This is enough for the year, with about $1/(1-0.63)=2.7$ times $S$, but not if one of the two fails.
+
+</details>
+
+<details>
+<summary>2. A table shows the storage at 70% now and at 95% next year, and somebody says that this "does not exceed the capacity". What is your answer?</summary>
+
+It does not exceed the disk, but it uses up the reserve. In a year with a forecast error of 7% of the growth, or one careless index, the 5% are gone. There is also no room any more to rebuild a large index, for which the database needs a second copy. The date to calculate is the one at 80%, minus the time that the remedy takes. With even growth of 25 points per year, 80% are reached after five months.
+
+</details>
+
+<details>
+<summary>3. An exponential curve and $1/(1-U)$ both rise steeply. How can you tell from two measurements that you are at the wall?</summary>
+
+Take the time at two loads and extrapolate the reciprocal. With $S/R=1-U$, a plot of $1/R$ against the load is a straight line that falls to zero at the capacity. If a view takes 20 ms at 2,000 views per second and 40 ms at 3,000, then $1/R$ falls from 50 to 25 within 1,000, and it reaches zero at 4,000 views per second. For an exponential curve there would be no such point.
+
+</details>
+
+<details>
+<summary>4. The forecast with the interval said 403,555 ± 2,412, and 402,190 came. Is the model proven?</summary>
+
+No. One hit is what one would expect if it is right, but also quite possible if it is somewhat wrong. It has only passed one test that the other model has failed: 430,496 is far outside any chance. The line has been useful for one year. Whether it still is when the shop opens in a second country, no test on the past can say.
+
+</details>

@@ -1,10 +1,10 @@
 # SQL Queries Quiz
 
-Notes: [Introduction to SQL](../notes/03_sql/01_intro_to_sql.md), [DDL](../notes/03_sql/02_data_definition_language_ddl.md), [DML](../notes/03_sql/03_data_manipulation_language_dml.md), [DCL](../notes/03_sql/04_data_control_language_dcl.md), [Joins, Subqueries, and Views](../notes/03_sql/06_joins_subqueries_and_views.md), [Stored Procedures and Functions](../notes/03_sql/07_stored_procedures_and_functions.md), [Triggers](../notes/03_sql/08_triggers.md), [Hierarchical Data](../notes/03_sql/09_hierarchical_data.md), [Aggregate Functions](../notes/03_sql/10_aggregate_functions.md), [Window Functions](../notes/03_sql/11_window_functions.md)
+Notes: [Introduction to SQL](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/01_intro_to_sql.md), [DDL: Building Tables That Refuse Nonsense](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/02_data_definition_language_ddl.md), [DML: Changing Rows and Counting Them](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/03_data_manipulation_language_dml.md), [DCL: Who May Do What](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/04_data_control_language_dcl.md), [Joins, Subqueries, and Views](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/06_joins_subqueries_and_views.md), [Stored Procedures and Functions](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/07_stored_procedures_and_functions.md), [Triggers: Code That Runs by Itself](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/08_triggers.md), [Hierarchical Data: Trees in Tables](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/09_hierarchical_data.md), [Aggregate Functions: Many Rows, One Number](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/10_aggregate_functions.md), [Window Functions: Looking at the Neighbors](https://github.com/djeada/Databases-Notes/blob/main/notes/03_sql/11_window_functions.md)
 
-Predict what each query returns or which statement answers the question, using the bookstore-style examples from the SQL notes.
+Say what a query returns before you run it. All questions use the small bookshop: Alice (1) has the orders 101 and 102, Bob (2) has order 103, and Carol (3) has none. Only 102 is open. If a question names no database, the answer is the same in PostgreSQL, MySQL and SQLite.
 
-#### Q. Alice has two orders, Bob has one and Carol has none. What `order_count` does this query report for Carol?
+#### Q. Which `order_count` does this query report for Carol, who has never ordered anything?
 
 ```sql
 SELECT c.name, COUNT(*) AS order_count
@@ -16,343 +16,400 @@ GROUP BY c.customer_id, c.name;
 * [ ] 0
 * [x] 1
 * [ ] `NULL`
-* [ ] Carol's row is not returned
+* [ ] Carol does not appear
 
-> **Explanation:** The left join preserves Carol as one null-extended row, and `COUNT(*)` counts rows. `COUNT(o.order_id)` would ignore the null order ID and report 0.
+> **Explanation:** The left join keeps Carol with one row in which all columns of `orders` are `NULL`, and `COUNT(*)` counts rows. `COUNT(o.order_id)` counts only the rows in which there is an order, and gives 0. A report that was tested only with customers who have orders does not show the mistake.
 
-#### Q. Every customer must stay in a report, but only their `open` orders should be attached. Where does `o.status = 'open'` belong in a `customers LEFT JOIN orders` query?
-
-* [x] In the join's `ON` condition
-* [ ] In the `WHERE` clause
-* [ ] In a `HAVING` clause after grouping
-* [ ] In the `ORDER BY` clause
-
-> **Explanation:** In `ON` it limits which orders match while unmatched customers are still kept. In `WHERE` it filters the joined result, removing customers whose order columns are null, so the left join behaves like an inner join.
-
-#### Q. The `blocked` table contains the values `2` and `NULL`. Customers have IDs 1, 2 and 3. What does this query return?
+#### Q. Every customer should appear, together with the open orders if there are any. This query returns only Alice. Which change is right?
 
 ```sql
-SELECT customer_id
-FROM customers
-WHERE customer_id NOT IN (SELECT customer_id FROM blocked);
+SELECT c.name, o.order_id
+FROM customers AS c
+LEFT JOIN orders AS o ON o.customer_id = c.customer_id
+WHERE o.status = 'open';
 ```
 
-* [ ] IDs 1 and 3
-* [ ] IDs 1, 2 and 3
-* [x] No rows
-* [ ] Only ID 2
+* [x] Move `o.status = 'open'` from `WHERE` into `ON`
+* [ ] Add `OR o.order_id IS NULL` to the `WHERE`
+* [ ] Move `o.status = 'open'` from `WHERE` into `HAVING`
+* [ ] Write `c.customer_id IS NOT NULL` into the `WHERE`
 
-> **Explanation:** For IDs 1 and 3, comparing with the null yields unknown, so `NOT IN` never becomes true. A correlated `NOT EXISTS` expresses "no matching blocked row" and returns IDs 1 and 3.
+> **Explanation:** `WHERE` is worked out after the join and throws away the rows that the `LEFT` has added, since `NULL = 'open'` is not true. In `ON` the condition decides which pairs fit, and all three customers stay. `OR o.order_id IS NULL` brings Carol back, but not Bob: he has an order, and it is not open.
 
-#### Q. Which query lists customers who have never placed an order without being affected by null values in `orders.customer_id`?
-
-* [ ] `SELECT name FROM customers WHERE customer_id NOT IN (SELECT customer_id FROM orders);`
-* [x] `SELECT name FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.customer_id);`
-* [ ] `SELECT name FROM customers c JOIN orders o ON o.customer_id <> c.customer_id;`
-* [ ] `SELECT name FROM customers c LEFT JOIN orders o ON o.customer_id = c.customer_id WHERE o.status IS NOT NULL;`
-
-> **Explanation:** `NOT EXISTS` asks whether any matching order row exists, so a null in another order cannot make the test unknown. The `<>` join pairs every customer with other customers' orders instead.
-
-#### Q. Which query finds departments with at least two employees earning more than 60000?
-
-* [x] `SELECT dept_id FROM employees WHERE salary > 60000 GROUP BY dept_id HAVING COUNT(*) >= 2;`
-* [ ] `SELECT dept_id FROM employees WHERE COUNT(*) >= 2 AND salary > 60000 GROUP BY dept_id;`
-* [ ] `SELECT dept_id FROM employees GROUP BY dept_id HAVING salary > 60000;`
-* [ ] `SELECT dept_id FROM employees GROUP BY dept_id WHERE COUNT(*) >= 2;`
-
-> **Explanation:** `WHERE` filters individual rows before grouping, and `HAVING` tests the resulting group count. Aggregates are not allowed in `WHERE`, and a bare non-grouped column in `HAVING` is invalid or meaningless.
-
-#### Q. No employee row matches the filter. What does this query return?
+#### Q. The shop has a list of people who want no mail, and one entry has no customer number. Who gets a card according to this query?
 
 ```sql
-SELECT COUNT(*) AS n, SUM(salary) AS total
-FROM employees
-WHERE employee_id < 0;
+CREATE TABLE no_mail (customer_id INTEGER, email VARCHAR(100));
+INSERT INTO no_mail VALUES (2, 'bob@example.com'), (NULL, 'someone@example.com');
+SELECT name FROM customers
+WHERE customer_id NOT IN (SELECT customer_id FROM no_mail);
 ```
 
-* [ ] No rows at all
-* [x] One row: `n = 0`, `total = NULL`
-* [ ] One row: `n = 0`, `total = 0`
-* [ ] One row: `n = NULL`, `total = NULL`
+* [ ] Alice and Carol
+* [ ] Alice, Bob and Carol
+* [x] Nobody
+* [ ] Only Bob
 
-> **Explanation:** An aggregate without `GROUP BY` always returns one row. Counts of empty input are zero, while `SUM` and `AVG` return null; with a `GROUP BY` key there would be no groups and no rows.
+> **Explanation:** For Alice the condition says "1 is not 2, and 1 is not the missing number". The second part is unknown, so the whole is unknown, and `WHERE` lets only true pass. One `NULL` in the list empties the result for everybody. `NOT EXISTS` looks for a row that fits, finds none, and returns Alice and Carol.
 
-#### Q. The `salary` column holds 100, 200 and `NULL`. What does `AVG(salary)` return?
+#### Q. Alice and Bob have a phone number, and Carol's is `NULL`. Alice's is `'555-0101'`. Whom does `SELECT name FROM customers WHERE phone <> '555-0101';` return?
 
-* [ ] 100
-* [x] 150
-* [ ] 300
+* [x] Only Bob
+* [ ] Only Carol
+* [ ] Bob and Carol
+* [ ] Nobody
+
+> **Explanation:** Is Carol's number different from Alice's? Nobody knows, and a comparison with `NULL` gives unknown. She does not appear for `=` either, so two questions that seem to cover everybody miss her both times. Add `OR phone IS NULL` if she should be there.
+
+#### Q. A customer wants a book that is cheap or about SQL, and in any case it must be in stock. The books cost 1500, 2500 and 1800 cents, and *History of Computing* for 1800 is sold out. How many books does this query return?
+
+```sql
+SELECT title FROM products
+WHERE price_cents < 2000 OR title LIKE '%SQL%' AND stock > 0;
+```
+
+* [ ] None
+* [ ] One
+* [ ] Two
+* [x] Three
+
+> **Explanation:** `AND` binds more tightly than `OR`, as multiplication does than addition. So the query asks for all cheap books, sold out or not, and besides for SQL books in stock. With brackets, `(price_cents < 2000 OR title LIKE '%SQL%') AND stock > 0`, it returns two.
+
+#### Q. For a sale everything is to be 10 percent cheaper. What does this query show in PostgreSQL and SQLite for the book that costs 1500?
+
+```sql
+SELECT title, price_cents * (90 / 100) AS sale_cents
+FROM products
+WHERE product_id = 10;
+```
+
+* [x] 0
+* [ ] 1350
+* [ ] 1350.0
+* [ ] 1500
+
+> **Explanation:** Both numbers in the brackets are integers, and 90 divided by 100 is 0 with a remainder that is dropped. `price_cents * 90 / 100` multiplies first and gives 1350. MySQL divides with decimals and gives 1350 for both.
+
+#### Q. What does MySQL 9 with its default settings return for `SELECT 'Order ' || 101;`?
+
+* [ ] The text `Order 101`
+* [ ] The text `Order `
+* [x] The number 1
+* [ ] A syntax error
+
+> **Explanation:** In standard SQL, in PostgreSQL and in SQLite `||` joins two texts. In MySQL it means *or*, and "text or 101" is true, which is written as 1. The function `concat('Order ', 101)` works in all three.
+
+#### Q. The orders 102 and 103 have the same date, the latest in the table. `SELECT order_id FROM orders ORDER BY order_date DESC LIMIT 1;` has always returned 102. After somebody has added an index on `order_date` it returns 103. What is wrong?
+
+* [ ] The index was built before the last order arrived
+* [ ] An index changes the meaning of `ORDER BY ... DESC`
+* [ ] `LIMIT` is worked out before `ORDER BY` with an index
+* [x] The query does not say which of the two comes first
+
+> **Explanation:** Both answers are correct for this question. The database returns whichever row it meets first, and the index gives it another path. Add something that decides ties, `ORDER BY order_date DESC, order_id DESC`. Tests hardly find this mistake, because nothing random happens until the plan changes.
+
+#### Q. The bookkeeper wants the customers with at least two orders that are not cancelled. Which query works in PostgreSQL and MySQL?
+
+* [ ] `SELECT customer_id FROM orders WHERE status <> 'cancelled' AND COUNT(*) >= 2 GROUP BY customer_id;`
+* [x] `SELECT customer_id FROM orders WHERE status <> 'cancelled' GROUP BY customer_id HAVING COUNT(*) >= 2;`
+* [ ] `SELECT customer_id FROM orders GROUP BY customer_id HAVING COUNT(*) >= 2 AND status <> 'cancelled';`
+* [ ] `SELECT customer_id FROM orders GROUP BY customer_id WHERE status <> 'cancelled' AND COUNT(*) >= 2;`
+
+> **Explanation:** `WHERE` tests single rows before there are any groups, and `HAVING` tests the finished groups. A count does not exist yet when `WHERE` is worked out, and a group has no single status that `HAVING` could look at.
+
+#### Q. Alice has bought for 5500, 1500 and 2500 cents. A report of the customers who spent at least 3000 cents shows her with 5500 instead of 9500. What is the cause?
+
+```sql
+SELECT name, SUM(cents) AS cents
+FROM january
+WHERE cents >= 3000
+GROUP BY name;
+```
+
+* [x] Her two small orders were removed before the addition
+* [ ] `SUM` counts each different amount only once per group
+* [ ] `GROUP BY` keeps only the largest order of each customer
+* [ ] `WHERE` is worked out after `SUM` and cuts the result
+
+> **Explanation:** The condition belongs to the sum of a customer and not to a single order, so it has to be `HAVING SUM(cents) >= 3000`. As it stands, the query answers another question: how much did each customer spend in large orders? There is no error message, because this is a sensible question too.
+
+#### Q. In February nobody has ordered anything yet. What does this query return?
+
+```sql
+SELECT COUNT(*) AS orders, SUM(customer_id) AS total
+FROM orders
+WHERE order_date >= '2025-02-01';
+```
+
+* [ ] No row
+* [ ] One row: 0 and 0
+* [x] One row: 0 and `NULL`
+* [ ] One row: `NULL` and `NULL`
+
+> **Explanation:** Without a `GROUP BY` an aggregate always returns one row. The count of nothing is 0, the sum of nothing is `NULL`, and everything that is calculated with it becomes `NULL` as well. `COALESCE(SUM(...), 0)` cures that. With a `GROUP BY order_date` there would be no row at all, because groups are made from rows that exist.
+
+#### Q. Three customers have reviewed book 10. Two gave 5 and 4 stars, the third wrote only a comment, and `stars` is `NULL`. What is `AVG(stars)`?
+
+* [ ] 3
+* [x] 4.5
+* [ ] 9
 * [ ] `NULL`
 
-> **Explanation:** Aggregates skip nulls, so the average is taken over the two known values. `AVG(COALESCE(salary, 0))` would treat the unknown salary as a real zero and return 100.
+> **Explanation:** All aggregates except `COUNT(*)` leave out missing values, so the average is $(5 + 4) / 2 = 4.5$. `AVG(COALESCE(stars, 0))` gives 3 and turns "did not say" into "terrible". Which one is right depends on what the gap means, and the database cannot know that.
 
-#### Q. Joining employees to their projects duplicated salaries for people on several projects. Why is `SUM(DISTINCT salary)` not a correct fix?
-
-* [ ] `DISTINCT` cannot be combined with `SUM`
-* [x] Two different employees with equal salaries are counted once
-* [ ] It still adds each duplicated salary several more times
-* [ ] It returns null when any salary repeats
-
-> **Explanation:** `DISTINCT` deduplicates numeric values, not facts. Deduplication must use the identity of what is counted; aggregate employees separately before joining the one-to-many relationship.
-
-#### Q. What `RANK()` and `DENSE_RANK()` values does the row with amount 200 receive?
+#### Q. Order 101 has two lines, for 3000 and 2500 cents, and was paid in two parts, 4000 and 1500 cents. What does `paid` show?
 
 ```sql
-WITH t(id, amount) AS (VALUES (1, 100), (2, 100), (3, 200))
-SELECT id,
-       RANK() OVER (ORDER BY amount) AS r,
-       DENSE_RANK() OVER (ORDER BY amount) AS d
+CREATE TABLE payments (payment_id INTEGER PRIMARY KEY, order_id INTEGER, cents INTEGER);
+INSERT INTO payments VALUES (1, 101, 4000), (2, 101, 1500);
+SELECT SUM(i.quantity * i.unit_price_cents) AS bought, SUM(p.cents) AS paid
+FROM order_items AS i
+JOIN payments AS p ON p.order_id = i.order_id
+WHERE i.order_id = 101;
+```
+
+* [ ] 2750
+* [ ] 5500
+* [x] 11000
+* [ ] 22000
+
+> **Explanation:** Lines and payments have nothing to do with each other except the order, so every line is paired with every payment. That makes $2 \cdot 2 = 4$ rows, and each payment is counted twice, and so is each line. Add up both sides first, one row per order, and join afterwards.
+
+#### Q. To repair a sum that a join has doubled, a colleague writes `SUM(DISTINCT p.cents)`. When is the result still wrong?
+
+* [x] When an order was paid in two equal parts
+* [ ] When an order was paid in a single part
+* [ ] When an order has more lines than payments
+* [ ] When an order has no payment at all yet
+
+> **Explanation:** `DISTINCT` removes equal numbers, not repeated facts. Two payments of 2750 cents become one. The rows have to be told apart by what they are, not by their amount: add up the payments per order in a CTE or subquery and join the result.
+
+#### Q. Every line of `order_items` with the orders of Carol should be deleted. Carol has no orders, and `customers` has no column `order_id`. What does this statement do?
+
+```sql
+DELETE FROM order_items
+WHERE order_id IN (SELECT order_id FROM customers WHERE name = 'Carol');
+```
+
+* [ ] It fails, the column does not exist
+* [ ] It deletes nothing
+* [ ] It deletes one line
+* [x] It deletes all four lines
+
+> **Explanation:** A name that is not found in the inner table is looked up in the outer one. So each line compares its `order_id` with itself, and that is always true. Write the table in front of the column, `SELECT customers.order_id`, and the statement fails as it should. And look at the number of deleted rows before you commit.
+
+#### Q. After `BEGIN` you raise the price of one book, forget the `WHERE`, and `psql` answers `UPDATE 3`. What do you do?
+
+* [x] `ROLLBACK`, then the statement again with the `WHERE`
+* [ ] The statement again with the `WHERE`, then `COMMIT`
+* [ ] `COMMIT`, since the server has reported no error
+* [ ] `VACUUM`, which brings the old versions back
+
+> **Explanation:** For the database this was a success: all rows that you named have been changed. The number 3 is the only sign. Repeating the statement for one book leaves the other two with the wrong price. Write the `SELECT` with the same condition first, and compare the two numbers.
+
+#### Q. Book 10 has a stock of 5 and costs 1500. A delivery brings 3 copies, and the note says 1400. What are stock and price in PostgreSQL and SQLite after this statement?
+
+```sql
+INSERT INTO products (product_id, title, price_cents, stock)
+VALUES (10, 'Database Basics', 1400, 3)
+ON CONFLICT (product_id) DO UPDATE
+SET stock = products.stock + excluded.stock;
+```
+
+* [ ] Stock 3, price 1400
+* [ ] Stock 5, price 1500
+* [ ] Stock 8, price 1400
+* [x] Stock 8, price 1500
+
+> **Explanation:** `excluded` is the row that could not be inserted, and `products` the one that is there: $5 + 3 = 8$. Columns that the `SET` does not mention stay as they are, so the price of the delivery note is ignored. Looking first and then deciding between `INSERT` and `UPDATE` leaves a gap for another program.
+
+#### Q. In SQLite `reviews` refers to `products` with `ON DELETE CASCADE`. Somebody changes a price with `INSERT OR REPLACE INTO products VALUES (10, 'Database Basics', 1300, 5);`. What happens to the reviews of book 10?
+
+* [ ] They stay, only the price has changed
+* [x] They are deleted
+* [ ] They stay, but without a book
+* [ ] The statement fails because of them
+
+> **Explanation:** `REPLACE` does not change the old row. It deletes it and inserts a new one, and the deletion takes the reviews along. An `UPDATE`, or an `ON CONFLICT ... DO UPDATE`, changes the row in its place.
+
+#### Q. The shop has three books. PostgreSQL refuses `ALTER TABLE products ADD COLUMN isbn VARCHAR(17) NOT NULL;` because the old rows have no value. What does MySQL 9 do?
+
+* [ ] It refuses as well, with an error
+* [ ] It adds the column and allows `NULL`
+* [x] It adds the column and stores `''` in it
+* [ ] It adds the column and removes the rows
+
+> **Explanation:** MySQL invents an empty text for each book, and the rule is satisfied. No query with `IS NULL` will ever find the books whose ISBN is missing. The way that says what is meant has three steps: add the column without the rule, fill it, then `SET NOT NULL`.
+
+#### Q. In PostgreSQL `order_items` has a foreign key to `products`. What does `TRUNCATE products CASCADE;` do to `order_items`?
+
+* [ ] It removes only the foreign key
+* [x] It empties the whole table
+* [ ] It sets `product_id` to `NULL`
+* [ ] It deletes the table itself
+
+> **Explanation:** `TRUNCATE ... CASCADE` empties every table that refers to the first one. `DROP TABLE products CASCADE` does something quite different: it removes the foreign key, and all order lines stay and point to books that no longer exist. Never add `CASCADE` just because a hint proposes it.
+
+#### Q. A view is created with `CREATE VIEW order_totals AS SELECT order_id, SUM(quantity * unit_price_cents) AS total_cents FROM order_items GROUP BY order_id;`. Then the quantity in order 102 changes from 1 to 3. What does the view show for order 102?
+
+* [ ] 1500 until the view is created again
+* [ ] 1500 until the next refresh of the view
+* [x] 4500 from now on
+* [ ] 4500 after the next `ANALYZE`
+
+> **Explanation:** An ordinary view is a query with a name. It stores no result, so it is never out of date, and it is not faster than the query either. A materialized view stores the result and shows the old total until it is refreshed.
+
+#### Q. What do `RANK()` and `DENSE_RANK()` return for the order that cost 1500?
+
+```sql
+WITH t(order_id, cents) AS (
+    SELECT 101, 5500 UNION ALL SELECT 104, 2500
+    UNION ALL SELECT 106, 2500 UNION ALL SELECT 102, 1500
+)
+SELECT order_id,
+       RANK()       OVER (ORDER BY cents DESC) AS place,
+       DENSE_RANK() OVER (ORDER BY cents DESC) AS dense_place
 FROM t;
 ```
 
-* [ ] `r = 2`, `d = 2`
-* [x] `r = 3`, `d = 2`
-* [ ] `r = 3`, `d = 3`
-* [ ] `r = 2`, `d = 3`
+* [ ] 3 and 3
+* [ ] 3 and 4
+* [x] 4 and 3
+* [ ] 4 and 4
 
-> **Explanation:** Both 100-valued rows tie at rank 1. `RANK()` leaves a gap after ties, so the next rank is 3, while `DENSE_RANK()` continues with 2.
+> **Explanation:** The two orders for 2500 share the second place. `RANK` leaves a gap after them, as in sports, and goes on with 4. `DENSE_RANK` leaves none, so its last number says how many different amounts there are. `ROW_NUMBER` would give the two equal orders different numbers, and which one comes first is chance.
 
-#### Q. What running total does the first row (`id = 1`) show?
+#### Q. Three orders: number 101 on 10 January for 5500, number 102 on 12 January for 1500, number 103 on 12 January for 5000. What is `total_so_far` for order 102?
 
 ```sql
-WITH t(id, amount) AS (VALUES (1, 100), (2, 100), (3, 200))
-SELECT id, SUM(amount) OVER (ORDER BY amount) AS running
-FROM t
-ORDER BY id;
+WITH sales(order_id, order_date, cents) AS (
+    SELECT 101, '2025-01-10', 5500 UNION ALL
+    SELECT 102, '2025-01-12', 1500 UNION ALL
+    SELECT 103, '2025-01-12', 5000
+)
+SELECT order_id, SUM(cents) OVER (ORDER BY order_date) AS total_so_far
+FROM sales
+ORDER BY order_id;
 ```
 
-* [ ] 100
-* [x] 200
-* [ ] 400
+* [ ] 1500
+* [ ] 5500
+* [ ] 7000
+* [x] 12000
+
+> **Explanation:** Without a frame, "up to the current row" goes by value: all rows with the same date belong to it, also order 103. The query answers "what was the total at the end of that day". For the total after each order write `ORDER BY order_date, order_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, and the answer is 7000.
+
+#### Q. `LAST_VALUE(order_id) OVER (PARTITION BY customer_id ORDER BY order_date, order_id)` shows for every order its own number and not the customer's last one. Why?
+
+* [x] The window ends at the current row by default
+* [ ] `LAST_VALUE` ignores the `PARTITION BY`
+* [ ] `ORDER BY` in a window always sorts downwards
+* [ ] `LAST_VALUE` needs a `GROUP BY` in addition
+
+> **Explanation:** The last value of a window that ends here is the one that is here. Extend the frame with `ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING`, or turn the order around and take `FIRST_VALUE`.
+
+#### Q. You want the latest order of each customer. Why does `WHERE ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY order_date DESC) = 1` fail?
+
+* [ ] `ROW_NUMBER` cannot be compared with a constant
+* [ ] A window needs the same columns in `GROUP BY`
+* [ ] `PARTITION BY` is allowed only for partitioned tables
+* [x] `WHERE` is worked out before the windows
+
+> **Explanation:** When `WHERE` tests a row, the numbers do not exist yet. They come after `WHERE`, `GROUP BY` and `HAVING`, together with `SELECT`. Number the rows in a CTE or a subquery and filter in the query around it.
+
+#### Q. A table has one row per day with sales. On 14 January nothing was sold, and there is no row. Which days go into the value of 15 January with `AVG(cents) OVER (ORDER BY order_date ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)`?
+
+* [ ] 13 and 15 January
+* [ ] 13, 14 and 15 January
+* [x] 12, 13 and 15 January
+* [ ] All days up to 15 January
+
+> **Explanation:** `ROWS` counts rows and knows nothing about dates, so it takes the last three rows that exist. With 12 January for 6500, 13 January for 2500 and 15 January for 5800 that gives 4933 cents, while the true average of the last three days is $(2500 + 0 + 5800) / 3 = 2767$. Put the empty days into the table first.
+
+#### Q. The owner wants every order in the list and beside it the total of its customer. Which expression keeps all rows?
+
+* [ ] `SUM(cents)` with `GROUP BY customer_id`
+* [x] `SUM(cents) OVER (PARTITION BY customer_id)`
+* [ ] `SUM(cents) OVER (ORDER BY customer_id)`
+* [ ] `SUM(cents)` with `GROUP BY customer_id, order_id`
+
+> **Explanation:** A window function looks at other rows and leaves the row itself in place. `GROUP BY customer_id` makes one row per customer, and grouping by the order as well gives only the order's own amount. With `ORDER BY` instead of `PARTITION BY` the sum runs on from customer to customer.
+
+#### Q. Categories form a tree with `parent_id INTEGER REFERENCES categories (category_id)` and `CHECK (parent_id <> category_id)`. Which mistake is still possible?
+
+* [ ] A category below one that does not exist
+* [ ] A category directly below itself
+* [x] Two categories, each below the other
+* [ ] None, the two rules exclude all of them
+
+> **Explanation:** Each of the two has a parent that exists and is another category, so both rules are satisfied. No way leads there from the root any more, and the whole branch disappears from the shop without an error. A trigger can check that the moved category does not lie on the way from its new parent up to the root.
+
+#### Q. A cycle has got into the category tree. A recursive query walks down it with `UNION` instead of `UNION ALL` and also returns `depth + 1` in each round. Does it come to an end in PostgreSQL and SQLite?
+
+* [ ] Yes, `UNION` throws away rows that were found before
+* [x] No, with a new `depth` every row is a new one
+* [ ] Yes, both stop after 1,000 rounds with an error
+* [ ] No, `UNION` is ignored in a recursive query
+
+> **Explanation:** `UNION` ends the circle only if the whole row is the same as an earlier one, and here the depth is different each time. Leave the depth out, or carry the visited nodes along, as PostgreSQL does with its `CYCLE` clause. The limit of 1,000 rounds exists in MySQL.
+
+#### Q. A branch with 1,365 categories moves to another parent. How many rows have to be written if the tree is stored with `parent_id`, and how many with paths such as `/1/2/4/`?
+
+* [x] 1 with `parent_id`, 1,365 with paths
+* [ ] 1,365 with `parent_id`, 1 with paths
+* [ ] 1 with `parent_id`, 1 with paths
+* [ ] 1,365 with `parent_id`, 1,365 with paths
+
+> **Explanation:** Only the top of the branch gets another parent. A path contains the whole way from the root, so it changes for every category below. In return "everything below Computing" is a simple search for paths that begin with `/1/2/`. Keep `parent_id` as the truth and the path as a copy that can be built again.
+
+#### Q. In PostgreSQL a trigger `AFTER UPDATE` writes every new price into `price_changes`. A colleague changes three prices in a transaction and then sends `ROLLBACK`. What does `price_changes` contain?
+
+* [ ] Three entries with the new prices
+* [ ] Three entries, marked as rolled back
+* [x] No entry of this transaction
+* [ ] One entry for the whole statement
+
+> **Explanation:** `AFTER` means after the change of the row, not after the commit. The trigger belongs to the same transaction and is rolled back with it. For a history of prices that is right. For a record of attempts that failed it is the wrong tool, and a trigger that sends an email cannot take it back.
+
+#### Q. In PostgreSQL Emil may change one column: `GRANT UPDATE (stock) ON products TO emil;`. He has no other right on the table. Which statement is refused?
+
+* [ ] `UPDATE products SET stock = 9;`
+* [ ] Both statements are refused
+* [ ] Neither statement is refused
+* [x] `UPDATE products SET stock = 9 WHERE product_id = 10;`
+
+> **Explanation:** It looks absurd: the careful statement fails, and the one that ruins the whole table is allowed. `WHERE product_id = 10` has to read a column, and reading is a right of its own. Whoever may change rows usually needs `SELECT` as well.
+
+#### Q. In PostgreSQL the owner runs `REVOKE SELECT ON orders FROM emil;` and gets the answer `REVOKE`. Emil can still read the table. What is the likely reason?
+
+* [ ] The change takes effect after the next login
+* [x] He has the right through a role or through `PUBLIC`
+* [ ] `REVOKE` holds only for tables created later
+* [ ] `REVOKE` needs a `COMMIT`, even without `BEGIN`
+
+> **Explanation:** A `REVOKE` takes back one grant and forbids nothing. As long as one other way is open, the right exists. So check the effect and not the answer: `SELECT has_table_privilege('emil', 'orders', 'SELECT');`.
+
+#### Q. In PostgreSQL this function is meant to return the total of one order. What does `SELECT total_of(103);` return? The lines of all orders together cost 12,000 cents, those of order 103 cost 5,000.
+
+```sql
+CREATE FUNCTION total_of(order_id INTEGER) RETURNS BIGINT
+LANGUAGE sql STABLE
+RETURN (SELECT sum(quantity * unit_price_cents)
+        FROM order_items WHERE order_id = order_id);
+```
+
+* [ ] 5,000
+* [x] 12,000
 * [ ] `NULL`
+* [ ] An error, the name is ambiguous
 
-> **Explanation:** The default frame with `ORDER BY` is `RANGE ... CURRENT ROW`, which includes the whole peer group of tied values. Use `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` with a unique order to advance one row at a time.
+> **Explanation:** `order_id` could be the column or the parameter, and in a function in the language SQL the column wins. The condition compares the column with itself and is true for every line. Give parameters a prefix, `p_order_id`. PL/pgSQL refuses the ambiguous name with an error.
 
-#### Q. `LAST_VALUE(amount) OVER (ORDER BY id)` returns each row's own amount instead of the partition's final amount. What fixes it?
+#### Q. A nightly job stores one row per customer and month. Next year the average order of the whole shop is to be computed from these rows. What does the job have to store?
 
-* [ ] Add `PARTITION BY id` and keep `ORDER BY id`
-* [x] Add `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`
-* [ ] Replace it with `LAG(amount) OVER (ORDER BY id)`
-* [ ] Sort both the window and outer query with `ORDER BY id DESC`
+* [ ] The average order of the customer in this month
+* [ ] The average order, with as many decimals as possible
+* [x] The sum and the number of the orders
+* [ ] The smallest and the largest order
 
-> **Explanation:** The default ordered frame ends at the current row's peers, so the "last" value in that frame is the current one. Extending the frame to `UNBOUNDED FOLLOWING` lets it see the end of the partition.
-
-#### Q. You need the top two sales per product. Why is `WHERE ROW_NUMBER() OVER (PARTITION BY product_id ORDER BY amount DESC) <= 2` the wrong approach?
-
-* [ ] `ROW_NUMBER()` cannot be used with `PARTITION BY`
-* [x] Window functions run after `WHERE`, so they cannot appear there
-* [ ] It keeps ties that `RANK()` would drop
-* [ ] `PARTITION BY` columns must also be listed in a `GROUP BY` clause
-
-> **Explanation:** Window functions run on rows that already passed `WHERE` and grouping, so they cannot be referenced there. Compute the row number in a CTE or subquery and filter it in the outer query.
-
-#### Q. What does `LAG(quantity) OVER (PARTITION BY product_id ORDER BY sale_date)` return for each product's earliest sale?
-
-* [ ] The same row's quantity
-* [ ] 0
-* [x] `NULL`
-* [ ] The previous product's last quantity
-
-> **Explanation:** `LAG` looks one row back inside the partition; the first row has no predecessor, so the default result is null. Partitions never borrow rows from another product.
-
-#### Q. A report needs each sale's quantity alongside its product's total quantity, keeping one output row per sale. Which expression fits?
-
-* [ ] `SUM(quantity)` with `GROUP BY product_id`
-* [x] `SUM(quantity) OVER (PARTITION BY product_id)`
-* [ ] `SUM(DISTINCT quantity)` with `GROUP BY sale_id`
-* [ ] `COUNT(quantity) OVER (ORDER BY product_id)`
-
-> **Explanation:** An aggregate used as a window function computes across related rows without collapsing them. `GROUP BY product_id` would return one row per product and lose the individual sales.
-
-#### Q. A recursive CTE walks a category tree downward starting from Computing and returns Computing at depth 0. How do you return only its descendants?
-
-* [ ] Remove the anchor query from the CTE
-* [ ] Change `UNION ALL` to `UNION` in the CTE
-* [x] Filter the final query with `WHERE depth > 0`
-* [ ] Start the anchor row at depth 1 instead of 0
-
-> **Explanation:** The anchor supplies the starting row, and the recursive step builds on it, so removing it returns nothing. Filtering the final result keeps the traversal intact while excluding the starting node.
-
-#### Q. A `categories` table has `parent_id REFERENCES categories(category_id)` and `CHECK (parent_id <> category_id)`. Which invalid structure can still be stored?
-
-* [ ] A category whose parent ID does not exist
-* [ ] A category that is its own parent
-* [x] Two categories that are each other's parent
-* [ ] A root category with a null parent
-
-> **Explanation:** The foreign key rejects missing parents and the check rejects a self-loop, but a longer cycle such as A to B to A satisfies both. Traversals should track visited IDs instead of trusting a depth limit.
-
-#### Q. Why can moving a branch be expensive when a tree is stored as materialized paths such as `/1/2/5/`?
-
-* [ ] Every node's parent ID must be recomputed
-* [x] Every descendant's stored path string must be rewritten
-* [ ] The whole table must be renumbered with new intervals
-* [ ] A recursive query must run after each insert
-
-> **Explanation:** A materialized path stores the traversal result in each row, so moving a subtree changes the prefix of every descendant. Adjacency lists update one parent reference; nested sets renumber intervals.
-
-#### Q. In this SQLite/PostgreSQL upsert, what does `excluded.price_cents` refer to?
-
-```sql
-INSERT INTO catalog (sku, title, price_cents)
-VALUES ('BK-10', 'Database Basics, revised', 1600)
-ON CONFLICT (sku) DO UPDATE
-SET price_cents = excluded.price_cents;
-```
-
-* [ ] The price currently stored in the conflicting row
-* [x] The price proposed by the insert that conflicted
-* [ ] The price of a previously deleted row
-* [ ] The column's declared default value
-
-> **Explanation:** `excluded` is the pseudo-row holding the values the insert tried to add. The conflict target must match a primary key or unique constraint.
-
-#### Q. Why is SQLite's `INSERT OR REPLACE` not interchangeable with `ON CONFLICT ... DO UPDATE`?
-
-* [ ] It only works on tables without a primary key
-* [x] It can delete the conflicting row and insert a new one
-* [ ] It silently ignores the new values whenever a conflict occurs
-* [ ] It requires an explicit transaction to run
-
-> **Explanation:** Replacing means deleting and reinserting, which can fire delete triggers, affect references and change generated identifiers. An upsert's `DO UPDATE` modifies the existing row in place.
-
-#### Q. An update intended for product 10 is run as `UPDATE products SET price_cents = 2000;`. What happens?
-
-* [ ] The statement fails without a `WHERE` clause
-* [ ] Only the first product row is updated
-* [x] Every product row gets the new price
-* [ ] Only rows with a null price change
-
-> **Explanation:** Without `WHERE`, `UPDATE` targets every row in the table. Run risky changes inside a transaction and check the affected-row count before committing.
-
-#### Q. The `phone` column holds `NULL`, `''` and `'12345'` in three rows. Which rows does `WHERE phone <> '12345'` return?
-
-* [ ] The `NULL` row and the `''` row
-* [x] Only the `''` row
-* [ ] Only the `NULL` row
-* [ ] All three rows
-
-> **Explanation:** Comparing null with any value is unknown, not true, so the null row is filtered out. To include missing phones, write `phone IS NULL OR phone <> '12345'` explicitly.
-
-#### Q. `UPDATE products SET stock = stock - 1 WHERE product_id = 10 AND stock > 0 RETURNING stock;` returns no rows. What can the application conclude?
-
-* [ ] The product does not exist in the table
-* [ ] The product exists but is out of stock
-* [x] No row qualified; the reason needs another check
-* [ ] The update succeeded but `RETURNING` printed nothing
-
-> **Explanation:** An empty `RETURNING` result means the statement changed nothing. It cannot tell a missing product from one with zero stock; query again if the user needs that distinction.
-
-#### Q. What is the key difference between `DELETE FROM products;` and `DROP TABLE products;`?
-
-* [ ] `DELETE` also removes the table's indexes
-* [x] `DELETE` keeps the table; `DROP` removes it
-* [ ] `DROP` keeps the rows but removes constraints
-* [ ] They are synonyms that differ only in speed
-
-> **Explanation:** `DELETE` removes rows and leaves an empty table with its columns, constraints and grants. `DROP TABLE` removes the object, so later queries against it fail.
-
-#### Q. Why is adding a `NOT NULL` column to a table that already has rows harder than defining it on a new, empty table?
-
-* [ ] `NOT NULL` columns cannot be added with `ALTER TABLE`
-* [x] Existing rows need a default or a backfill
-* [ ] The table's primary key must be dropped first
-* [ ] Existing rows are deleted to satisfy the constraint
-
-> **Explanation:** Each existing row would otherwise violate the rule immediately. Choosing a default or backfill is a business decision and usually part of a planned migration.
-
-#### Q. Three customers are combined with three products using `CROSS JOIN`. How many rows are returned?
-
-* [ ] 3
-* [ ] 6
-* [x] 9
-* [ ] 0, because there is no join condition
-
-> **Explanation:** A cross join returns every pair: $3 \times 3 = 9$. That is useful when all combinations are intended and a warning sign when a matching condition was accidentally omitted.
-
-#### Q. Products cost 1500, 2500 and 1800. How many rows does this self-join return?
-
-```sql
-SELECT a.product_id, b.product_id
-FROM products AS a
-JOIN products AS b ON a.price_cents < b.price_cents;
-```
-
-* [ ] 2
-* [x] 3
-* [ ] 6
-* [ ] 9
-
-> **Explanation:** The strict inequality produces one row per cheaper/dearer pair: 1500<1800, 1500<2500 and 1800<2500. It excludes equal-price pairs and a product compared with itself.
-
-#### Q. Why do the notes prefer an explicit `ON` condition over `NATURAL JOIN`?
-
-* [ ] `NATURAL JOIN` always performs a cross join
-* [x] A new shared column name silently changes the match
-* [ ] `NATURAL JOIN` ignores the tables' primary keys
-* [ ] `NATURAL JOIN` is only valid in SQLite databases
-
-> **Explanation:** `NATURAL JOIN` matches on every column with the same name. Adding, say, a `status` column to both tables would quietly add a matching condition and change results.
-
-#### Q. What does `CREATE VIEW order_totals AS SELECT order_id, SUM(...) ... GROUP BY order_id;` store?
-
-* [x] The query definition, evaluated when the view is read
-* [ ] A snapshot of the totals at creation time
-* [ ] A copy of the totals refreshed every hour
-* [ ] An index on `order_id` that speeds up the totals query
-
-> **Explanation:** An ordinary view names a query; later reads see current base data. A materialized view is the variant that stores results and needs a refresh strategy.
-
-#### Q. A SQLite `AFTER UPDATE` trigger inserts a price-history row, and then the transaction that changed the price rolls back. What remains?
-
-* [ ] The history row, because the trigger ran after the update
-* [x] Neither the price change nor the history row
-* [ ] The price change, but no history row
-* [ ] Both, because triggers commit on their own
-
-> **Explanation:** `AFTER` means after the row change, not after commit. Trigger writes run inside the same transaction and are rolled back with it.
-
-#### Q. In a row-level `UPDATE` trigger on `products`, what do `OLD.price_cents` and `NEW.price_cents` refer to?
-
-* [ ] The previous trigger's value and the current trigger's value
-* [x] The row's price before and after the update
-* [ ] The committed price and the uncommitted price in other sessions
-* [ ] The column's default and its check constraint limit
-
-> **Explanation:** `OLD` holds the row as it was before the statement changed it and `NEW` holds the proposed row. Comparing them lets a trigger record only real changes or validate a transition.
-
-#### Q. Stock must never be negative. Which mechanism do the notes recommend first?
-
-* [ ] A `BEFORE UPDATE` trigger that raises an error
-* [x] A `CHECK (stock >= 0)` constraint
-* [ ] A stored procedure that all clients must call
-* [ ] An application check before each update
-
-> **Explanation:** A declarative constraint directly expresses a single-row rule and applies to every writer. Triggers add less visible behavior and are better reserved for work a constraint cannot express.
-
-#### Q. In PostgreSQL, a role has `SELECT` on `public.orders` but still cannot query it. Which missing grant is the most likely cause?
-
-* [ ] `INSERT` on `public.orders`
-* [x] `USAGE` on schema `public`
-* [ ] `REFERENCES` on `public.orders`
-* [ ] `TRIGGER` on `public.orders`
-
-> **Explanation:** Reading a table needs connect rights on the database, `USAGE` on its schema and `SELECT` on the table. Each privilege has a separate purpose.
-
-#### Q. In PostgreSQL, you run `REVOKE SELECT ON public.orders FROM report_reader;` but a user in that role can still read the table. Why might that be?
-
-* [ ] `REVOKE` only applies after the server restarts
-* [x] The user gets access through another role, ownership or `PUBLIC`
-* [ ] `REVOKE` affects future tables only
-* [ ] Revoked privileges stay active until the next `VACUUM` finishes
-
-> **Explanation:** Revoking removes one grant from one role; it is not an absolute ban. Audit every privilege source, including other role memberships, ownership and grants to `PUBLIC`.
-
-#### Q. In PostgreSQL, how is a function invoked compared with a procedure?
-
-* [ ] Both are invoked only with `CALL`
-* [x] A function is used inside `SELECT`; a procedure is run with `CALL`
-* [ ] A function runs with `EXEC`; a procedure is used inside `SELECT`
-* [ ] Both are invoked only inside triggers
-
-> **Explanation:** Functions return a value or set and can appear in queries. Procedures are invoked as statements with `CALL` and, under specific conditions, may control transactions.
+> **Explanation:** In an average of averages a customer with one order weighs as much as a customer with three. For January that gives 3272 cents, while the true average is $20300 / 6 = 3383$. Sums and counts can be added up again later. Averages and `COUNT(DISTINCT ...)` cannot.
